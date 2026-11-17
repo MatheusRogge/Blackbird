@@ -247,6 +247,10 @@ fn build_mesh_primitives(
             Some(ReadIndices::U8(iter)) => iter.map(|e| e as u32).collect(),
             None => (0..vertices.len() as u32).collect(),
         };
+        if vertices.is_empty() || indices.iter().any(|&i| i as usize >= vertices.len()) {
+            log::warn!("skipping primitive {} of mesh {}: no vertices or an index out of range", primitive.index(), mesh.index());
+            continue;
+        }
 
         let material = primitive.material();
         let pbr = material.pbr_metallic_roughness();
@@ -520,4 +524,31 @@ fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> Has
         cameras.insert(node.index(), key);
     });
     cameras
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primitives_with_out_of_range_indices_are_skipped() {
+        let json = r#"{
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 44}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 6}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}, {"attributes": {"POSITION": 0}}]}]
+        }"#;
+        let document = Gltf::from_slice(json.as_bytes()).unwrap().document;
+        let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut bytes: Vec<u8> = positions.iter().flat_map(|v| v.to_le_bytes()).collect();
+        bytes.extend([0u16, 1, 5].iter().flat_map(|i| i.to_le_bytes()));
+        bytes.resize(44, 0);
+        let mesh = document.meshes().next().unwrap();
+        let primitives = build_mesh_primitives(&mesh, &[buffer::Data(bytes)], &[], &mut TextureCache::default());
+        assert_eq!(primitives.len(), 1, "only the non-indexed primitive is kept");
+    }
 }
