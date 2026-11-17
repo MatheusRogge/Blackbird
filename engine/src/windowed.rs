@@ -223,6 +223,7 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
         let HeadlessApplication { mut engine, mut plugins } = self.inner.take().expect("resumed only once");
         let world_arc = engine.world_arc();
         let frame_stats_arc = engine.frame_stats_arc();
+        self.pending_inputs.push(InputEvent::ScaleFactorChanged(window.scale_factor() as f32));
 
         #[cfg(feature = "ui")]
         let mut egui_overlay: Option<EguiOverlay> = {
