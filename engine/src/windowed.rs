@@ -1,6 +1,6 @@
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -80,10 +80,6 @@ enum GameMsg {
     Shutdown,
 }
 
-enum ResizeMsg {
-    Resized(u32, u32),
-}
-
 pub struct WindowedApplication<B: RenderGraphBuilder> {
     inner: Option<HeadlessApplication>,
     graph_builder: Option<B>,
@@ -91,7 +87,8 @@ pub struct WindowedApplication<B: RenderGraphBuilder> {
     pending_inputs: Vec<InputEvent>,
     current_modifiers: Modifiers,
     game_tx: Option<mpsc::SyncSender<GameMsg>>,
-    resize_tx: Option<mpsc::SyncSender<ResizeMsg>>,
+    /// The latest window size the render thread hasn't applied yet.
+    pending_resize: Arc<Mutex<Option<(u32, u32)>>>,
     window: Option<Arc<Window>>,
     window_title: Option<String>,
     close_guard: CloseGuard,
@@ -110,7 +107,7 @@ impl<B: RenderGraphBuilder> WindowedApplication<B> {
             pending_inputs: Vec::new(),
             current_modifiers: Modifiers::default(),
             game_tx: None,
-            resize_tx: None,
+            pending_resize: Arc::default(),
             window: None,
             window_title: None,
             close_guard: CloseGuard::default(),
@@ -255,7 +252,7 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
         // The game thread sends on this after finishing its tick, preserving the
         // original game→render ordering guarantee.
         let (render_tx, render_rx) = mpsc::sync_channel::<Vec<InputEvent>>(1);
-        let (resize_tx, resize_rx) = mpsc::sync_channel::<ResizeMsg>(4);
+        let pending_resize = Arc::clone(&self.pending_resize);
 
         let window_clone = Arc::clone(&window);
         let render_thread = thread::Builder::new()
@@ -264,7 +261,7 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                 let mut renderer = renderer;
 
                 loop {
-                    while let Ok(ResizeMsg::Resized(w, h)) = resize_rx.try_recv() {
+                    if let Some((w, h)) = pending_resize.lock().expect("pending_resize poisoned").take() {
                         renderer.resize(w, h);
                     }
 
@@ -332,7 +329,6 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
         window.request_redraw();
 
         self.game_tx = Some(game_tx);
-        self.resize_tx = Some(resize_tx);
         self.window = Some(window);
         self.game_thread = Some(game_thread);
         self.render_thread = Some(render_thread);
@@ -426,9 +422,7 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                 self.pending_inputs.push(InputEvent::FileDrop(path));
             }
             WindowEvent::Resized(size) => {
-                if let Some(tx) = &self.resize_tx {
-                    let _ = tx.try_send(ResizeMsg::Resized(size.width, size.height));
-                }
+                *self.pending_resize.lock().expect("pending_resize poisoned") = Some((size.width, size.height));
             }
             WindowEvent::CloseRequested => {
                 if self.close_guard.0.veto.load(Ordering::Relaxed) {
