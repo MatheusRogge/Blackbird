@@ -301,3 +301,25 @@ pub fn format_bytes(bytes: u64) -> String {
     }
     if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_out_dir_clears_only_build_output() {
+        let out = std::env::temp_dir().join(format!("blackbird-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(out.join(DATA_DIR)).unwrap();
+        fs::write(out.join("notes.txt"), "keep").unwrap();
+        assert!(matches!(prepare_out_dir(&out), Err(BuildError::UnmanagedOutput(_))));
+
+        fs::write(out.join(MARKER_FILE), "").unwrap();
+        fs::write(out.join(PACK_FILE), "old").unwrap();
+        prepare_out_dir(&out).unwrap();
+        assert!(!out.join(DATA_DIR).exists());
+        assert!(!out.join(PACK_FILE).exists());
+        assert!(out.join("notes.txt").exists());
+        fs::remove_dir_all(&out).unwrap();
+    }
+}
