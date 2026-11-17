@@ -28,7 +28,7 @@ Keyframe math with no knowledge of entities. `Curve { components (1–4), rotati
 
 ### `input`
 - `InputEvent`: keys (`Key` enum: named keys + `Scancode(u32)`), text, modifiers, mouse buttons/move/scroll, cursor left, focus, scale factor, `FileDrop(PathBuf)`.
-- `InputBuffer`: a FIFO capped at **64** events. `push` adds to the front and truncates, so under overflow the *oldest* events are dropped. `pop` takes the oldest.
+- `InputBuffer`: an unbounded FIFO. `push` adds to the front, `pop` takes the oldest. The windowed game loop `clear`s it at the start of each tick, dropping what no plugin handled.
 
 Consumers drain with `std::iter::from_fn(|| input.pop())` and **re-push the events they didn't handle** (see `PlayerController`, `CameraController`). Re-push them in their original (oldest-first) order. `push` adds to the front, so reversing them would flip the queue for the next consumer. Any new input consumer must follow the same pattern, or it will starve consumers that run after it.
 

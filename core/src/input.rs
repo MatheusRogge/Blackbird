@@ -80,10 +80,29 @@ impl Default for InputBuffer {
 impl InputBuffer {
     pub fn push(&mut self, event: InputEvent) {
         self.events.push_front(event);
-        self.events.truncate(64);
+    }
+
+    pub fn clear(&mut self) {
+        self.events.clear();
     }
 
     pub fn pop(&mut self) -> Option<InputEvent> {
         self.events.pop_back()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_keeps_every_event_in_order() {
+        let mut buffer = InputBuffer::default();
+        buffer.push(InputEvent::KeyReleased { key: Key::Space, modifiers: Modifiers::default() });
+        for _ in 0..100 {
+            buffer.push(InputEvent::MouseMoved { x: 0.0, y: 0.0 });
+        }
+        assert!(matches!(buffer.pop(), Some(InputEvent::KeyReleased { key: Key::Space, .. })));
+        assert_eq!(std::iter::from_fn(|| buffer.pop()).count(), 100);
     }
 }

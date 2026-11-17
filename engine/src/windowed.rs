@@ -309,6 +309,8 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                     last_tick = Instant::now();
 
                     let render_events = inputs.clone();
+                    // Drops events no plugin handled last tick.
+                    engine.input().clear();
                     for event in inputs {
                         engine.input().push(event);
                     }
