@@ -229,10 +229,6 @@ pub fn recovery_path(scene: &Path) -> PathBuf {
     scene.with_file_name(format!(".{name}.autosave.gltf"))
 }
 
-pub fn is_recovery_path(path: &Path) -> bool {
-    path.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| n.starts_with('.') && n.ends_with(".autosave.gltf"))
-}
-
 /// What the Add menu creates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AddKind {
@@ -742,7 +738,5 @@ mod tests {
     fn recovery_files_are_hidden_siblings() {
         let path = recovery_path(Path::new("/project/scenes/level.gltf"));
         assert_eq!(path, Path::new("/project/scenes/.level.autosave.gltf"));
-        assert!(is_recovery_path(&path));
-        assert!(!is_recovery_path(Path::new("/project/scenes/level.gltf")));
     }
 }

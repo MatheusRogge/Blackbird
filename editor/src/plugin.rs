@@ -24,7 +24,7 @@ use crate::asset_browser::AssetWorker;
 use crate::camera::EditorCameraController;
 use crate::state::{
     EditorObject, EditorState, NodeKind, ObjectKind, Prompt, PromptAnswer, SceneLight, SceneNode, Shape, SharedState,
-    Snapshot, is_recovery_path, recovery_path,
+    Snapshot, recovery_path,
 };
 
 /// TRS of every edited node, used to detect when transforms must be reapplied.
@@ -495,11 +495,6 @@ impl EditorPlugin {
             Ok(()) => {
                 // Our own write would otherwise trigger a hot reload that drops lights and selection.
                 self.ignore_changes_until = Some(Instant::now() + Duration::from_millis(500));
-                // The save renamed a new file over the scene; inotify's watch stayed on the old one.
-                if let Some(watcher) = &mut self.watcher {
-                    use notify::Watcher;
-                    let _ = watcher.watch(&path, notify::RecursiveMode::NonRecursive);
-                }
                 self.refresh_project_files(&mut s);
                 s.mark_saved();
                 remove_recovery(&path);
@@ -1184,38 +1179,35 @@ impl EditorPlugin {
     fn setup_watcher(&mut self, scene_path: &Path, doc: Option<&gltf_api::Document>) {
         use notify::Watcher;
 
+        let base = scene_path.parent().unwrap_or(Path::new("."));
+        let mut files = vec![scene_path.to_path_buf()];
+        if let Some(doc) = doc {
+            let uris = doc
+                .buffers()
+                .filter_map(|b| match b.source() { gltf_api::buffer::Source::Uri(uri) => Some(uri), _ => None })
+                .chain(doc.images().filter_map(|i| match i.source() { gltf_api::image::Source::Uri { uri, .. } => Some(uri), _ => None }));
+            files.extend(uris.filter(|uri| !uri.starts_with("data:")).map(|uri| base.join(uri)));
+        }
+        let dirs: HashSet<PathBuf> = files.iter().map(|f| f.parent().unwrap_or(Path::new(".")).to_path_buf()).collect();
+        let files: HashSet<PathBuf> = files.into_iter().collect();
+
         let (tx, rx) = mpsc::channel();
+        // Watch the folders, not the files: a save that renames a new file over a watched one
+        // (ours or another tool's) would leave a file watch on the replaced file.
         let mut watcher = match notify::RecommendedWatcher::new(
-            move |res| { let _ = tx.send(res); },
+            move |res: notify::Result<notify::Event>| {
+                if res.as_ref().map_or(true, |e| e.paths.iter().any(|p| files.contains(p))) {
+                    let _ = tx.send(res);
+                }
+            },
             notify::Config::default(),
         ) {
             Ok(w) => w,
             Err(e) => { log::warn!("file watcher init failed: {e}"); return; }
         };
-
-        let watch = |w: &mut notify::RecommendedWatcher, path: &Path| {
-            if let Err(e) = w.watch(path, notify::RecursiveMode::NonRecursive) {
-                log::warn!("could not watch {}: {e}", path.display());
-            }
-        };
-
-        watch(&mut watcher, scene_path);
-
-        let base = scene_path.parent().unwrap_or(Path::new("."));
-        if let Some(doc) = doc {
-            for buffer in doc.buffers() {
-                if let gltf_api::buffer::Source::Uri(uri) = buffer.source()
-                    && !uri.starts_with("data:")
-                {
-                    watch(&mut watcher, &base.join(uri));
-                }
-            }
-            for image in doc.images() {
-                if let gltf_api::image::Source::Uri { uri, .. } = image.source()
-                    && !uri.starts_with("data:")
-                {
-                    watch(&mut watcher, &base.join(uri));
-                }
+        for dir in &dirs {
+            if let Err(e) = watcher.watch(dir, notify::RecursiveMode::NonRecursive) {
+                log::warn!("could not watch {}: {e}", dir.display());
             }
         }
 
@@ -1231,13 +1223,7 @@ impl EditorPlugin {
             // Drain every event, so none of a save's events linger past the ignore window.
             Some(rx) => rx
                 .try_iter()
-                .filter(|res| match res {
-                    // Auto-save's own writes aren't changes to the scene.
-                    Ok(event @ notify::Event { kind: EventKind::Modify(_) | EventKind::Create(_), .. }) => {
-                        !event.paths.iter().all(|p| is_recovery_path(p))
-                    }
-                    _ => false,
-                })
+                .filter(|res| matches!(res, Ok(notify::Event { kind: EventKind::Modify(_) | EventKind::Create(_), .. })))
                 .count()
                 > 0,
         };
