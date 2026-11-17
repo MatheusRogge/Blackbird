@@ -21,8 +21,6 @@ Each member crate has its own `AGENTS.md` with architecture, public API and gotc
 | `build_tool/` | `build_tool` | Library + `blackbird` CLI: collects a project's assets, packs them, compiles `player`. |
 | `player/` | `player` | Standalone game runtime for a project; dev and production flavours. |
 
-`application/` and `window/` are **not workspace members**. They are stale leftovers from before the `engine` facade (they use an old `InputEvent` shape and do not compile against current code). Do not add code there. Delete them or ignore them.
-
 ## Dependency graph
 
 ```

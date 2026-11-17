@@ -1,6 +1,6 @@
 # threading
 
-A minimal task executor. Only depends on `std` (+ `thiserror`, currently unused).
+A minimal task executor. Only depends on `std`.
 
 ## API (`src/executor.rs`, re-exported from `lib.rs`)
 

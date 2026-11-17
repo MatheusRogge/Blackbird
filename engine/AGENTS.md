@@ -74,6 +74,5 @@ Winit translation: named keys map to `Key::*`. Everything else becomes `Key::Sca
 `logging::init(LogConfig { level, file, history }) -> LogHistory` installs the global logger. `RUST_LOG` still overrides `level`. Each record goes to stderr, to the file if set (parent dirs are created) and to the last `history` lines, which `LogHistory::snapshot()` returns for in-game consoles.
 
 ## Gotchas
-- `src/entity.rs`, `src/input.rs`, `src/world.rs` are **not** in the module tree. They are stale copies of `engine_core`. Delete rather than edit.
 - Shutdown: `CloseRequested` sends `GameMsg::Shutdown` and exits the event loop. The thread handles are stored but never joined.
 - Most setup failures in `resumed` are `unwrap()`s (window, renderer creation).
