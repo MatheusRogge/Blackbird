@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine_core::{input::InputBuffer, world::World};
-use threading::{DefaultExecutor, Executor};
+use threading::Executor;
 
 pub mod player_controller;
 pub mod plugin;
@@ -139,11 +139,5 @@ impl Engine {
     #[cfg(feature = "window")]
     pub fn frame_stats(&self) -> rendering::FrameStats {
         self.frame_stats.read().expect("frame_stats RwLock poisoned").clone()
-    }
-}
-
-impl Default for Engine {
-    fn default() -> Self {
-        Self::new(Arc::new(DefaultExecutor::new()))
     }
 }

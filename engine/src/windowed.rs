@@ -85,7 +85,7 @@ enum ResizeMsg {
 }
 
 pub struct WindowedApplication<B: RenderGraphBuilder> {
-    inner: HeadlessApplication,
+    inner: Option<HeadlessApplication>,
     graph_builder: Option<B>,
 
     pending_inputs: Vec<InputEvent>,
@@ -105,7 +105,7 @@ pub struct WindowedApplication<B: RenderGraphBuilder> {
 impl<B: RenderGraphBuilder> WindowedApplication<B> {
     pub fn new(render_graph: B) -> Self {
         Self {
-            inner: HeadlessApplication::new(),
+            inner: Some(HeadlessApplication::new()),
             graph_builder: Some(render_graph),
             pending_inputs: Vec::new(),
             current_modifiers: Modifiers::default(),
@@ -122,7 +122,7 @@ impl<B: RenderGraphBuilder> WindowedApplication<B> {
     }
 
     pub fn add_plugin(mut self, plugin: impl Plugin) -> Self {
-        self.inner = self.inner.add_plugin(plugin);
+        self.inner = self.inner.map(|inner| inner.add_plugin(plugin));
         self
     }
 
@@ -220,10 +220,9 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
         let builder = self.graph_builder.take().unwrap();
         let renderer = pollster::block_on(Renderer::new(window.clone(), builder)).unwrap();
 
-        let world_arc = self.inner.engine.world_arc();
-        let frame_stats_arc = self.inner.engine.frame_stats_arc();
-        let mut plugins = std::mem::take(&mut self.inner.plugins);
-        let mut engine = std::mem::take(&mut self.inner.engine);
+        let HeadlessApplication { mut engine, mut plugins } = self.inner.take().expect("resumed only once");
+        let world_arc = engine.world_arc();
+        let frame_stats_arc = engine.frame_stats_arc();
 
         #[cfg(feature = "ui")]
         let mut egui_overlay: Option<EguiOverlay> = {
