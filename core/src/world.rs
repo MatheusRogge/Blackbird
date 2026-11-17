@@ -49,7 +49,6 @@ impl World {
     {
         self.entities
             .values()
-            .filter(|value| value.is::<E>())
             .filter_map(|value| value.downcast_ref::<E>())
             .collect()
     }
@@ -60,7 +59,6 @@ impl World {
     {
         self.entities
             .iter()
-            .filter(|(_key, value)| value.is::<E>())
             .filter_map(|(key, value)| {
                 value
                     .downcast_ref::<E>()
@@ -75,7 +73,6 @@ impl World {
     {
         self.entities
             .values_mut()
-            .filter(|value| value.is::<E>())
             .filter_map(|value| value.downcast_mut::<E>())
             .collect()
     }
