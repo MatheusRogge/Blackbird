@@ -180,7 +180,11 @@ impl Project {
 
     pub fn save(&self, dir: &Path) -> Result<(), ProjectError> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(dir.join(MANIFEST_FILE), json).map_err(io_err("writing project.json"))
+        // Write then rename, so a failed write never leaves a truncated project.json.
+        let path = dir.join(MANIFEST_FILE);
+        let tmp = path.with_added_extension("tmp");
+        std::fs::write(&tmp, json).map_err(io_err("writing project.json"))?;
+        std::fs::rename(&tmp, &path).map_err(io_err("replacing project.json"))
     }
 
     /// Assets a build starts its dependency walk from.
@@ -259,5 +263,18 @@ mod tests {
         project.gi.probe_spacing = 2.5;
         let json = serde_json::to_vec(&project).unwrap();
         assert_eq!(Project::parse(&json).unwrap(), project);
+    }
+
+    #[test]
+    fn save_replaces_the_manifest_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("blackbird-project-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = Project::parse(br#"{"name": "p", "version": "0.1.0", "default_scene": null}"#).unwrap();
+        project.save(&dir).unwrap();
+        project.name = "renamed".into();
+        project.save(&dir).unwrap();
+        assert_eq!(Project::load(&dir).unwrap().name, "renamed");
+        assert!(!dir.join(MANIFEST_FILE).with_added_extension("tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

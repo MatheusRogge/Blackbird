@@ -495,6 +495,11 @@ impl EditorPlugin {
             Ok(()) => {
                 // Our own write would otherwise trigger a hot reload that drops lights and selection.
                 self.ignore_changes_until = Some(Instant::now() + Duration::from_millis(500));
+                // The save renamed a new file over the scene; inotify's watch stayed on the old one.
+                if let Some(watcher) = &mut self.watcher {
+                    use notify::Watcher;
+                    let _ = watcher.watch(&path, notify::RecursiveMode::NonRecursive);
+                }
                 self.refresh_project_files(&mut s);
                 s.mark_saved();
                 remove_recovery(&path);

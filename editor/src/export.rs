@@ -75,7 +75,10 @@ pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     write_objects(&mut root, state, path)?;
 
     let json = serde_json::to_string_pretty(&root).context("JSON serialization failed")?;
-    std::fs::write(path, json).context("writing file")?;
+    // Write then rename, so a failed write never leaves a truncated scene.
+    let tmp = path.with_added_extension("tmp");
+    std::fs::write(&tmp, json).context("writing file")?;
+    std::fs::rename(&tmp, path).context("replacing file")?;
     Ok(())
 }
 
