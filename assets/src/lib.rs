@@ -305,9 +305,13 @@ impl AssetManager {
 
         exec.spawn(Box::new(move || {
             info!("Loading asset {} from {}", path.display(), source.describe());
-            let new_state = match resolve_with(resolver.as_ref(), source.as_ref(), &path).and_then(downcast_loaded) {
-                Ok(asset) => AssetLoadState::Ready(asset),
-                Err(e) => AssetLoadState::Failed(Arc::new(e)),
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resolve_with(resolver.as_ref(), source.as_ref(), &path).and_then(downcast_loaded)
+            }));
+            let new_state = match loaded {
+                Ok(Ok(asset)) => AssetLoadState::Ready(asset),
+                Ok(Err(e)) => AssetLoadState::Failed(Arc::new(e)),
+                Err(_) => AssetLoadState::Failed(Arc::new(AssetError::Other(format!("loading {} panicked", path.display())))),
             };
             *state.lock().expect("asset load state mutex poisoned") = new_state;
         }));
