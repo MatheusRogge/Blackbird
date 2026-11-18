@@ -395,8 +395,13 @@ impl EditorPlugin {
         if let Err(e) = project.save(&dir) {
             s.status = format!("Saving project settings failed: {e:#}");
         }
-        // The default scene and build settings decide what a build ships.
-        self.asset_worker.rescan(&mut s.assets, &dir);
+        // The default scene and build settings decide what a build ships; nothing else does.
+        let ships_same = self.saved_project.as_ref().is_some_and(|saved| {
+            saved.default_scene == project.default_scene && saved.build == project.build
+        });
+        if !ships_same {
+            self.asset_worker.rescan(&mut s.assets, &dir);
+        }
         self.saved_project = Some(project);
     }
 
