@@ -844,6 +844,25 @@ struct LocalShadowParams {
 // Transmittance of the glass in front of a receiver at `depth` (same units as the map's alpha).
 // Each of the 4 bilinear taps is depth-tested before filtering, so glass behind the receiver never
 // tints it and edges stay soft.
+// The sky shadow's 3×3 grid of bilinear comparisons one texel apart, in 4: along each axis the grid
+// weighs texels i−1 … i+2 by (1 − f, 1, 1, f), which one bilinear tap between i−1 and i and one
+// between i+1 and i+2 reproduce (Castaño 2013).
+fn sky_shadow_pcf(uv: vec2<f32>, cascade: u32, ref_depth: f32) -> f32 {
+    let t = uv / sp.inv_shadow_map_size - 0.5;
+    let i = floor(t);
+    let f = t - i;
+    let a = i - 1.0 + 1.0 / (2.0 - f) + 0.5;
+    let b = i + 1.0 + f / (1.0 + f) + 0.5;
+    let wa = 2.0 - f;
+    let wb = 1.0 + f;
+    let s = sp.inv_shadow_map_size;
+    let c = i32(cascade);
+    return (wa.x * wa.y * textureSampleCompareLevel(t_shadow, s_shadow, vec2f(a.x, a.y) * s, c, ref_depth)
+        + wb.x * wa.y * textureSampleCompareLevel(t_shadow, s_shadow, vec2f(b.x, a.y) * s, c, ref_depth)
+        + wa.x * wb.y * textureSampleCompareLevel(t_shadow, s_shadow, vec2f(a.x, b.y) * s, c, ref_depth)
+        + wb.x * wb.y * textureSampleCompareLevel(t_shadow, s_shadow, vec2f(b.x, b.y) * s, c, ref_depth)) / 9.0;
+}
+
 fn glass_tint(t: texture_2d_array<f32>, uv: vec2<f32>, layer: u32, depth: f32) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(t));
     let p = uv * vec2f(size) - 0.5;
@@ -1215,16 +1234,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
             shadow_uv.x >= 0.0 && shadow_uv.x <= 1.0 &&
             shadow_uv.y >= 0.0 && shadow_uv.y <= 1.0 &&
             ref_depth >= 0.0 && ref_depth <= 1.0 {
-            var shadow_sum = 0.0;
-            for (var sy: i32 = -1; sy <= 1; sy += 1) {
-                for (var sx: i32 = -1; sx <= 1; sx += 1) {
-                    let off = vec2<f32>(f32(sx), f32(sy)) * sp.inv_shadow_map_size;
-                    shadow_sum += textureSampleCompare(
-                        t_shadow, s_shadow, shadow_uv + off, i32(cascade), ref_depth,
-                    );
-                }
-            }
-            lit = shadow_sum / 9.0 * glass_tint(t_glass_tint, shadow_uv, cascade, ref_depth);
+            lit = sky_shadow_pcf(shadow_uv, cascade, ref_depth) * glass_tint(t_glass_tint, shadow_uv, cascade, ref_depth);
         }
 
         let sky_layer = sky_mask_layer();
@@ -2133,14 +2143,7 @@ fn particle_sky_shadow(pos_vs: vec3<f32>, depth_vs: f32) -> vec3<f32> {
     if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ref_depth < 0.0 || ref_depth > 1.0 {
         return vec3f(1.0);
     }
-    var lit = 0.0;
-    for (var sy: i32 = -1; sy <= 1; sy += 1) {
-        for (var sx: i32 = -1; sx <= 1; sx += 1) {
-            let off = vec2f(f32(sx), f32(sy)) * sp.inv_shadow_map_size;
-            lit += textureSampleCompareLevel(t_shadow, s_shadow, uv + off, i32(cascade), ref_depth);
-        }
-    }
-    return lit / 9.0 * glass_tint(t_glass_tint, uv, cascade, ref_depth);
+    return sky_shadow_pcf(uv, cascade, ref_depth) * glass_tint(t_glass_tint, uv, cascade, ref_depth);
 }
 
 // The cheapest `light_shadow`: one bilinear comparison (plus glass tint) at the mip a screen pixel
