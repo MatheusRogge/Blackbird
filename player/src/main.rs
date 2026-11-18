@@ -81,16 +81,37 @@ fn asset_source(exe_dir: &Path) -> Result<(Arc<dyn AssetSource>, Option<AssetMan
 
 fn main() -> Result<()> {
     let exe_dir = exe_dir()?;
+    let log_file = exe_dir.join("logs").join("player.log");
 
     #[cfg(feature = "dev")]
-    let log_history = engine::logging::init(LogConfig {
-        level: LevelFilter::Info,
-        file: Some(exe_dir.join("logs").join("player.log")),
-        history: 500,
-    })?;
+    let log_history = engine::logging::init(LogConfig { level: LevelFilter::Info, file: Some(log_file), history: 500 })?;
     #[cfg(not(feature = "dev"))]
-    engine::logging::init(LogConfig { level: LevelFilter::Warn, ..LogConfig::default() })?;
+    {
+        let config = |file| LogConfig { level: LevelFilter::Warn, file, history: 0 };
+        // A game folder the player can't write to (Program Files) mustn't stop the game.
+        if engine::logging::init(config(Some(log_file))).is_err() {
+            engine::logging::init(config(None))?;
+        }
+    }
+    // Production builds have no console, so panics and errors must reach the log file.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("{info}");
+        default_hook(info);
+    }));
 
+    let result = run(
+        exe_dir,
+        #[cfg(feature = "dev")]
+        log_history,
+    );
+    if let Err(e) = &result {
+        log::error!("{e:#}");
+    }
+    result
+}
+
+fn run(exe_dir: PathBuf, #[cfg(feature = "dev")] log_history: engine::logging::LogHistory) -> Result<()> {
     let (source, manifest) = asset_source(&exe_dir)?;
     log::info!("Assets: {} ({})", source.describe(), Content::CURRENT.label());
     let project_json = source.read(Path::new(project::MANIFEST_FILE)).context("reading project.json")?;

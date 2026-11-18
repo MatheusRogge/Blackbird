@@ -13,7 +13,7 @@ Standalone runtime for an editor project: boots `project.json`, streams the defa
 
 ## Features
 - `dev` (default): `engine/debug` (frame timing overlay, also on F1), log file at `<exe dir>/logs/player.log`, `dev_tools.rs`: Dev Tools window (F1) with build/asset/scene info and a log console, and a free camera (F2; WASD + LMB look).
-- `production`: `log/release_max_level_warn`. With `dev` off there is no egui, no dev tools and no log file. Logs go to stderr at warn level. The Windows subsystem is GUI (no console).
+- `production`: `log/release_max_level_warn`. With `dev` off there is no egui and no dev tools. Warnings and errors go to stderr and `<exe dir>/logs/player.log` (stderr only if that can't be created, e.g. an unwritable install folder). The Windows subsystem is GUI (no console), so both flavours route panics (a panic hook) and the error `main` returns through the logger, into the file.
 
 Profiles live in the workspace `Cargo.toml`: `development` (dev, opt-level 1) and `production` (release + `panic = "abort"`, fat LTO, stripped).
 
