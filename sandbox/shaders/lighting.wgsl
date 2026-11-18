@@ -389,6 +389,16 @@ fn local_shadow_of(slot: u32, pos: vec3<f32>, N: vec3<f32>, pixel: vec2<f32>) ->
 
 // Mirrors rendering::light::SHADOW_MASK_LAYERS.
 const SHADOW_MASK_LAYERS: u32 = 4u;
+// The mask layer after the masked local lights (`mask_slots` is filled from the front) holds the
+// first sky light's contact shadow when one is free: marched at full resolution in `fs_main`, it
+// cost as much as the mask's own marches. SHADOW_MASK_LAYERS = none.
+fn sky_mask_layer() -> u32 {
+    var layer = 0u;
+    while layer < SHADOW_MASK_LAYERS && shadowed.mask_slots[layer] != SHADOW_SLOT_NONE {
+        layer++;
+    }
+    return select(SHADOW_MASK_LAYERS, layer, cp.num_sky_lights > 0u);
+}
 // This pixel's upsampled shadow mask, one entry per layer (set by `fs_main` only).
 var<private> mask_vis: array<vec3<f32>, 4>;
 // Whether `fs_main` shades local shadows from the mask (`local_visibility`'s `deferred`). A
@@ -1217,7 +1227,12 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
             lit = shadow_sum / 9.0 * glass_tint(t_glass_tint, shadow_uv, cascade, ref_depth);
         }
 
-        lit = min(lit, contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, contact_glass));
+        let sky_layer = sky_mask_layer();
+        if deferred && i == 0u && sky_layer < SHADOW_MASK_LAYERS {
+            lit = min(lit, mask_vis[sky_layer]);
+        } else {
+            lit = min(lit, contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, contact_glass));
+        }
         color += brdf(surf_ws, L) * sky.color * (sky.intensity * lit);
     }
 
@@ -1417,7 +1432,7 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
     }
 
     if debug.disable_direct == 0u {
-        if SHADOW_MASK && shadowed.mask_slots.x != SHADOW_SLOT_NONE {
+        if SHADOW_MASK && (shadowed.mask_slots.x != SHADOW_SLOT_NONE || sky_mask_layer() == 0u) {
             upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
         }
         color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK);
@@ -1469,8 +1484,9 @@ fn upsample_shadow_mask(pixel: vec2<i32>, pos_ws: vec3<f32>, N: vec3<f32>, depth
     } else {
         weights /= total;
     }
+    let sky_layer = sky_mask_layer();
     for (var layer = 0u; layer < SHADOW_MASK_LAYERS; layer++) {
-        if shadowed.mask_slots[layer] == SHADOW_SLOT_NONE {
+        if shadowed.mask_slots[layer] == SHADOW_SLOT_NONE && layer != sky_layer {
             break;
         }
         var vis = vec3f(0.0);
@@ -1493,7 +1509,8 @@ struct ShadowMaskOutput {
 // The shadow mask: shadow map and contact visibility (`local_visibility`) of the lights in
 // `shadowed.mask_slots`, one per target, at every other pixel in both axes. Lights are seen from
 // their shadow origin, so area lights' contact rays aim at their centre rather than the closest
-// point. Out of a light's range it's 1.
+// point. Out of a light's range it's 1. The next free layer gets the first sky light's contact
+// shadow (`sky_mask_layer`).
 @fragment
 fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
     var vis = array<vec3<f32>, 4>(vec3f(1.0), vec3f(1.0), vec3f(1.0), vec3f(1.0));
@@ -1519,6 +1536,13 @@ fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
             }
             let L = to_light / dist;
             vis[layer] = local_visibility(slot, pos_ws, select(N, -N, dot(N, L) < 0.0), frag, geo_N, L, dist, true, false);
+        }
+        let sky_layer = sky_mask_layer();
+        if sky_layer < SHADOW_MASK_LAYERS {
+            let L = normalize((camera.inv_view * vec4f(-sky_lights[0].direction_vs, 0.0)).xyz);
+            if L.y >= 0.0 {
+                vis[sky_layer] = contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, true);
+            }
         }
     }
     return ShadowMaskOutput(vec4f(vis[0], 1.0), vec4f(vis[1], 1.0), vec4f(vis[2], 1.0), vec4f(vis[3], 1.0));
