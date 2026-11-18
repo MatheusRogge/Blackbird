@@ -4,6 +4,7 @@
 //! save and for the viewport preview (`to_clip_data`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use engine::gltf::animation::{
     ClipData, LightProperty, ParticleProperty, Target, TrackData, read_clip_data, standard_tracks,
@@ -22,18 +23,36 @@ pub enum EditorTarget {
     Light(u64, LightProperty),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Curves are shared, so the undo and dirty-check snapshots taken every frame don't copy them
+/// (Osaka's clips: 75 000 keys); edit them through `Arc::make_mut`.
+#[derive(Clone, Debug)]
 pub struct EditorTrack {
     pub target: EditorTarget,
-    pub curve: Curve,
+    pub curve: Arc<Curve>,
     /// The channel of the clip's standard glTF animation this track shows. Saved (as an override)
     /// only once `curve` differs from it.
-    pub standard: Option<Curve>,
+    pub standard: Option<Arc<Curve>>,
+}
+
+/// Shared curves are equal without comparing their keys.
+fn same(a: &Arc<Curve>, b: &Arc<Curve>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
+impl PartialEq for EditorTrack {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && same(&self.curve, &other.curve)
+            && match (&self.standard, &other.standard) {
+                (Some(a), Some(b)) => same(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
 }
 
 impl EditorTrack {
     pub fn edited(&self) -> bool {
-        self.standard.as_ref() != Some(&self.curve)
+        !self.standard.as_ref().is_some_and(|standard| same(standard, &self.curve))
     }
 }
 
@@ -69,11 +88,11 @@ impl EditorClip {
                 } else {
                     Curve::new(components, Vec::new())
                 };
-                self.tracks.push(EditorTrack { target, curve, standard: None });
+                self.tracks.push(EditorTrack { target, curve: Arc::new(curve), standard: None });
                 self.tracks.len() - 1
             }
         };
-        let keys = &mut self.tracks[index].curve.keys;
+        let keys = &mut Arc::make_mut(&mut self.tracks[index].curve).keys;
         match keys.iter_mut().find(|k| (k.time - time).abs() < 1e-3) {
             Some(key) => key.value = value,
             None => {
@@ -198,7 +217,7 @@ pub fn load_clips(doc: &Document, buffers: &[gltf_api::buffer::Data], lights: &[
                         Target::AreaLight(i, p) => EditorTarget::Light(*area.get(i)?, p),
                         other => EditorTarget::Scene(other),
                     };
-                    Some(EditorTrack { target, curve, standard: None })
+                    Some(EditorTrack { target, curve: Arc::new(curve), standard: None })
                 })
                 .collect(),
         })
@@ -213,7 +232,7 @@ pub fn load_clips(doc: &Document, buffers: &[gltf_api::buffer::Data], lights: &[
     for clip in &mut clips {
         let Some(animation) = clip.animation.and_then(|i| doc.animations().nth(i)) else { continue };
         for (target, curve) in standard_tracks(&animation, buffers) {
-            let target = EditorTarget::Scene(target);
+            let (target, curve) = (EditorTarget::Scene(target), Arc::new(curve));
             match clip.tracks.iter_mut().find(|t| t.target == target) {
                 Some(track) => track.standard = Some(curve),
                 None => clip.tracks.push(EditorTrack { target, curve: curve.clone(), standard: Some(curve) }),
@@ -594,6 +613,19 @@ mod tests {
         assert!(reloaded[0].tracks[0].edited());
     }
 
+    #[test]
+    fn snapshots_share_curves_but_not_edits() {
+        let (doc, buffers, _) = gltf_api::import_slice(RISE.as_bytes()).unwrap();
+        let mut clips = load_clips(&doc, &buffers, &[]);
+        let snapshot = clips.clone();
+        assert!(Arc::ptr_eq(&snapshot[0].tracks[0].curve, &clips[0].tracks[0].curve));
+
+        clips[0].set_key(EditorTarget::Scene(Target::Translation(0)), 1.0, [0.0, 3.0, 0.0, 0.0]);
+        assert_eq!(snapshot[0].tracks[0].curve.keys[1].value[1], 2.0, "the snapshot keeps its keys");
+        assert_ne!(snapshot, clips);
+        assert!(!snapshot[0].tracks[0].edited() && clips[0].tracks[0].edited());
+    }
+
     fn load_clips_from(doc: &Document, buffers: &[gltf_api::buffer::Data], data: &[ClipData]) -> Vec<EditorClip> {
         let mut json: serde_json::Value = serde_json::from_str(RISE).unwrap();
         json["extras"] = serde_json::json!({ engine::gltf::animation::EXTRAS_KEY: data });
@@ -614,3 +646,5 @@ mod tests {
         assert_eq!((keys[0].time, keys[1].value[0]), (0.0, 3.0));
     }
 }
+
+

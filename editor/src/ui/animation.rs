@@ -2,6 +2,7 @@
 //! curve view of the selected track where keys and cubic tangents are dragged.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use engine_core::animation::{Curve, Interpolation, Key, Value};
@@ -258,7 +259,7 @@ fn draw_key_inspector(ui: &mut Ui, state: &mut EditorState, clip_index: usize) {
     let track = &mut state.clips[clip_index].tracks[track_index];
     let target = track.target;
     if ui.button("◆ Key at playhead").on_hover_text("Adds a key with the curve's value at the playhead.").clicked() {
-        state.timeline.key = Some(insert_key(&mut track.curve, time));
+        state.timeline.key = Some(insert_key(Arc::make_mut(&mut track.curve), time));
     }
     ui.separator();
     let Some(key_index) = state.timeline.key.filter(|&k| k < track.curve.keys.len()) else {
@@ -266,7 +267,7 @@ fn draw_key_inspector(ui: &mut Ui, state: &mut EditorState, clip_index: usize) {
         return;
     };
     let (before, after) = neighbor_times(&track.curve.keys, key_index);
-    let key = &mut track.curve.keys[key_index];
+    let key = &mut Arc::make_mut(&mut track.curve).keys[key_index];
     egui::Grid::new("animation_key_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
         ui.label("Time");
         ui.add(egui::DragValue::new(&mut key.time).speed(0.01).range(before..=after).suffix(" s"));
@@ -312,7 +313,7 @@ fn draw_key_inspector(ui: &mut Ui, state: &mut EditorState, clip_index: usize) {
         }
     });
     if ui.button("Delete key").clicked() {
-        track.curve.keys.remove(key_index);
+        Arc::make_mut(&mut track.curve).keys.remove(key_index);
         state.timeline.key = None;
     }
 }
@@ -549,7 +550,7 @@ fn draw_curves(ui: &mut Ui, state: &mut EditorState, clip_index: usize) {
             if response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
                 let (before, after) = neighbor_times(&keys, k);
-                let key = &mut state.clips[clip_index].tracks[track_index].curve.keys[k];
+                let key = &mut Arc::make_mut(&mut state.clips[clip_index].tracks[track_index].curve).keys[k];
                 key.time = (key.time + view.dt(delta.x)).clamp(before, after);
                 let (mut shown, _) = animation::to_display(target, key.value);
                 shown[c] += view.dv(delta.y);
@@ -588,7 +589,7 @@ fn draw_curves(ui: &mut Ui, state: &mut EditorState, clip_index: usize) {
                     let dt = view.dt(pointer.x - origin.x);
                     if dt.abs() > 1e-5 {
                         let slope = view.dv(pointer.y - origin.y) / dt / scale;
-                        let key = &mut state.clips[clip_index].tracks[track_index].curve.keys[k];
+                        let key = &mut Arc::make_mut(&mut state.clips[clip_index].tracks[track_index].curve).keys[k];
                         if side < 0.0 { key.in_tangent[c] = slope } else { key.out_tangent[c] = slope }
                     }
                 }
@@ -601,7 +602,7 @@ fn draw_curves(ui: &mut Ui, state: &mut EditorState, clip_index: usize) {
         && let Some(pointer) = background.interact_pointer_pos()
     {
         let time = view.time_at(pointer.x);
-        state.timeline.key = Some(insert_key(&mut state.clips[clip_index].tracks[track_index].curve, time));
+        state.timeline.key = Some(insert_key(Arc::make_mut(&mut state.clips[clip_index].tracks[track_index].curve), time));
     }
 
     draw_playhead(&painter, &view, full, state.timeline.time);
