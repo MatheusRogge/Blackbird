@@ -165,6 +165,10 @@ impl<B: RenderGraphBuilder> WindowedApplication<B> {
                 source: Some(Box::new(e)),
             })?;
 
+        // Let the game thread finish its tick and drop the plugins, so they can save on exit.
+        if let Some(game_thread) = self.game_thread.take() {
+            let _ = game_thread.join();
+        }
         Ok(())
     }
 }

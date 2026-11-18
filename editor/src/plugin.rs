@@ -198,6 +198,17 @@ impl EditorPlugin {
     }
 }
 
+/// The app joins the game thread on exit, so this runs when the editor closes.
+impl Drop for EditorPlugin {
+    fn drop(&mut self) {
+        // Saves settings changed within `PROJECT_SAVE_DELAY` of closing. Not while unwinding
+        // from a panic, where the state mutex may be poisoned.
+        if !std::thread::panicking() {
+            self.sync_project(true);
+        }
+    }
+}
+
 impl Plugin for EditorPlugin {
     fn setup(&mut self, engine: &mut Engine) -> Result<(), EnginePluginError> {
         let camera_key = self.reset_world(engine);
@@ -215,7 +226,7 @@ impl Plugin for EditorPlugin {
         self.sync_lights(engine);
         self.sync_objects(engine);
         self.apply_edits(engine);
-        self.sync_project();
+        self.sync_project(false);
         self.handle_build();
         self.sync_assets();
 
@@ -362,8 +373,9 @@ impl EditorPlugin {
         s.project_dir = Some(dir);
     }
 
-    /// Writes `project.json` once project settings have stopped changing for a moment.
-    fn sync_project(&mut self) {
+    /// Writes `project.json` once project settings have stopped changing for a moment, or at once
+    /// with `immediate`.
+    fn sync_project(&mut self, immediate: bool) {
         let mut s = self.state.lock().expect("editor state mutex poisoned");
         let (camera, view, gi) = (s.camera_settings.clone(), s.view_settings.clone(), s.gi_settings.clone());
         let Some(project) = s.project.as_mut() else { return };
@@ -377,6 +389,7 @@ impl EditorPlugin {
 
         let now = Instant::now();
         match &self.pending_project {
+            _ if immediate => {}
             Some((pending, changed_at)) if pending == project => {
                 if now.duration_since(*changed_at) < PROJECT_SAVE_DELAY {
                     return;
