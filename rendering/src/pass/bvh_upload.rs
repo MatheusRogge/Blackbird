@@ -19,9 +19,34 @@ use crate::{
     texture::TextureAsset,
 };
 
-/// Frames a change to the meshes or their transforms must stay unchanged before the BVH is
-/// rebuilt, so dragging a mesh or streaming a scene in doesn't rebuild it every frame.
+/// Frames a change must stay unchanged before the BVH is rebuilt (see `settle`).
 const SETTLE_FRAMES: u32 = 10;
+
+/// Whether `state` (every mesh and its transform this frame) should rebuild the BVH built from
+/// `built`. The first meshes build at once; later changes (a scene streaming in at a few nodes a
+/// frame) wait until they've stopped, as each rebuild is the whole scene's (Osaka: 640 ms). A
+/// changed mesh set waits for the set alone: animated transforms change every frame and would
+/// otherwise keep the BVH at its first build. Transform-only changes wait for the transforms.
+fn settle(
+    built: &[(EntityKey, Mat4)],
+    seen: &mut Vec<(EntityKey, Mat4)>,
+    settled_frames: &mut u32,
+    state: &[(EntityKey, Mat4)],
+) -> bool {
+    if state == built {
+        return false;
+    }
+    let keys = |s: &[(EntityKey, Mat4)]| s.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+    let unchanged = if keys(state) != keys(built) { keys(state) == keys(seen) } else { state == seen.as_slice() };
+    if unchanged {
+        *settled_frames += 1;
+    } else {
+        *settled_frames = 0;
+        seen.clear();
+        seen.extend_from_slice(state);
+    }
+    *settled_frames >= SETTLE_FRAMES || built.is_empty()
+}
 
 /// A mesh in the uploaded BVH, so a change to its emissive (e.g. an animated material) is
 /// written into its triangles without a rebuild.
@@ -136,18 +161,8 @@ impl Pass for BvhUploadPass {
         let meshes: Vec<&Mesh> = handles.iter().map(|h| h.entity).collect();
 
         let state: Vec<(EntityKey, Mat4)> = handles.iter().map(|h| (h.id, h.entity.transform)).collect();
-        if state != self.built_meshes_state {
-            if state == self.seen_meshes_state {
-                self.settled_frames += 1;
-            } else {
-                self.settled_frames = 0;
-                self.seen_meshes_state.clone_from(&state);
-            }
-            // The first meshes build at once; later changes (a scene streaming in at a few nodes
-            // a frame) wait, as each rebuild is the whole scene's (Osaka: 640 ms).
-            if self.settled_frames >= SETTLE_FRAMES || self.built_meshes_state.is_empty() {
-                self.dirty = true;
-            }
+        if settle(&self.built_meshes_state, &mut self.seen_meshes_state, &mut self.settled_frames, &state) {
+            self.dirty = true;
         }
 
         let emitters = self.emissive_lights.read().expect("emissive lights poisoned").clone();
@@ -301,4 +316,28 @@ fn emissive_of(
         std::array::from_fn(|c| factors.emissive[c] * factors.emissive_strength * mean[c]),
         emitters.contains(&key),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animated_scene_rebuilds_once_its_mesh_set_settles() {
+        let mut world = World::default();
+        let mut key = || world.add_entity(Mesh::new(Vec::new(), Vec::new(), None, None));
+        let (a, b) = (key(), key());
+        let moved = |t: f32| Mat4::from_translation(Vec3::new(t, 0.0, 0.0));
+        let built = vec![(a, moved(0.0))];
+        let (mut seen, mut frames) = (Vec::new(), 0);
+
+        // `b` streamed in; `a` animates every frame.
+        let rebuilt = (1..=SETTLE_FRAMES + 1).map(|f| settle(&built, &mut seen, &mut frames, &[(a, moved(f as f32)), (b, moved(0.0))]));
+        assert_eq!(rebuilt.filter(|&r| r).count(), 1);
+
+        // Same set, only transforms moving: waits for them to stop.
+        let built = vec![(a, moved(0.0)), (b, moved(0.0))];
+        let (mut seen, mut frames) = (Vec::new(), 0);
+        assert!(!(1..=SETTLE_FRAMES * 2).any(|f| settle(&built, &mut seen, &mut frames, &[(a, moved(f as f32)), (b, moved(0.0))])));
+    }
 }
