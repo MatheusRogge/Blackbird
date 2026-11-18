@@ -434,7 +434,12 @@ fn local_visibility(slot: u32, pos_ws: vec3<f32>, shadow_N: vec3<f32>, pixel: ve
         }
         return light_shadow_tap(slot, pos_ws, L_ws, true);
     }
-    return min(local_shadow_of(slot, pos_ws, shadow_N, pixel), contact_shadow(geo_N, pos_ws, L_ws, max_length, contact_glass));
+    let shadow = local_shadow_of(slot, pos_ws, shadow_N, pixel);
+    // Already black in the mask's 8 bits: the contact march can only keep it there.
+    if max(shadow.r, max(shadow.g, shadow.b)) < 0.5 / 255.0 {
+        return shadow;
+    }
+    return min(shadow, contact_shadow(geo_N, pos_ws, L_ws, max_length, contact_glass));
 }
 
 fn octahedral_encode(n: vec3<f32>) -> vec2<f32> {
