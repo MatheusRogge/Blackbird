@@ -81,7 +81,7 @@ Only assets reachable from the roots ship. A resolver that reads extra files mus
 
 The `dev` profile builds dependencies at `opt-level = 2` (workspace crates stay unoptimized): unoptimized wgpu costs several times more CPU per draw, which made debug frame timings misleading.
 
-Verify changes with `cargo test -p <crate>` / `cargo clippy -p <crate>` for the crates you touched (plus dependents when a public API changes). Don't run `cargo test --workspace` locally: it builds every crate in test mode and is heavy. CI (`.github/workflows/rust.yml`) runs the full `cargo build` and `cargo test` on `master`. The `gltf` package name collides with the crates.io dependency, so use `-p gltf@0.1.0`.
+Verify changes with `cargo test -p <crate>` / `cargo clippy -p <crate>` for the crates you touched (plus dependents when a public API changes). Don't run `cargo test --workspace` locally: it builds every crate in test mode and is heavy. CI (`.github/workflows/rust.yml`) runs the full `cargo build` and `cargo test` on `main`. The `gltf` package name collides with the crates.io dependency, so use `-p gltf@0.1.0`.
 
 ## Conventions
 
