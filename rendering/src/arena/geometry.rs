@@ -8,15 +8,21 @@ use engine_core::{
 };
 use bytemuck::Zeroable;
 use offset_allocator::{Allocation, Allocator};
+use ultraviolet::Mat4;
 
 use crate::{
+    arena::GrowableBuffer,
     bounds::Aabb,
-    mesh::{Mesh, Vertex},
+    mesh::{Mesh, SkinWeights, Vertex},
 };
 
 const INITIAL_VERTICES: u32 = 256 * 1024;
 const INITIAL_INDICES: u32 = 1024 * 1024;
 const INITIAL_INSTANCES: u32 = 1024;
+const INITIAL_WEIGHTS: u32 = 64 * 1024;
+
+const SKINNING_SHADER: &str = include_str!("skinning.wgsl");
+const SKINNING_WORKGROUP: u32 = 64;
 
 /// Per-mesh entry of the instance buffer. Mirrors `Model` in `gbuffer.wgsl`,
 /// `shadow.wgsl` and `lighting.wgsl`.
@@ -68,6 +74,12 @@ fn geometry_key(mesh: &Mesh) -> GeometryKey {
     (Arc::as_ptr(&mesh.vertices) as *const () as usize, Arc::as_ptr(&mesh.indices) as *const () as usize)
 }
 
+/// The address of a skin's weights, if it has one for every vertex (a mismatched skin is drawn
+/// unskinned).
+fn skin_key(mesh: &Mesh) -> Option<usize> {
+    mesh.skin.as_ref().filter(|s| s.weights.len() == mesh.vertices.len()).map(|s| Arc::as_ptr(&s.weights) as *const () as usize)
+}
+
 struct Geometry {
     vertex: Allocation,
     index: Allocation,
@@ -80,9 +92,80 @@ struct Geometry {
     _data: (Arc<[Vertex]>, Arc<[u32]>),
 }
 
+/// A skin's per-vertex weights, by the address of their `Arc`, shared like `Geometry`.
+struct Weights {
+    allocation: Allocation,
+    /// Joints the weights reference: the matrices a skin must supply.
+    joint_count: u32,
+    users: u32,
+    _data: Arc<[SkinWeights]>,
+}
+
+/// A skinned mesh's own vertex range, which `skin` writes from its bind pose every frame.
+struct Skinned {
+    output: Allocation,
+    weights: usize,
+    source: u32,
+    count: u32,
+    bind_bounds: Aabb,
+}
+
 struct MeshSlot {
     geometry: GeometryKey,
+    skin: Option<Skinned>,
     draw: MeshDraw,
+}
+
+/// Mirrors `Job` in skinning.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinJob {
+    src: u32,
+    dst: u32,
+    count: u32,
+    weights: u32,
+    matrices: u32,
+    _pad: [u32; 3],
+}
+
+struct Skinning {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    matrices: GrowableBuffer,
+    jobs: GrowableBuffer,
+}
+
+impl Skinning {
+    fn new(device: &wgpu::Device) -> Self {
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skinning_bgl"),
+            entries: &[storage(0, false), storage(1, true), storage(2, true), storage(3, true)],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("skinning"),
+            source: wgpu::ShaderSource::Wgsl(SKINNING_SHADER.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("skinning"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("skinning_layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        Self { pipeline, layout, matrices: GrowableBuffer::new("skin_matrices", usage), jobs: GrowableBuffer::new("skin_jobs", usage) }
+    }
 }
 
 struct Pool {
@@ -110,10 +193,15 @@ impl Pool {
     }
 
     fn alloc(&mut self, queue: &wgpu::Queue, data: &[u8]) -> Option<Allocation> {
-        let count = (data.len() as u64 / self.stride) as u32;
+        let allocation = self.reserve((data.len() as u64 / self.stride) as u32)?;
+        queue.write_buffer(&self.buffer, allocation.offset as u64 * self.stride, data);
+        Some(allocation)
+    }
+
+    /// Room for `count` elements, left as it is.
+    fn reserve(&mut self, count: u32) -> Option<Allocation> {
         let allocation = self.allocator.allocate(count)?;
         self.used += self.allocator.allocation_size(allocation);
-        queue.write_buffer(&self.buffer, allocation.offset as u64 * self.stride, data);
         Some(allocation)
     }
 
@@ -131,6 +219,9 @@ impl Pool {
 pub struct GeometryArena {
     vertices: Pool,
     indices: Pool,
+    weights: Pool,
+    skin_weights: HashMap<usize, Weights>,
+    skinning: Option<Skinning>,
     instances: wgpu::Buffer,
     instance_capacity: u32,
     free_instances: Vec<u32>,
@@ -143,7 +234,7 @@ pub struct GeometryArena {
 
 impl GeometryArena {
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_capacity(device, INITIAL_VERTICES, INITIAL_INDICES, INITIAL_INSTANCES)
+        Self::with_capacity(device, INITIAL_VERTICES, INITIAL_INDICES, INITIAL_WEIGHTS, INITIAL_INSTANCES)
     }
 
     pub fn instance_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -168,15 +259,19 @@ impl GeometryArena {
         })
     }
 
-    fn with_capacity(device: &wgpu::Device, vertices: u32, indices: u32, instances: u32) -> Self {
+    fn with_capacity(device: &wgpu::Device, vertices: u32, indices: u32, weights: u32, instances: u32) -> Self {
         Self {
             vertices: Pool::new(
                 device,
                 "geometry_vertices",
-                wgpu::BufferUsages::VERTEX,
+                // Storage for `skin` to write skinned vertices.
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
                 size_of::<Vertex>() as u64,
                 vertices,
             ),
+            weights: Pool::new(device, "geometry_skin_weights", wgpu::BufferUsages::STORAGE, size_of::<SkinWeights>() as u64, weights),
+            skin_weights: HashMap::new(),
+            skinning: None,
             indices: Pool::new(
                 device,
                 "geometry_indices",
@@ -200,14 +295,22 @@ impl GeometryArena {
     /// `Arc`s moves to the new data; vertices edited in place keep their old GPU data.
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
         let meshes = world.get_entity_handles::<Mesh>();
-        let live: HashMap<EntityKey, GeometryKey> = meshes.iter().map(|h| (h.id, geometry_key(h.entity))).collect();
+        let live: HashMap<EntityKey, (GeometryKey, Option<usize>)> =
+            meshes.iter().map(|h| (h.id, (geometry_key(h.entity), skin_key(h.entity)))).collect();
 
         let (geometries, free_instances) = (&mut self.geometries, &mut self.free_instances);
+        let (vertices, skin_weights) = (&mut self.vertices, &mut self.skin_weights);
         self.meshes.retain(|key, slot| {
-            let keep = live.get(key) == Some(&slot.geometry);
+            let keep = live.get(key) == Some(&(slot.geometry, slot.skin.as_ref().map(|s| s.weights)));
             if !keep {
                 if let Some(geometry) = geometries.get_mut(&slot.geometry) {
                     geometry.users -= 1;
+                }
+                if let Some(skinned) = &slot.skin {
+                    vertices.free(skinned.output);
+                    if let Some(weights) = skin_weights.get_mut(&skinned.weights) {
+                        weights.users -= 1;
+                    }
                 }
                 free_instances.push(slot.draw.instance);
             }
@@ -233,8 +336,74 @@ impl GeometryArena {
             }
             keep
         });
+        let weights = &mut self.weights;
+        self.skin_weights.retain(|_, w| {
+            let keep = w.users > 0;
+            if !keep {
+                weights.free(w.allocation);
+            }
+            keep
+        });
 
+        self.skin(device, queue, &meshes);
         self.write_instances(device, queue, &meshes);
+    }
+
+    /// Writes every skinned mesh's vertices for this frame's joint matrices into its own range,
+    /// in a submission of its own (before the frame's, so every pass draws them), and moves its
+    /// bounds to enclose them: the union of its bind-pose bounds under each joint matrix, which
+    /// holds every blend of them.
+    fn skin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[EntityHandle<'_, Mesh>]) {
+        let mut jobs = Vec::new();
+        let mut matrices: Vec<[[f32; 4]; 4]> = Vec::new();
+        let mut widest = 0;
+        for handle in meshes {
+            let (Some(slot), Some(skin)) = (self.meshes.get_mut(&handle.id), &handle.entity.skin) else { continue };
+            let Some(skinned) = &slot.skin else { continue };
+            let weights = &self.skin_weights[&skinned.weights];
+            let first = matrices.len() as u32;
+            // Joints a skin doesn't supply stay at their bind pose.
+            let joints = (0..weights.joint_count as usize).map(|j| skin.joint_matrices.get(j).copied().unwrap_or_else(Mat4::identity));
+            let mut bounds = Aabb::empty();
+            for m in joints {
+                bounds = bounds.union(&skinned.bind_bounds.transformed(m));
+                matrices.push(m.into());
+            }
+            slot.draw.bounds = bounds;
+            widest = widest.max(skinned.count);
+            jobs.push(SkinJob {
+                src: skinned.source,
+                dst: skinned.output.offset,
+                count: skinned.count,
+                weights: weights.allocation.offset,
+                matrices: first,
+                _pad: [0; 3],
+            });
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let skinning = self.skinning.get_or_insert_with(|| Skinning::new(device));
+        queue.write_buffer(skinning.matrices.fit(device, size_of_val(matrices.as_slice()) as u64), 0, bytemuck::cast_slice(&matrices));
+        queue.write_buffer(skinning.jobs.fit(device, size_of_val(jobs.as_slice()) as u64), 0, bytemuck::cast_slice(&jobs));
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skinning_bg"),
+            layout: &skinning.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.vertices.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.weights.buffer.as_entire_binding() },
+                skinning.matrices.entry(2),
+                skinning.jobs.entry(3),
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("skinning") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("skinning"), timestamp_writes: None });
+            pass.set_pipeline(&skinning.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(widest.div_ceil(SKINNING_WORKGROUP), jobs.len() as u32, 1);
+        }
+        queue.submit([encoder.finish()]);
     }
 
     fn write_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[EntityHandle<'_, Mesh>]) {
@@ -283,6 +452,20 @@ impl GeometryArena {
                 },
             );
         }
+        let skin = match (&mesh.skin, skin_key(mesh)) {
+            (Some(skin), Some(weights_key)) => {
+                if !self.skin_weights.contains_key(&weights_key) {
+                    let Some(allocation) = self.weights.alloc(queue, bytemuck::cast_slice(&skin.weights)) else { return false };
+                    let joint_count = skin.weights.iter().flat_map(|w| w.joints).max().map_or(0, |j| j + 1);
+                    self.skin_weights.insert(weights_key, Weights { allocation, joint_count, users: 0, _data: Arc::clone(&skin.weights) });
+                }
+                let Some(output) = self.vertices.reserve(mesh.vertices.len() as u32) else { return false };
+                self.skin_weights.get_mut(&weights_key).expect("inserted above").users += 1;
+                self.next_geometry += 1;
+                Some(Skinned { output, weights: weights_key, source: 0, count: mesh.vertices.len() as u32, bind_bounds: Aabb::empty() })
+            }
+            _ => None,
+        };
         let geometry = self.geometries.get_mut(&geometry_key).expect("inserted above");
         geometry.users += 1;
 
@@ -290,14 +473,18 @@ impl GeometryArena {
             self.next_instance += 1;
             self.next_instance - 1
         });
-        let draw = MeshDraw {
-            base_vertex: geometry.base_vertex,
-            indices: geometry.indices.clone(),
-            instance,
-            bounds: geometry.bounds,
-            geometry: geometry.id,
+        // A skinned mesh draws its own vertices, so it is never instanced with another.
+        let (draw, skin) = match skin {
+            Some(skinned) => (
+                MeshDraw { base_vertex: skinned.output.offset as i32, indices: geometry.indices.clone(), instance, bounds: geometry.bounds, geometry: self.next_geometry },
+                Some(Skinned { source: geometry.base_vertex as u32, bind_bounds: geometry.bounds, ..skinned }),
+            ),
+            None => (
+                MeshDraw { base_vertex: geometry.base_vertex, indices: geometry.indices.clone(), instance, bounds: geometry.bounds, geometry: geometry.id },
+                None,
+            ),
         };
-        self.meshes.insert(key, MeshSlot { geometry: geometry_key, draw });
+        self.meshes.insert(key, MeshSlot { geometry: geometry_key, skin, draw });
         true
     }
 
@@ -305,16 +492,20 @@ impl GeometryArena {
     /// compacts away fragmentation.
     fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[EntityHandle<'_, Mesh>]) {
         let unique: HashMap<GeometryKey, &Mesh> = meshes.iter().map(|h| (geometry_key(h.entity), h.entity)).collect();
-        let needed_vertices: u64 = unique.values().map(|m| m.vertices.len() as u64).sum();
+        let skinned = meshes.iter().filter_map(|h| h.entity.skin.as_ref().map(|s| (h.entity.vertices.len() as u64, s)));
+        let needed_vertices: u64 = unique.values().map(|m| m.vertices.len() as u64).sum::<u64>() + skinned.clone().map(|(n, _)| n).sum::<u64>();
         let needed_indices: u64 = unique.values().map(|m| m.indices.len() as u64).sum();
+        let unique_weights: HashMap<usize, u64> = skinned.map(|(_, s)| (Arc::as_ptr(&s.weights) as *const () as usize, s.weights.len() as u64)).collect();
+        let needed_weights: u64 = unique_weights.values().sum();
 
         let mut vertex_cap = grown_capacity(self.vertices.capacity, needed_vertices);
         let mut index_cap = grown_capacity(self.indices.capacity, needed_indices);
+        let mut weight_cap = grown_capacity(self.weights.capacity, needed_weights);
         let generation = self.generation + 1;
         let instance_cap = self.instance_capacity;
 
         loop {
-            *self = Self::with_capacity(device, vertex_cap, index_cap, instance_cap);
+            *self = Self::with_capacity(device, vertex_cap, index_cap, weight_cap, instance_cap);
             self.generation = generation;
 
             let fits = meshes
@@ -331,6 +522,7 @@ impl GeometryArena {
             }
             vertex_cap = vertex_cap.saturating_mul(2);
             index_cap = index_cap.saturating_mul(2);
+            weight_cap = weight_cap.saturating_mul(2);
         }
     }
 

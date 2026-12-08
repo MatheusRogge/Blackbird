@@ -105,8 +105,29 @@ pub struct Mesh {
     pub alpha_mode: AlphaMode,
     /// Rendered without back-face culling, with normals flipped on back faces.
     pub double_sided: bool,
-    /// Local-to-world transform, read every frame. Vertices stay in local space.
+    /// Local-to-world transform, read every frame. Vertices stay in local space. Identity for a
+    /// skinned mesh, whose joint matrices place it.
     pub transform: Mat4,
+    pub skin: Option<Skin>,
+}
+
+/// A vertex's four joints (indices into `Skin::joint_matrices`) and their weights.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkinWeights {
+    pub joints: [u32; 4],
+    /// Sum to 1.
+    pub weights: [f32; 4],
+}
+
+/// Linear blend skinning: the `GeometryArena` writes each frame's skinned vertices (world space)
+/// into the mesh's own range of the vertex buffer, which every pass then draws.
+#[derive(Debug, Clone)]
+pub struct Skin {
+    /// One per vertex, shared like `Mesh::vertices`.
+    pub weights: Arc<[SkinWeights]>,
+    /// Each joint's world matrix times its inverse bind matrix, set by whatever animates it.
+    pub joint_matrices: Vec<Mat4>,
 }
 
 impl Default for Mesh {
@@ -122,6 +143,7 @@ impl Default for Mesh {
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             transform: Mat4::identity(),
+            skin: None,
         }
     }
 }
@@ -144,6 +166,7 @@ impl Mesh {
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             transform: Mat4::identity(),
+            skin: None,
         }
     }
 

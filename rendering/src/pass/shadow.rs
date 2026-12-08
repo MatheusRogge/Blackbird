@@ -468,7 +468,8 @@ impl ShadowPass {
         let mut casters_now = HashMap::with_capacity(self.last_casters.len());
         for caster in opaque.iter().chain(masked).chain(glass) {
             match self.last_casters.remove(&caster.id) {
-                Some((transform, _)) if transform == caster.transform => {}
+                // A skinned mesh moves without its transform changing, but its bounds follow it.
+                Some((transform, old)) if transform == caster.transform && old == caster.bounds => {}
                 Some((_, old)) => moved.push(old.union(&caster.bounds)),
                 None => moved.push(caster.bounds),
             }

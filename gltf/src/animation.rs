@@ -615,6 +615,7 @@ impl GltfScene {
         let document = &self.asset.document;
         let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) else { return };
         let mut stack: Vec<(gltf::Node<'_>, Mat4, bool)> = scene.nodes().map(|n| (n, self.root, false)).collect();
+        let mut worlds = HashMap::new();
         while let Some((node, parent, parent_moved)) = stack.pop() {
             let animated = self.animated_nodes.get(&node.index());
             let local = match animated {
@@ -628,6 +629,12 @@ impl GltfScene {
             stack.extend(node.children().map(|child| (child, transform, moved)));
             if moved {
                 self.place_node(world, node.index(), transform);
+            }
+            worlds.insert(node.index(), transform);
+        }
+        for &(key, skin) in &self.skinned {
+            if let Some(mesh_skin) = world.get_entity_mut::<Mesh>(key).and_then(|m| m.skin.as_mut()) {
+                mesh_skin.joint_matrices = self.skins[skin].joint_matrices(|j| worlds.get(&j).copied());
             }
         }
     }
@@ -643,7 +650,9 @@ impl GltfScene {
 
     fn place_node(&self, world: &mut World, node: usize, transform: Mat4) {
         for &key in self.node_entities.get(&node).into_iter().flatten() {
-            if let Some(mesh) = world.get_entity_mut::<Mesh>(key) {
+            if let Some(mesh) = world.get_entity_mut::<Mesh>(key)
+                && mesh.skin.is_none()
+            {
                 mesh.transform = transform;
             }
         }

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use rendering::{
     TextureAsset,
     camera::Camera,
-    mesh::{AlphaMode, Mat4, MaterialFactors, Mesh, Vertex},
+    mesh::{AlphaMode, Mat4, MaterialFactors, Mesh, Skin, SkinWeights, Vertex},
 };
 use std::{
     borrow::Cow,
@@ -241,6 +241,12 @@ fn build_mesh_primitives(
             }
         }
 
+        let skin = reader.read_joints(0).zip(reader.read_weights(0)).map(|(joints, weights)| {
+            let mut weights: Vec<SkinWeights> = joints.into_u16().zip(weights.into_f32()).map(|(j, w)| skin_weights(j, w)).collect();
+            weights.resize(vertices.len(), skin_weights([0; 4], [0.0; 4]));
+            Skin { weights: weights.into(), joint_matrices: Vec::new() }
+        });
+
         let indices: Vec<u32> = match reader.read_indices() {
             Some(ReadIndices::U32(iter)) => iter.collect(),
             Some(ReadIndices::U16(iter)) => iter.map(|e| e as u32).collect(),
@@ -291,16 +297,21 @@ fn build_mesh_primitives(
             gltf::material::AlphaMode::Mask => AlphaMode::Mask(material.alpha_cutoff().unwrap_or(0.5)),
             gltf::material::AlphaMode::Blend => AlphaMode::Blend,
         };
-        out.push((
-            Mesh::new(vertices, indices, albedo_texture, normal_texture)
-                .with_material(factors, metallic_roughness_texture, emissive_texture)
-                .with_alpha_mode(alpha_mode)
-                .with_double_sided(material.double_sided()),
-            material.index(),
-        ));
+        let mut built = Mesh::new(vertices, indices, albedo_texture, normal_texture)
+            .with_material(factors, metallic_roughness_texture, emissive_texture)
+            .with_alpha_mode(alpha_mode)
+            .with_double_sided(material.double_sided());
+        built.skin = skin;
+        out.push((built, material.index()));
     }
 
     out
+}
+
+/// Weights normalized to sum to 1; a vertex with none follows its first joint.
+fn skin_weights(joints: [u16; 4], weights: [f32; 4]) -> SkinWeights {
+    let sum: f32 = weights.iter().sum();
+    SkinWeights { joints: joints.map(u32::from), weights: if sum > 0.0 { weights.map(|w| w / sum) } else { [1.0, 0.0, 0.0, 0.0] } }
 }
 
 /// `KHR_materials_diffuse_transmission`'s factors, which the `gltf` crate doesn't parse. Its
@@ -354,6 +365,29 @@ fn visit_scene<'a>(document: &'a gltf::Document, mut f: impl FnMut(gltf::Node<'a
     }
 }
 
+/// A glTF skin: its joint nodes and their inverse bind matrices.
+pub(crate) struct SkinData {
+    pub(crate) joints: Vec<usize>,
+    inverse_binds: Vec<Mat4>,
+}
+
+impl SkinData {
+    fn read(skin: &gltf::Skin<'_>, buffers: &[gltf::buffer::Data]) -> Self {
+        let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+        let inverse_binds = skin
+            .reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()))
+            .read_inverse_bind_matrices()
+            .map_or_else(|| vec![Mat4::identity(); joints.len()], |it| it.map(Mat4::from).collect());
+        Self { joints, inverse_binds }
+    }
+
+    /// Each joint's world matrix (by node, identity for a node it can't place) times its inverse
+    /// bind matrix: the matrices `Skin::joint_matrices` holds.
+    pub(crate) fn joint_matrices(&self, world: impl Fn(usize) -> Option<Mat4>) -> Vec<Mat4> {
+        self.joints.iter().zip(&self.inverse_binds).map(|(&j, &ib)| world(j).unwrap_or_else(Mat4::identity) * ib).collect()
+    }
+}
+
 fn mesh_nodes(document: &gltf::Document) -> Vec<(usize, Mat4)> {
     let mut out = Vec::new();
     visit_scene(document, |node, world| {
@@ -390,6 +424,11 @@ pub struct GltfScene {
     animated_nodes: HashMap<usize, animation::Trs>,
     /// What animation overwrote on entities, for `reset_animation`.
     originals: HashMap<animation::Target, engine_core::animation::Value>,
+    skins: Vec<SkinData>,
+    /// Skinned mesh entities and their skin's index.
+    skinned: Vec<(EntityKey, usize)>,
+    /// Every node's world matrix in the glTF's rest pose, to place skins while loading.
+    rest_worlds: HashMap<usize, Mat4>,
 }
 
 impl GltfScene {
@@ -403,6 +442,15 @@ impl GltfScene {
             animated_nodes: HashMap::new(),
             originals: HashMap::new(),
             pending: mesh_nodes(&asset.document),
+            skins: asset.document.skins().map(|s| SkinData::read(&s, &asset.buffers)).collect(),
+            skinned: Vec::new(),
+            rest_worlds: {
+                let mut worlds = HashMap::new();
+                visit_scene(&asset.document, |node, world| {
+                    worlds.insert(node.index(), world);
+                });
+                worlds
+            },
             root: Mat4::identity(),
             asset,
             next_node: 0,
@@ -464,9 +512,9 @@ impl GltfScene {
 
         let end = (self.next_node + count).min(self.pending.len());
         for &(node_index, transform) in &self.pending[self.next_node..end] {
-            let Some(mesh) = self.asset.document.nodes().nth(node_index).and_then(|n| n.mesh()) else {
-                continue;
-            };
+            let Some(node) = self.asset.document.nodes().nth(node_index) else { continue };
+            let Some(mesh) = node.mesh() else { continue };
+            let skin = node.skin().map(|s| s.index()).filter(|&s| s < self.skins.len());
             let (buffers, images, textures) = (&self.asset.buffers, &self.asset.images, &mut self.textures);
             let primitives = self
                 .built_meshes
@@ -474,7 +522,23 @@ impl GltfScene {
                 .or_insert_with(|| build_mesh_primitives(&mesh, buffers, images, textures));
             let keys = self.node_entities.entry(node_index).or_default();
             for (entity, material) in primitives.iter() {
-                let key = world.add_entity(entity.clone().with_transform(self.root * transform));
+                let mut entity = entity.clone();
+                // glTF places a skinned mesh by its joints alone, ignoring its node's transform.
+                match (skin, &mut entity.skin) {
+                    (Some(skin), Some(mesh_skin)) => {
+                        let (root, rest) = (self.root, &self.rest_worlds);
+                        mesh_skin.joint_matrices = self.skins[skin].joint_matrices(|j| rest.get(&j).map(|&w| root * w));
+                    }
+                    _ => {
+                        entity.skin = None;
+                        entity.transform = self.root * transform;
+                    }
+                }
+                let skinned = entity.skin.is_some();
+                let key = world.add_entity(entity);
+                if let Some(skin) = skin.filter(|_| skinned) {
+                    self.skinned.push((key, skin));
+                }
                 keys.push(key);
                 if let Some(material) = *material {
                     self.material_meshes.entry(material).or_default().push(key);
@@ -484,6 +548,7 @@ impl GltfScene {
         self.next_node = end;
         if self.next_node >= self.pending.len() {
             self.built_meshes.clear();
+            self.rest_worlds.clear();
         }
 
         !self.is_complete()
@@ -529,6 +594,12 @@ fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> Has
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skin_weights_are_normalized() {
+        assert_eq!(skin_weights([3, 1, 0, 0], [2.0, 2.0, 0.0, 0.0]).weights, [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(skin_weights([3, 1, 0, 0], [0.0; 4]), SkinWeights { joints: [3, 1, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] });
+    }
 
     #[test]
     fn primitives_with_out_of_range_indices_are_skipped() {
