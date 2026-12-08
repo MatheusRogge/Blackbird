@@ -20,7 +20,7 @@ use std::{
 };
 
 use crate::{
-    manifest::{ManifestEntry, content_hash},
+    manifest::content_hash,
     path::to_logical,
     source::AssetSource,
 };
@@ -218,10 +218,6 @@ impl PackReader {
             .binary_search_by(|e| e.path.as_str().cmp(path))
             .ok()
             .map(|i| &self.entries[i])
-    }
-
-    pub fn manifest_entries(&self) -> impl Iterator<Item = ManifestEntry> + '_ {
-        self.entries.iter().map(|e| ManifestEntry { path: e.path.clone(), size: e.raw_len, hash: e.hash })
     }
 
     pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {

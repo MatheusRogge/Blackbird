@@ -274,17 +274,6 @@ impl AssetManager {
         downcast_loaded(resolve_with(resolver.as_ref(), self.source.as_ref(), &path)?)
     }
 
-    pub fn load_asset_from<A>(
-        &self,
-        path: impl AsRef<Path>,
-        base_path: impl AsRef<Path>,
-    ) -> Result<Arc<A>, AssetError>
-    where
-        A: Asset,
-    {
-        self.load_asset(base_path.as_ref().join(path.as_ref()))
-    }
-
     pub fn load_async<A: Asset>(&self, path: impl AsRef<Path>) -> AssetLoadHandle<A> {
         let path = path::normalize(path.as_ref());
         self.check_manifest(&path);

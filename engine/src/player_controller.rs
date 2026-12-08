@@ -32,10 +32,6 @@ impl PlayerController {
         self.controlled = Some(key);
     }
 
-    pub fn detach(&mut self) {
-        self.controlled = None;
-    }
-
     pub fn tick<E: Controllable>(&mut self, engine: &mut Engine, delta: f32) {
         let events: Vec<InputEvent> = std::iter::from_fn(|| engine.input().pop()).collect();
 

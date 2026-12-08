@@ -331,17 +331,6 @@ impl RenderGraph {
         self.ctx.alloc_resource_id(ResourceDescriptor::ExternalView)
     }
 
-    pub fn import_texture(&mut self, view: wgpu::TextureView) -> ResourceId {
-        let id = self.ctx.alloc_resource_id(ResourceDescriptor::ExternalView);
-
-        if let Some(res) = self.ctx.resources.get_mut(&id) {
-            res.resource = Some(AllocatedResource::ExternalView(view));
-            res.version = 1;
-        }
-
-        id
-    }
-
     pub fn update_imported(&mut self, resource_id: ResourceId, view: wgpu::TextureView) -> bool {
         let Some(resource) = self.ctx.resources.get_mut(&resource_id) else {
             return false;

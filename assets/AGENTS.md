@@ -31,7 +31,7 @@ add_resolver(ext, resolver)            // case-insensitive, no leading dot
 init_executor(Arc<dyn Executor>)       // Engine::new does this when engine has "assets"
 set_source(Arc<dyn AssetSource>)       // default: DirectorySource beside the executable
 set_manifest(AssetManifest)            // loads outside it log a warning
-load_asset::<A>(path) / load_asset_from::<A>(path, base) / load_async::<A>(path)
+load_asset::<A>(path) / load_async::<A>(path)
 collect(&roots) -> Result<AssetManifest, AssetError>   // BFS over resolver dependencies
 ```
 - Relative paths resolve against the source root. `DirectorySource` passes absolute paths straight to the filesystem, which the editor relies on. `PackSource` rejects them.

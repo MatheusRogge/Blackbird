@@ -213,14 +213,6 @@ impl Mesh {
         self
     }
 
-    pub fn get_indices_count(&self) -> usize {
-        self.indices.len()
-    }
-
-    pub fn get_vertices_count(&self) -> usize {
-        self.vertices.len()
-    }
-
     pub fn get_vertex_buffer_content(&self) -> &[u8] {
         bytemuck::cast_slice(&self.vertices)
     }
@@ -231,43 +223,3 @@ impl Mesh {
 }
 
 impl Entity for Mesh {}
-
-#[derive(Clone, Default)]
-pub struct MeshBatch {
-    pub meshes: Vec<Mesh>,
-    pub viewport_width: u32,
-    pub viewport_height: u32,
-}
-
-impl MeshBatch {
-    pub fn is_empty(&self) -> bool {
-        self.meshes.is_empty()
-    }
-
-    pub fn packed_vertices(&self) -> Vec<Vertex> {
-        self.meshes
-            .iter()
-            .flat_map(|m| m.vertices.iter().copied())
-            .collect()
-    }
-
-    pub fn packed_indices(&self) -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut base: u32 = 0;
-        for mesh in &self.meshes {
-            for &idx in mesh.indices.iter() {
-                out.push(idx + base);
-            }
-            base += mesh.vertices.len() as u32;
-        }
-        out
-    }
-
-    pub fn total_vertex_count(&self) -> usize {
-        self.meshes.iter().map(|m| m.vertices.len()).sum()
-    }
-
-    pub fn total_index_count(&self) -> usize {
-        self.meshes.iter().map(|m| m.indices.len()).sum()
-    }
-}
