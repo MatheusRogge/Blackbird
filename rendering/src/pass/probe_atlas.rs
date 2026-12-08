@@ -89,6 +89,8 @@ pub struct ProbeAtlasOutputs {
 pub struct ProbeSlice {
     pub phase: u32,
     pub interval: u32,
+    /// Set by `probe_trace` when it traced the slice this frame, which `probe_update` needs.
+    pub traced: bool,
 }
 
 pub struct ProbeAtlasPass {
@@ -137,7 +139,7 @@ impl ProbeAtlasPass {
         });
 
         let current_atlas = Arc::new(AtomicUsize::new(0));
-        let update_slice = Arc::new(Mutex::new(ProbeSlice { phase: 0, interval: 1 }));
+        let update_slice = Arc::new(Mutex::new(ProbeSlice { phase: 0, interval: 1, traced: false }));
         let outputs = ProbeAtlasOutputs {
             irradiance_atlas_ids,
             visibility_atlas_ids,
@@ -208,7 +210,7 @@ impl Pass for ProbeAtlasPass {
         let interval = flags.ddgi_update_interval.max(1);
         drop(flags);
         let phase = self.frame % interval;
-        *self.update_slice.lock().expect("update_slice poisoned") = ProbeSlice { phase, interval };
+        *self.update_slice.lock().expect("update_slice poisoned") = ProbeSlice { phase, interval, traced: false };
         self.frame = (phase + 1) % interval;
 
         let max_ray_distance = {

@@ -9,7 +9,8 @@ struct BvhInfo {
     node_count: u32,
     tri_count:  u32,
     enabled:    u32,
-    _pad:       u32,
+    // The static BLAS's root: its nodes are in world space, unlike the moving meshes' own.
+    static_root: u32,
 }
 
 struct CameraUniforms {
@@ -116,7 +117,7 @@ fn vs_bvh(
         return behind;
     }
 
-    let node = bvh_nodes[ii];
+    let node = bvh_nodes[bvh_info.static_root + ii];
     let is_leaf = (node.right_or_prim_count & 0x80000000u) != 0u;
 
     if overlay.bvh_leaves_only == 1u && !is_leaf {

@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::world::World;
@@ -46,6 +46,7 @@ pub struct ProbeTracePass {
     bvh_nodes_id: ResourceId,
     bvh_tris_id: ResourceId,
     bvh_info_id: ResourceId,
+    bvh_instances_id: ResourceId,
     probe_params_id: ResourceId,
     sky_buffer_id: ResourceId,
     point_buffer_id: ResourceId,
@@ -58,6 +59,7 @@ pub struct ProbeTracePass {
     visibility_atlas_ids: [ResourceId; 2],
     current_atlas: Arc<AtomicUsize>,
     update_slice: Arc<Mutex<ProbeSlice>>,
+    bvh_ready: Arc<AtomicBool>,
     pipeline: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout, wgpu::Sampler)>,
     /// `bind_groups[i]` reads probe atlas `i`, for the bounces after the first. The atlases are
     /// `history_reads`: `probe_update` writes them from this pass's rays.
@@ -97,6 +99,7 @@ impl ProbeTracePass {
                 bvh_nodes_id: bvh.nodes_id,
                 bvh_tris_id: bvh.tris_id,
                 bvh_info_id: bvh.info_id,
+                bvh_instances_id: bvh.instances_id,
                 probe_params_id: probe_atlas.probe_params_id,
                 sky_buffer_id: light_buffers.sky_buffer_id,
                 point_buffer_id: light_buffers.point_buffer_id,
@@ -109,6 +112,7 @@ impl ProbeTracePass {
                 visibility_atlas_ids: probe_atlas.visibility_atlas_ids,
                 current_atlas: Arc::clone(&probe_atlas.current_atlas),
                 update_slice: Arc::clone(&probe_atlas.update_slice),
+                bvh_ready: Arc::clone(&bvh.ready),
                 pipeline: None,
                 bind_groups: [None, None],
                 frame_uniform_id,
@@ -179,6 +183,7 @@ impl PassDesc for ProbeTracePass {
             self.bvh_nodes_id,
             self.bvh_tris_id,
             self.bvh_info_id,
+            self.bvh_instances_id,
             self.probe_params_id,
             self.sky_buffer_id,
             self.point_buffer_id,
@@ -210,12 +215,19 @@ impl Pass for ProbeTracePass {
         ctx: &PassContext<'_>,
         world: &World,
     ) {
+        // Rays into an empty BVH would land in the probes as black, at the hysteresis-free first
+        // update, leaving them to climb out slowly once it's built (the static BLAS is built off
+        // the render thread, so the first frames have none).
+        if !self.bvh_ready.load(Ordering::Relaxed) {
+            return;
+        }
         self.frame_index = self.frame_index.wrapping_add(1);
         let slice = *self.update_slice.lock().expect("update_slice poisoned");
 
         let Some(&bvh_nodes_buf) = ctx.buffers.get(&self.bvh_nodes_id) else { return };
         let Some(&bvh_tris_buf) = ctx.buffers.get(&self.bvh_tris_id) else { return };
         let Some(&bvh_info_buf) = ctx.buffers.get(&self.bvh_info_id) else { return };
+        let Some(&bvh_instances_buf) = ctx.buffers.get(&self.bvh_instances_id) else { return };
         let Some(&probe_params_buf) = ctx.buffers.get(&self.probe_params_id) else { return };
         let Some(&sky_buf) = ctx.buffers.get(&self.sky_buffer_id) else { return };
         let Some(&counts_buf) = ctx.buffers.get(&self.counts_buffer_id) else { return };
@@ -366,6 +378,8 @@ impl Pass for ProbeTracePass {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    // 15: BVH instances
+                    storage_entry(15),
                 ],
             });
 
@@ -414,6 +428,7 @@ impl Pass for ProbeTracePass {
                     wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(irradiance_view) },
                     wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(visibility_view) },
                     wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(sampler) },
+                    wgpu::BindGroupEntry { binding: 15, resource: bvh_instances_buf.binding() },
                 ],
             }));
         }
@@ -426,5 +441,6 @@ impl Pass for ProbeTracePass {
         compute_pass.set_pipeline(pipeline);
         compute_pass.set_bind_group(0, bg, &[]);
         compute_pass.dispatch_workgroups(RAYS_PER_PROBE / WORKGROUP_SIZE, PROBE_COUNT.div_ceil(slice.interval), 1);
+        self.update_slice.lock().expect("update_slice poisoned").traced = true;
     }
 }

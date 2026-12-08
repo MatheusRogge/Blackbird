@@ -17,11 +17,18 @@ struct BvhTriangle {
     v2: vec3<f32>, emissive: u32,          // see `unpack_emissive`
 }
 
+// Mirrors rendering::bvh::BvhInstance.
+struct BvhInstance {
+    world_to_local: array<vec4<f32>, 3>,
+    blas_root:      u32,
+    _pad0: u32, _pad1: u32, _pad2: u32,
+}
+
 struct BvhInfo {
     node_count: u32,
     tri_count:  u32,
     enabled:    u32,
-    _pad:       u32,
+    static_root: u32,
 }
 
 // ── Other structures ──────────────────────────────────────────────────────────
@@ -132,6 +139,7 @@ struct TraceResult {
 @group(0) @binding(12) var irradiance_atlas: texture_2d<f32>;
 @group(0) @binding(13) var visibility_atlas: texture_2d<f32>;
 @group(0) @binding(14) var probe_sampler: sampler;
+@group(0) @binding(15) var<storage, read> bvh_instances: array<BvhInstance>;
 
 // Shadow rays start this far off the surface, as a fraction of the probe spacing.
 const SHADOW_BIAS: f32 = 0.002;
@@ -172,6 +180,22 @@ fn ray_tri_hit(ro: vec3<f32>, rd: vec3<f32>, v0: vec3<f32>, v1: vec3<f32>, v2: v
 
 // ── Iterative BVH traversal ───────────────────────────────────────────────────
 
+// A world-space point or direction in an instance's space.
+fn instance_point(inst: BvhInstance, p: vec3<f32>) -> vec3<f32> {
+    let q = vec4f(p, 1.0);
+    return vec3f(dot(inst.world_to_local[0], q), dot(inst.world_to_local[1], q), dot(inst.world_to_local[2], q));
+}
+
+fn instance_dir(inst: BvhInstance, d: vec3<f32>) -> vec3<f32> {
+    return vec3f(dot(inst.world_to_local[0].xyz, d), dot(inst.world_to_local[1].xyz, d), dot(inst.world_to_local[2].xyz, d));
+}
+
+// A local normal in world space: the transpose of world_to_local (the inverse transpose of the
+// mesh transform), which keeps front faces facing out under mirroring.
+fn instance_normal(inst: BvhInstance, n: vec3<f32>) -> vec3<f32> {
+    return inst.world_to_local[0].xyz * n.x + inst.world_to_local[1].xyz * n.y + inst.world_to_local[2].xyz * n.z;
+}
+
 // Seeded per ray in `main`, advanced by the light sampling.
 var<private> rng_state: u32;
 // The ray's seed, for draws that must not depend on the order triangles are tested in.
@@ -192,55 +216,79 @@ fn hash_u32(x: u32) -> u32 {
 
 // Alpha-tested (cut-out) triangles store the fraction of their area that is solid. A ray passes
 // through the rest with that probability; the probes' temporal blend averages it into partial
-// occlusion. The draw hashes the ray's seed with the triangle's first vertex, so it doesn't
-// depend on the traversal order: drawn from a stream advanced per test, it changed with the BVH's
-// layout, and so did every later draw of the ray (the light sampling), shifting the GI.
-fn passes_cutout(tri: BvhTriangle) -> bool {
+// occlusion. The draw hashes the ray's seed with the triangle's first vertex (local, so with its
+// instance too, or copies of a mesh would let the same rays through), so it doesn't depend on the
+// traversal order: drawn from a stream advanced per test, it changed with the BVH's layout, and
+// so did every later draw of the ray (the light sampling), shifting the GI.
+fn passes_cutout(tri: BvhTriangle, instance: u32) -> bool {
     let coverage = unpack4x8unorm(tri.roughness_coverage).y;
     if coverage >= 1.0 {
         return false;
     }
     let v = bitcast<vec3<u32>>(tri.v0);
-    let h = hash_u32(ray_seed ^ hash_u32(v.x ^ hash_u32(v.y ^ hash_u32(v.z))));
+    let h = hash_u32(ray_seed ^ hash_u32(instance ^ hash_u32(v.x ^ hash_u32(v.y ^ hash_u32(v.z)))));
     return f32(h >> 8u) / 16777216.0 >= coverage;
 }
 
 // With `any_hit`, returns at the first hit closer than `max_dist` (for shadow rays), without the
-// closest-hit position, normal or triangle.
-fn bvh_trace(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32, any_hit: bool) -> TraceResult {
+// closest-hit position, normal or triangle. Walks the TLAS in world space; at a leaf, the ray moves
+// into that instance's space for its BLAS (a ray parameter is the same distance in both spaces)
+// and back once the stack drops to where the BLAS began.
+fn bvh_trace(ro_ws: vec3<f32>, rd_ws: vec3<f32>, max_dist: f32, any_hit: bool) -> TraceResult {
     var result: TraceResult;
     result.hit  = false;
     result.dist = max_dist;
 
-    let inv_rd = 1.0 / rd;
+    var ro = ro_ws;
+    var rd = rd_ws;
+    var inv_rd = 1.0 / rd;
     var stack: array<u32, 64>;
     var sp: i32 = 1;
     stack[0] = 0u;
+    // Stack entries from here up are BLAS nodes; -1 while in the TLAS.
+    var blas_base: i32 = -1;
+    var instance = 0u;
 
     while sp > 0 {
+        if sp == blas_base {
+            ro = ro_ws;
+            rd = rd_ws;
+            inv_rd = 1.0 / rd;
+            blas_base = -1;
+        }
         sp -= 1;
         let node = bvh_nodes[stack[sp]];
 
         if ray_aabb_hit(ro, inv_rd, node.aabb_min, node.aabb_max, result.dist) < 0.0 { continue; }
 
         if (node.right_or_prim_count & 0x80000000u) != 0u {
-            // Leaf — test each triangle.
             let first = node.left_or_first_prim;
+            if blas_base < 0 {
+                // TLAS leaf: one instance.
+                instance = first;
+                let inst = bvh_instances[first];
+                ro = instance_point(inst, ro_ws);
+                rd = instance_dir(inst, rd_ws);
+                inv_rd = 1.0 / rd;
+                blas_base = sp;
+                stack[sp] = inst.blas_root;
+                sp += 1;
+                continue;
+            }
             let count = node.right_or_prim_count & 0x7FFFFFFFu;
             for (var i = 0u; i < count; i++) {
                 let tri = bvh_tris[first + i];
                 let t = ray_tri_hit(ro, rd, tri.v0, tri.v1, tri.v2);
-                if t > 0.0 && t < result.dist && !passes_cutout(tri) {
+                if t > 0.0 && t < result.dist && !passes_cutout(tri, instance) {
                     result.hit    = true;
                     result.dist   = t;
                     if any_hit { return result; }
-                    result.pos    = ro + rd * t;
-                    let e1 = tri.v1 - tri.v0;
-                    let e2 = tri.v2 - tri.v0;
-                    var n = normalize(cross(e1, e2));
-                    let behind = dot(n, rd) > 0.0;
-                    if behind { n = -n; }
-                    result.normal = n;
+                    result.pos    = ro_ws + rd_ws * t;
+                    let n_local = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
+                    // The same sign as in world space: dot(M⁻ᵀn, d) = dot(n, M⁻¹d).
+                    let behind = dot(n_local, rd) > 0.0;
+                    let n = normalize(instance_normal(bvh_instances[instance], n_local));
+                    result.normal = select(n, -n, behind);
                     result.tri    = first + i;
                     result.backface = behind && unpack4x8unorm(tri.roughness_coverage).z < 0.5;
                 }

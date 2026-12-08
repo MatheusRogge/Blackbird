@@ -237,6 +237,9 @@ impl Pass for ProbeUpdatePass {
         ctx: &PassContext<'_>,
         _world: &World,
     ) {
+        if !self.update_slice.lock().expect("update_slice poisoned").traced {
+            return;
+        }
         let Some(&radiance_buf)    = ctx.buffers.get(&self.ray_radiance_id)  else { return };
         let Some(&direction_buf)   = ctx.buffers.get(&self.ray_direction_id) else { return };
         let Some(&probe_params_buf) = ctx.buffers.get(&self.probe_params_id)  else { return };

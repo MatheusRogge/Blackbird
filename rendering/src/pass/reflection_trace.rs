@@ -48,7 +48,7 @@ pub struct ReflectionTracePass {
     /// The half-resolution (glossy) and quarter-resolution (rough) traces, for this surface size.
     traced: Option<((u32, u32), wgpu::TextureView, wgpu::TextureView)>,
     /// Keyed by the addresses of every view and buffer in them.
-    trace_bg: Option<([usize; 11], wgpu::BindGroup)>,
+    trace_bg: Option<([usize; 13], wgpu::BindGroup)>,
     resolve_bg: Option<([usize; 7], wgpu::BindGroup)>,
     bindings: LightingBindings,
 
@@ -61,6 +61,7 @@ pub struct ReflectionTracePass {
     bvh_nodes_id: ResourceId,
     bvh_tris_id: ResourceId,
     bvh_info_id: ResourceId,
+    bvh_instances_id: ResourceId,
     debug_flags_id: ResourceId,
     output_id: ResourceId,
     ray_length_id: ResourceId,
@@ -101,6 +102,7 @@ impl ReflectionTracePass {
             bvh_nodes_id: inputs.bvh.nodes_id,
             bvh_tris_id: inputs.bvh.tris_id,
             bvh_info_id: inputs.bvh.info_id,
+            bvh_instances_id: inputs.bvh.instances_id,
             debug_flags_id: inputs.lighting.debug_flags_id,
             output_id,
             ray_length_id,
@@ -122,6 +124,7 @@ impl ReflectionTracePass {
                 buffer_entry(23, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_entry(24, wgpu::BufferBindingType::Uniform),
                 texture_entry(25, float),
+                buffer_entry(26, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -222,6 +225,7 @@ impl PassDesc for ReflectionTracePass {
             self.bvh_nodes_id,
             self.bvh_tris_id,
             self.bvh_info_id,
+            self.bvh_instances_id,
             self.debug_flags_id,
         ];
         reads.extend(self.bindings.reads());
@@ -276,8 +280,8 @@ impl Pass for ReflectionTracePass {
         else {
             return;
         };
-        let (Some(nodes), Some(tris), Some(info)) =
-            (buffer(&self.bvh_nodes_id), buffer(&self.bvh_tris_id), buffer(&self.bvh_info_id))
+        let (Some(nodes), Some(tris), Some(info), Some(instances)) =
+            (buffer(&self.bvh_nodes_id), buffer(&self.bvh_tris_id), buffer(&self.bvh_info_id), buffer(&self.bvh_instances_id))
         else {
             return;
         };
@@ -322,9 +326,11 @@ impl Pass for ReflectionTracePass {
             nodes.buffer as *const wgpu::Buffer as usize,
             tris.buffer as *const wgpu::Buffer as usize,
             info.buffer as *const wgpu::Buffer as usize,
+            instances.buffer as *const wgpu::Buffer as usize,
             nodes.offset as usize,
             tris.offset as usize,
             info.offset as usize,
+            instances.offset as usize,
         ];
         if self.trace_bg.as_ref().is_none_or(|(k, _)| *k != trace_key) {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -339,6 +345,7 @@ impl Pass for ReflectionTracePass {
                     wgpu::BindGroupEntry { binding: 23, resource: tris.binding() },
                     wgpu::BindGroupEntry { binding: 24, resource: info.binding() },
                     texture(25, ssr),
+                    wgpu::BindGroupEntry { binding: 26, resource: instances.binding() },
                 ],
             });
             self.trace_bg = Some((trace_key, bind_group));

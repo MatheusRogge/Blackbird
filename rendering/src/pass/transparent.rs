@@ -171,7 +171,7 @@ pub struct TransparentPass {
     pipelines: Option<Pipelines>,
     /// Keyed by the scene, depth, normal, glass, lit and specular weight view addresses, the BVH
     /// buffer ranges and the geometry generation.
-    scene_bg: Option<(([usize; 13], u64), wgpu::BindGroup)>,
+    scene_bg: Option<(([usize; 15], u64), wgpu::BindGroup)>,
     behind: Option<Behind>,
     bindings: LightingBindings,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
@@ -186,6 +186,7 @@ pub struct TransparentPass {
     bvh_nodes_id: ResourceId,
     bvh_tris_id: ResourceId,
     bvh_info_id: ResourceId,
+    bvh_instances_id: ResourceId,
     debug_flags_id: ResourceId,
     output_id: ResourceId,
 }
@@ -240,6 +241,7 @@ impl TransparentPass {
             bvh_nodes_id: bvh.nodes_id,
             bvh_tris_id: bvh.tris_id,
             bvh_info_id: bvh.info_id,
+            bvh_instances_id: bvh.instances_id,
             debug_flags_id: lighting.debug_flags_id,
             output_id,
         };
@@ -275,6 +277,7 @@ impl TransparentPass {
                 buffer_entry(22, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_entry(23, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_entry(24, wgpu::BufferBindingType::Uniform),
+                buffer_entry(26, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -560,6 +563,7 @@ impl PassDesc for TransparentPass {
             self.bvh_nodes_id,
             self.bvh_tris_id,
             self.bvh_info_id,
+            self.bvh_instances_id,
             self.debug_flags_id,
         ];
         reads.extend(self.bindings.reads());
@@ -611,8 +615,8 @@ impl Pass for TransparentPass {
             return;
         };
         let buffer = |id| ctx.buffers.get(id).copied();
-        let (Some(bvh_nodes), Some(bvh_tris), Some(bvh_info)) =
-            (buffer(&self.bvh_nodes_id), buffer(&self.bvh_tris_id), buffer(&self.bvh_info_id))
+        let (Some(bvh_nodes), Some(bvh_tris), Some(bvh_info), Some(bvh_instances)) =
+            (buffer(&self.bvh_nodes_id), buffer(&self.bvh_tris_id), buffer(&self.bvh_info_id), buffer(&self.bvh_instances_id))
         else {
             return;
         };
@@ -674,8 +678,8 @@ impl Pass for TransparentPass {
             specular_weight_view,
         ]
         .map(|v| std::ptr::from_ref(v) as usize);
-        let buffers = [bvh_nodes, bvh_tris, bvh_info].map(|b| [std::ptr::from_ref(b.buffer) as usize, b.offset as usize]);
-        let mut addresses = [0; 13];
+        let buffers = [bvh_nodes, bvh_tris, bvh_info, bvh_instances].map(|b| [std::ptr::from_ref(b.buffer) as usize, b.offset as usize]);
+        let mut addresses = [0; 15];
         addresses[..7].copy_from_slice(&views);
         addresses[7..].copy_from_slice(buffers.as_flattened());
         let key = (addresses, ctx.geometry.generation());
@@ -703,6 +707,7 @@ impl Pass for TransparentPass {
                     wgpu::BindGroupEntry { binding: 22, resource: bvh_nodes.binding() },
                     wgpu::BindGroupEntry { binding: 23, resource: bvh_tris.binding() },
                     wgpu::BindGroupEntry { binding: 24, resource: bvh_info.binding() },
+                    wgpu::BindGroupEntry { binding: 26, resource: bvh_instances.binding() },
                 ],
             });
             self.scene_bg = Some((key, bind_group));

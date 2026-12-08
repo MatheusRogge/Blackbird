@@ -2396,13 +2396,21 @@ struct BvhInfo {
     node_count: u32,
     tri_count:  u32,
     enabled:    u32,
-    _pad:       u32,
+    static_root: u32,
+}
+
+// Mirrors rendering::bvh::BvhInstance.
+struct BvhInstance {
+    world_to_local: array<vec4<f32>, 3>,
+    blas_root:      u32,
+    _pad0: u32, _pad1: u32, _pad2: u32,
 }
 
 @group(0) @binding(22) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(0) @binding(23) var<storage, read> bvh_tris:  array<BvhTriangle>;
 @group(0) @binding(24) var<uniform>       bvh_info:  BvhInfo;
 @group(0) @binding(25) var t_ssr:            texture_2d<f32>;
+@group(0) @binding(26) var<storage, read> bvh_instances: array<BvhInstance>;
 @group(0) @binding(27) var t_traced:         texture_2d<f32>;
 @group(0) @binding(28) var t_ssr_ray_length: texture_2d<f32>;
 @group(0) @binding(29) var t_traced_rough:   texture_2d<f32>;
@@ -2418,8 +2426,25 @@ const TRACE_PROBE_TOLERANCE_FRACTION: f32 = 0.1;
 const TRACE_SCREEN_TOLERANCE: f32 = 0.02;
 
 struct BvhHit {
-    dist: f32,
-    tri:  u32,
+    dist:     f32,
+    tri:      u32,
+    instance: u32,
+}
+
+// A world-space point or direction in an instance's space.
+fn instance_point(inst: BvhInstance, p: vec3<f32>) -> vec3<f32> {
+    let q = vec4f(p, 1.0);
+    return vec3f(dot(inst.world_to_local[0], q), dot(inst.world_to_local[1], q), dot(inst.world_to_local[2], q));
+}
+
+fn instance_dir(inst: BvhInstance, d: vec3<f32>) -> vec3<f32> {
+    return vec3f(dot(inst.world_to_local[0].xyz, d), dot(inst.world_to_local[1].xyz, d), dot(inst.world_to_local[2].xyz, d));
+}
+
+// A local normal in world space: the transpose of world_to_local (the inverse transpose of the
+// mesh transform), which keeps front faces facing out under mirroring.
+fn instance_normal(inst: BvhInstance, n: vec3<f32>) -> vec3<f32> {
+    return inst.world_to_local[0].xyz * n.x + inst.world_to_local[1].xyz * n.y + inst.world_to_local[2].xyz * n.z;
 }
 
 // Entry distance of the ray into `node`'s box, or a negative value if it misses it within t_max.
@@ -2431,18 +2456,25 @@ fn trace_box(node: BvhNode, ro: vec3<f32>, inv_rd: vec3<f32>, t_max: f32) -> f32
     return select(-1.0, max(t_near, 0.0), t_near <= t_far && t_far >= 0.0 && t_near <= t_max);
 }
 
-// Closest hit along `rd` from `ro` within `max_dist` (dist < 0: none). Children are visited near
-// first, and boxes entered past the closest hit so far are skipped. Cut-out triangles count as
-// solid when at least half their area is: a random pass-through would be noise without the
-// probes' temporal blend.
-fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> BvhHit {
-    var best = BvhHit(-1.0, 0u);
+// Closest hit along `rd_ws` from `ro_ws` within `max_dist` (dist < 0: none). Children are visited
+// near first, and boxes entered past the closest hit so far are skipped. The TLAS is walked in
+// world space; at a leaf the ray moves into that instance's space for its BLAS (a ray parameter is
+// the same distance in both) and back once the stack drops to where the BLAS began. Cut-out
+// triangles count as solid when at least half their area is: a random pass-through would be noise
+// without the probes' temporal blend.
+fn trace_bvh(ro_ws: vec3<f32>, rd_ws: vec3<f32>, max_dist: f32) -> BvhHit {
+    var best = BvhHit(-1.0, 0u, 0u);
     var t_max = max_dist;
-    let inv_rd = 1.0 / rd;
+    var ro = ro_ws;
+    var rd = rd_ws;
+    var inv_rd = 1.0 / rd;
     // Node index and the entry distance it was pushed with. At most one per level above the
-    // current node: rendering::bvh::MAX_BVH_DEPTH (32) keeps the tree within it.
-    var stack: array<vec2<u32>, 32>;
+    // current node in each tree: rendering::bvh::MAX_TLAS_DEPTH (16) + MAX_BVH_DEPTH (32) − 2.
+    var stack: array<vec2<u32>, 48>;
     var sp = 0;
+    // Stack entries from here up are BLAS nodes; -1 while in the TLAS.
+    var blas_base = -1;
+    var instance = 0u;
     var node_index = 0u;
     if trace_box(bvh_nodes[0], ro, inv_rd, t_max) < 0.0 {
         return best;
@@ -2457,7 +2489,7 @@ fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> BvhHit {
             if t_left >= 0.0 && t_right >= 0.0 {
                 let left_first = t_left <= t_right;
                 node_index = select(right, left, left_first);
-                if sp < 32 {
+                if sp < 48 {
                     stack[sp] = vec2<u32>(select(left, right, left_first), bitcast<u32>(max(t_left, t_right)));
                     sp += 1;
                 }
@@ -2467,6 +2499,16 @@ fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> BvhHit {
                 node_index = select(right, left, t_left >= 0.0);
                 continue;
             }
+        } else if blas_base < 0 {
+            // TLAS leaf: one instance, whose box (its BLAS root's) the ray already entered.
+            instance = node.left_or_first_prim;
+            let inst = bvh_instances[instance];
+            ro = instance_point(inst, ro_ws);
+            rd = instance_dir(inst, rd_ws);
+            inv_rd = 1.0 / rd;
+            blas_base = sp;
+            node_index = inst.blas_root;
+            continue;
         } else {
             let first = node.left_or_first_prim;
             let count = node.right_or_prim_count & 0x7FFFFFFFu;
@@ -2491,13 +2533,19 @@ fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> BvhHit {
                 let t = f * dot(e2, q);
                 if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 1e-4 && t < t_max {
                     t_max = t;
-                    best = BvhHit(t, first + i);
+                    best = BvhHit(t, first + i, instance);
                 }
             }
         }
         // Next pushed node the ray still reaches before the closest hit.
         var found = false;
         while sp > 0 {
+            if sp == blas_base {
+                ro = ro_ws;
+                rd = rd_ws;
+                inv_rd = 1.0 / rd;
+                blas_base = -1;
+            }
             sp -= 1;
             if bitcast<f32>(stack[sp].y) <= t_max {
                 node_index = stack[sp].x;
@@ -2552,11 +2600,12 @@ fn trace_probe_radiance(cube: texture_cube<f32>, center: vec3<f32>, pos_ws: vec3
     return vec4f(textureSampleLevel(cube, s_reflection, dir, lod).rgb, f32(reached));
 }
 
-// Unexposed radiance leaving the BVH triangle `tri` at `pos_ws` along -R, from its averaged
+// Unexposed radiance leaving the triangle `hit` landed on at `pos_ws` along -R, from its averaged
 // material: emission plus DDGI irradiance. No direct light: shadowed light lookups at every such
 // hit cost several times the trace, and these are surfaces neither the camera nor the probe sees.
-fn trace_shade_triangle(tri: BvhTriangle, pos_ws: vec3<f32>, R: vec3<f32>) -> vec3<f32> {
-    var N = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+fn trace_shade_triangle(hit: BvhHit, pos_ws: vec3<f32>, R: vec3<f32>) -> vec3<f32> {
+    let tri = bvh_tris[hit.tri];
+    var N = normalize(instance_normal(bvh_instances[hit.instance], cross(tri.v1 - tri.v0, tri.v2 - tri.v0)));
     N = select(N, -N, dot(N, R) > 0.0);
     let material = unpack4x8unorm(tri.albedo_metallic);
     let albedo = select(material.rgb, vec3f(1.0), debug.disable_albedo != 0u);
@@ -2602,7 +2651,7 @@ fn trace_hit_radiance(hit: BvhHit, pos_ws: vec3<f32>, R: vec3<f32>, roughness: f
         }
     }
     if shaded_share > 0.0 {
-        radiance += trace_shade_triangle(bvh_tris[hit.tri], pos_ws, R) * shaded_share;
+        radiance += trace_shade_triangle(hit, pos_ws, R) * shaded_share;
     }
     return radiance;
 }
