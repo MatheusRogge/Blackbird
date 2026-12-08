@@ -12,7 +12,6 @@ pub mod light;
 pub mod mesh;
 pub mod particles;
 pub mod pass;
-pub mod pbr;
 pub mod profiler;
 pub mod renderer;
 pub mod resource;

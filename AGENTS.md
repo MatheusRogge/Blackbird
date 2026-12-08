@@ -11,11 +11,12 @@ Each member crate has its own `AGENTS.md` with architecture, public API and gotc
 | `core/` | `engine_core` | `World`, `Entity`, `InputEvent`/`InputBuffer`. No GPU, no windowing. |
 | `threading/` | `threading` | `Executor` trait + `DefaultExecutor` (one worker thread). |
 | `assets/` | `assets` | `AssetManager`, extension-keyed `AssetResolver`s, `AssetSource` (dir / `.bbpak`), dependency walk, manifests, codegen. |
-| `rendering/` | `rendering` | wgpu `Renderer`, `RenderGraph`, all passes, PBR + DDGI pipeline, 2D sprites. |
+| `rendering/` | `rendering` | wgpu `Renderer`, `RenderGraph`, all passes, 2D sprites. |
+| `pbr/` | `pbr` | `RenderGraphPBRBuilder`, which wires the passes into the PBR + DDGI pipeline, and its WGSL shaders. Separate so a shader edit doesn't recompile `rendering`. |
 | `gltf/` | `gltf` | glTF/GLB resolver, `GltfScene` incremental loader into `World`. |
 | `ui/` | `ui` | egui integration: `UiLayer` trait, `EguiRenderer`. |
 | `engine/` | `engine` | Facade: `Engine`, `Plugin`, `HeadlessApplication`, `WindowedApplication`. Feature-gated re-exports. |
-| `sandbox/` | `sandbox` | Demo binaries (`sandbox` PBR scene, `sprites` 2D, `capture` headless PNG renderer). Owns the WGSL shaders. |
+| `sandbox/` | `sandbox` | Demo binaries (`sandbox` PBR scene, `sprites` 2D, `capture` headless PNG renderer). |
 | `editor/` | `editor` | egui scene editor binary (projects, glTF load/hot-reload, lights, export, asset browser, Build menu). |
 | `project/` | `project` | `project.json` model (`Project`, `CameraSettings`, `BuildSettings`) and build output layout consts. |
 | `build_tool/` | `build_tool` | Library + `blackbird` CLI: collects a project's assets, packs them, compiles `player`. |
@@ -27,10 +28,10 @@ Each member crate has its own `AGENTS.md` with architecture, public API and gotc
 core ◄──────────────┬──────────┬────────────┐
 threading ◄── assets ◄──┐       │            │
                      rendering ─┤ (debug feat → ui)
-                        ▲       ui
-                        gltf    ▲
+                      ▲    ▲    ui
+                    pbr   gltf  ▲
                         ▲       │
-                  engine (features pull in assets/gltf/rendering/ui)
+                  engine (features pull in assets/gltf/rendering/pbr/ui)
                         ▲
           sandbox, player, build_tool ◄── editor
                 (project is shared by editor, player, build_tool)

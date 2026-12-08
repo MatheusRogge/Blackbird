@@ -36,8 +36,7 @@ use engine::gltf::objects::{self, ObjectKind, PLAYER_EYE_HEIGHT};
 use engine::gltf::{GLTFAsset, GltfScene, lights};
 use engine::rendering::camera::Camera;
 use engine::rendering::debug_flags::{GBufferView, RenderDebugFlags};
-use engine::rendering::pbr::RenderGraphPBRBuilder;
-use engine::rendering::shader::ShaderAsset;
+use engine::pbr::RenderGraphPBRBuilder;
 use engine::rendering::renderer::Renderer;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
 use engine::rendering::mesh::Mesh;
@@ -298,12 +297,6 @@ fn move_camera(world: &mut World, step: Vec3, turn: f32) {
     camera.target = camera.eye + forward;
 }
 
-fn shader(name: &str) -> Result<ShaderAsset> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders").join(name);
-    let source = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(ShaderAsset::from_raw(&source))
-}
-
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut options = parse_args()?;
@@ -311,22 +304,7 @@ fn main() -> Result<()> {
     let mut scenes = load_scene(&options, &mut world)?;
 
     let flags = Arc::new(RwLock::new(std::mem::take(&mut options.flags)));
-    let builder = RenderGraphPBRBuilder::new(
-        shader("gbuffer.wgsl")?,
-        shader("cluster_assignment.wgsl")?,
-        shader("lighting.wgsl")?,
-        shader("present.wgsl")?,
-        shader("shadow.wgsl")?,
-        shader("probe_trace.wgsl")?,
-        shader("probe_update.wgsl")?,
-        shader("debug_overlay.wgsl")?,
-        shader("ssr.wgsl")?,
-        shader("composite.wgsl")?,
-        shader("ssr_temporal.wgsl")?,
-        shader("particle_sim.wgsl")?,
-        shader("ao.wgsl")?,
-    )
-    .with_debug_flags(flags);
+    let builder = RenderGraphPBRBuilder::new().with_debug_flags(flags);
 
     let (width, height) = options.size;
     let mut renderer = pollster::block_on(Renderer::new_headless(builder, width, height))?;

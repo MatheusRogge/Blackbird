@@ -32,6 +32,9 @@ pub use gltf;
 #[cfg(feature = "window")]
 pub use rendering;
 
+#[cfg(feature = "window")]
+pub use pbr;
+
 #[cfg(feature = "ui")]
 pub use ui;
 

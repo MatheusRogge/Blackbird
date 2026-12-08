@@ -1,0 +1,11 @@
+[package]
+name = "pbr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[lints]
+workspace = true
+
+[dependencies]
+rendering = { path = "../rendering/" }

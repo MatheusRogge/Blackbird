@@ -16,6 +16,7 @@ threading = { path = "../threading/" }
 assets    = { path = "../assets/",    optional = true }
 gltf      = { path = "../gltf/",      optional = true }
 rendering = { path = "../rendering/", optional = true }
+pbr = { path = "../pbr/", optional = true }
 ui        = { path = "../ui/",        optional = true }
 
 # window feature pulls in winit + pollster directly (no separate window crate needed)
@@ -30,7 +31,7 @@ env_logger = { version = "0.11.10",     optional = true }
 default  = []
 assets   = ["dep:assets"]
 gltf     = ["dep:gltf", "dep:assets", "assets"]
-window   = ["dep:rendering", "dep:winit", "dep:pollster", "assets"]
+window   = ["dep:rendering", "dep:pbr", "dep:winit", "dep:pollster", "assets"]
 ui       = ["dep:ui", "window"]
 full     = ["assets", "gltf", "window", "ui"]
 debug    = ["window", "ui", "rendering/debug"]

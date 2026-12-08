@@ -692,6 +692,7 @@ dependencies = [
  "env_logger",
  "gltf 0.1.0",
  "log",
+ "pbr",
  "pollster 1.0.1",
  "rendering",
  "thiserror 2.0.21",
@@ -1996,6 +1997,13 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "pbr"
+version = "0.1.0"
+dependencies = [
+ "rendering",
 ]
 
 [[package]]

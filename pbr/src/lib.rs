@@ -1,6 +1,6 @@
 use std::sync::{Arc, RwLock};
 
-use crate::{
+use rendering::{
     debug_flags::RenderDebugFlags,
     graph::RenderGraph,
     light::{SharedShadowCasters, emissive::SharedEmissiveLights, virtual_shadow::SharedPageRequests},
@@ -33,58 +33,17 @@ use crate::{
     renderer::RenderGraphBuilder,
     resource::ResourceId,
     shader::ShaderAsset,
+    wgpu,
 };
 
+#[derive(Default)]
 pub struct RenderGraphPBRBuilder {
-    gbuffer_shader:        ShaderAsset,
-    cluster_shader:        ShaderAsset,
-    lighting_shader:       ShaderAsset,
-    present_shader:        ShaderAsset,
-    shadow_shader:         ShaderAsset,
-    probe_trace_shader:    ShaderAsset,
-    probe_update_shader:   ShaderAsset,
-    debug_overlay_shader:  ShaderAsset,
-    ssr_shader:            ShaderAsset,
-    composite_shader:      ShaderAsset,
-    ssr_temporal_shader:   ShaderAsset,
-    particle_sim_shader:   ShaderAsset,
-    ao_shader:             ShaderAsset,
-    debug_flags:           Option<Arc<RwLock<RenderDebugFlags>>>,
+    debug_flags: Option<Arc<RwLock<RenderDebugFlags>>>,
 }
 
 impl RenderGraphPBRBuilder {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        gbuffer_shader:       ShaderAsset,
-        cluster_shader:       ShaderAsset,
-        lighting_shader:      ShaderAsset,
-        present_shader:       ShaderAsset,
-        shadow_shader:        ShaderAsset,
-        probe_trace_shader:   ShaderAsset,
-        probe_update_shader:  ShaderAsset,
-        debug_overlay_shader: ShaderAsset,
-        ssr_shader:           ShaderAsset,
-        composite_shader:     ShaderAsset,
-        ssr_temporal_shader:  ShaderAsset,
-        particle_sim_shader:  ShaderAsset,
-        ao_shader:            ShaderAsset,
-    ) -> Self {
-        Self {
-            gbuffer_shader,
-            cluster_shader,
-            lighting_shader,
-            present_shader,
-            shadow_shader,
-            probe_trace_shader,
-            probe_update_shader,
-            debug_overlay_shader,
-            ssr_shader,
-            composite_shader,
-            ssr_temporal_shader,
-            particle_sim_shader,
-            ao_shader,
-            debug_flags: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn with_debug_flags(mut self, flags: Arc<RwLock<RenderDebugFlags>>) -> Self {
@@ -105,6 +64,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         }
 
         let surface_view_id = graph.create_external_resource();
+        let lighting = ShaderAsset::from_raw(include_str!("../shaders/lighting.wgsl"));
 
         let debug_flags = graph.debug_flags_arc();
         let (camera_pass, camera_buffer_id) = CameraPass::new(&mut graph, Arc::clone(&debug_flags));
@@ -129,7 +89,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &bvh_outputs,
             &probe_atlas_outputs,
             &light_buffers,
-            self.probe_trace_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/probe_trace.wgsl")),
         );
         graph.add_pass(device, probe_trace_pass);
 
@@ -137,12 +97,12 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &mut graph,
             &probe_atlas_outputs,
             &probe_trace_outputs,
-            self.probe_update_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/probe_update.wgsl")),
         );
         graph.add_pass(device, probe_update_pass);
 
         let (shadow_pass, shadow_outputs) =
-            ShadowPass::new(&mut graph, self.shadow_shader, light_buffers.shadowed_buffer_id, shadow_casters, Arc::clone(&page_requests));
+            ShadowPass::new(&mut graph, ShaderAsset::from_raw(include_str!("../shaders/shadow.wgsl")), light_buffers.shadowed_buffer_id, shadow_casters, Arc::clone(&page_requests));
         graph.add_pass(device, shadow_pass);
 
         let (gbuffer_pass, gbuffer_outputs) = GBufferPass::new(
@@ -150,7 +110,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             camera_node_id,
             camera_buffer_id,
             surface_config,
-            self.gbuffer_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/gbuffer.wgsl")),
         );
         graph.add_pass(device, gbuffer_pass);
         graph.add_pass(
@@ -164,13 +124,13 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             gbuffer_outputs.normal_id,
             gbuffer_outputs.material_id,
             camera_buffer_id,
-            self.ao_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/ao.wgsl")),
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, ao_pass);
 
         let (cluster_pass, cluster_outputs) =
-            ClusterAssignmentPass::new(&mut graph, &light_buffers, self.cluster_shader);
+            ClusterAssignmentPass::new(&mut graph, &light_buffers, ShaderAsset::from_raw(include_str!("../shaders/cluster_assignment.wgsl")));
         graph.add_pass(device, cluster_pass);
 
         let (reflection_probe_pass, reflection_outputs) = ReflectionProbePass::new(
@@ -180,7 +140,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &shadow_outputs,
             &probe_atlas_outputs,
             camera_buffer_id,
-            self.lighting_shader.clone(),
+            lighting.clone(),
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, reflection_probe_pass);
@@ -196,7 +156,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             camera_buffer_id,
             &reflection_outputs,
             surface_config,
-            self.lighting_shader.clone(),
+            lighting.clone(),
             std::sync::Arc::clone(&debug_flags),
         );
         graph.add_pass(device, lighting_pass);
@@ -216,7 +176,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 glass_depth_id: ao_outputs.glass_depth_id,
                 prev_glass_frame: prev_glass_frame.clone(),
             },
-            self.ssr_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/ssr.wgsl")),
         );
         graph.add_pass(device, ssr_pass);
 
@@ -235,7 +195,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 camera_buffer_id,
                 reflection: &reflection_outputs,
             },
-            self.lighting_shader.clone(),
+            lighting.clone(),
         );
         graph.add_pass(device, reflection_trace_pass);
 
@@ -246,7 +206,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             gbuffer_outputs.depth_id,
             lighting_outputs.specular_weight_id,
             camera_buffer_id,
-            self.ssr_temporal_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/ssr_temporal.wgsl")),
         );
         graph.add_pass(device, ssr_temporal_pass);
 
@@ -263,7 +223,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             ],
             vec![lighting_outputs.debug_flags_id],
             wgpu::TextureFormat::Rgba16Float,
-            self.composite_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/composite.wgsl")),
         );
         graph.add_pass(device, composite_pass);
         graph.add_pass(device, PrevFramePass::new(composite_id, wgpu::TextureFormat::Rgba16Float, prev_frame));
@@ -281,7 +241,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &probe_atlas_outputs,
             camera_buffer_id,
             &reflection_outputs,
-            self.lighting_shader.clone(),
+            lighting.clone(),
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, transparent_pass);
@@ -293,7 +253,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 gbuffer_outputs.depth_id,
                 gbuffer_outputs.normal_id,
                 camera_buffer_id,
-                self.particle_sim_shader,
+                ShaderAsset::from_raw(include_str!("../shaders/particle_sim.wgsl")),
                 Arc::clone(&debug_flags),
             );
         graph.add_pass(device, particle_sim_pass);
@@ -310,7 +270,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &probe_atlas_outputs,
             camera_buffer_id,
             &reflection_outputs,
-            self.lighting_shader,
+            lighting,
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, particles_pass);
@@ -326,7 +286,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             probe_atlas_outputs.probe_params_id,
             bvh_outputs.node_count,
             debug_flags,
-            self.debug_overlay_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/debug_overlay.wgsl")),
         );
         graph.add_pass(device, debug_overlay_pass);
 
@@ -335,7 +295,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             debug_overlay_outputs.debug_overlay_id,
             surface_view_id,
             surface_config.format,
-            self.present_shader,
+            ShaderAsset::from_raw(include_str!("../shaders/present.wgsl")),
         );
         graph.add_pass(device, present_pass);
 

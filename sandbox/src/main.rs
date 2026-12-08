@@ -3,13 +3,12 @@ use engine::{
     assets::AssetLoadHandle,
     gltf::{GLTFAsset, GltfScene},
     camera_controller::CameraController,
+    pbr::RenderGraphPBRBuilder,
     player_controller::PlayerController,
     plugin::{EnginePluginError, Plugin},
     rendering::{
         camera::Camera,
         light::SkyLight,
-        pbr::RenderGraphPBRBuilder,
-        shader::ShaderAsset,
     },
     windowed::WindowedApplication,
 };
@@ -110,35 +109,7 @@ fn main() -> anyhow::Result<()> {
         .parse_default_env()
         .init();
 
-    let gbuffer_shader        = ShaderAsset::from_raw(include_str!("../shaders/gbuffer.wgsl"));
-    let cluster_shader        = ShaderAsset::from_raw(include_str!("../shaders/cluster_assignment.wgsl"));
-    let lighting_shader       = ShaderAsset::from_raw(include_str!("../shaders/lighting.wgsl"));
-    let present_shader        = ShaderAsset::from_raw(include_str!("../shaders/present.wgsl"));
-    let shadow_shader         = ShaderAsset::from_raw(include_str!("../shaders/shadow.wgsl"));
-    let probe_trace_shader    = ShaderAsset::from_raw(include_str!("../shaders/probe_trace.wgsl"));
-    let probe_update_shader   = ShaderAsset::from_raw(include_str!("../shaders/probe_update.wgsl"));
-    let debug_overlay_shader  = ShaderAsset::from_raw(include_str!("../shaders/debug_overlay.wgsl"));
-    let ssr_shader            = ShaderAsset::from_raw(include_str!("../shaders/ssr.wgsl"));
-    let composite_shader      = ShaderAsset::from_raw(include_str!("../shaders/composite.wgsl"));
-    let ssr_temporal_shader   = ShaderAsset::from_raw(include_str!("../shaders/ssr_temporal.wgsl"));
-    let particle_sim_shader   = ShaderAsset::from_raw(include_str!("../shaders/particle_sim.wgsl"));
-    let ao_shader             = ShaderAsset::from_raw(include_str!("../shaders/ao.wgsl"));
-
-    let render_graph = RenderGraphPBRBuilder::new(
-        gbuffer_shader,
-        cluster_shader,
-        lighting_shader,
-        present_shader,
-        shadow_shader,
-        probe_trace_shader,
-        probe_update_shader,
-        debug_overlay_shader,
-        ssr_shader,
-        composite_shader,
-        ssr_temporal_shader,
-        particle_sim_shader,
-        ao_shader,
-    );
+    let render_graph = RenderGraphPBRBuilder::new();
 
     WindowedApplication::new(render_graph)
         .add_plugin(MyGame::default())

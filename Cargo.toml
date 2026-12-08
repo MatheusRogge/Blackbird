@@ -7,6 +7,7 @@ members = [
   "editor",
   "engine",
   "gltf",
+  "pbr",
   "player",
   "project",
   "rendering",

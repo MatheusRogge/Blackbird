@@ -12,8 +12,7 @@ use engine::assets::pack::{PackReader, PackSource};
 use engine::assets::{AssetManifest, AssetSource, DirectorySource};
 use engine::logging::{LevelFilter, LogConfig};
 use engine::rendering::debug_flags::RenderDebugFlags;
-use engine::rendering::pbr::RenderGraphPBRBuilder;
-use engine::rendering::shader::ShaderAsset;
+use engine::pbr::RenderGraphPBRBuilder;
 use engine::windowed::WindowedApplication;
 use project::Project;
 
@@ -118,22 +117,7 @@ fn run(exe_dir: PathBuf, #[cfg(feature = "dev")] log_history: engine::logging::L
     let project = Project::parse(&project_json)?;
     let scene = project.default_scene.clone().context("the project has no default scene")?;
 
-    let render_graph = RenderGraphPBRBuilder::new(
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/gbuffer.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/cluster_assignment.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/lighting.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/present.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/shadow.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/probe_trace.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/probe_update.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/debug_overlay.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/ssr.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/composite.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/ssr_temporal.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/particle_sim.wgsl")),
-        ShaderAsset::from_raw(include_str!("../../sandbox/shaders/ao.wgsl")),
-    )
-    .with_debug_flags(Arc::new(RwLock::new(gi_flags(&project.gi))));
+    let render_graph = RenderGraphPBRBuilder::new().with_debug_flags(Arc::new(RwLock::new(gi_flags(&project.gi))));
 
     #[cfg(feature = "dev")]
     let dev = dev_tools::DevState::shared(&project, source.describe(), manifest.as_ref().map(AssetManifest::len));
