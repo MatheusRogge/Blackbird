@@ -363,6 +363,9 @@ impl Pass for ParticleSimPass {
         let (Some(&depth), Some(&normal)) = (ctx.views.get(&self.depth_id), ctx.views.get(&self.normal_id)) else {
             return;
         };
+        if self.pipelines.is_none() {
+            self.pipelines = Some(self.create_pipelines(device));
+        }
 
         let enabled = self.debug_flags.read().expect("debug_flags poisoned").particles;
         let handles = world.get_entity_handles::<ParticleEmitter>();
@@ -399,9 +402,6 @@ impl Pass for ParticleSimPass {
             state_buf.write(queue, bytemuck::cast_slice(&[6u32, 0, 0, 0]));
         }
 
-        if self.pipelines.is_none() {
-            self.pipelines = Some(self.create_pipelines(device));
-        }
         let Some(pipelines) = &self.pipelines else { return };
         let key = (depth as *const wgpu::TextureView as usize, normal as *const wgpu::TextureView as usize);
         if self.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {

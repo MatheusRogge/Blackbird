@@ -215,48 +215,6 @@ impl Pass for ProbeTracePass {
         ctx: &PassContext<'_>,
         world: &World,
     ) {
-        // Rays into an empty BVH would land in the probes as black, at the hysteresis-free first
-        // update, leaving them to climb out slowly once it's built (the static BLAS is built off
-        // the render thread, so the first frames have none).
-        if !self.bvh_ready.load(Ordering::Relaxed) {
-            return;
-        }
-        self.frame_index = self.frame_index.wrapping_add(1);
-        let slice = *self.update_slice.lock().expect("update_slice poisoned");
-
-        let Some(&bvh_nodes_buf) = ctx.buffers.get(&self.bvh_nodes_id) else { return };
-        let Some(&bvh_tris_buf) = ctx.buffers.get(&self.bvh_tris_id) else { return };
-        let Some(&bvh_info_buf) = ctx.buffers.get(&self.bvh_info_id) else { return };
-        let Some(&bvh_instances_buf) = ctx.buffers.get(&self.bvh_instances_id) else { return };
-        let Some(&probe_params_buf) = ctx.buffers.get(&self.probe_params_id) else { return };
-        let Some(&sky_buf) = ctx.buffers.get(&self.sky_buffer_id) else { return };
-        let Some(&counts_buf) = ctx.buffers.get(&self.counts_buffer_id) else { return };
-        let Some(&point_buf) = ctx.buffers.get(&self.point_buffer_id) else { return };
-        let Some(&spot_buf) = ctx.buffers.get(&self.spot_buffer_id) else { return };
-        let Some(&area_buf) = ctx.buffers.get(&self.area_buffer_id) else { return };
-        let Some(&radiance_buf) = ctx.buffers.get(&self.ray_radiance_id) else { return };
-        let Some(&direction_buf) = ctx.buffers.get(&self.ray_direction_id) else { return };
-        let Some(&frame_buf) = ctx.buffers.get(&self.frame_uniform_id) else { return };
-        let atlas = self.current_atlas.load(Ordering::Relaxed);
-        let Some(&irradiance_view) = ctx.views.get(&self.irradiance_atlas_ids[atlas]) else { return };
-        let Some(&visibility_view) = ctx.views.get(&self.visibility_atlas_ids[atlas]) else { return };
-
-        let cameras = world.get_entities::<Camera>();
-        let inv_view = cameras
-            .first()
-            .map(|c| c.view_matrix().inversed())
-            .unwrap_or(Mat4::identity());
-
-        let frame_data = ProbeTraceFrame {
-            frame_rotation: make_frame_rotation(self.frame_index),
-            inv_view: mat4_to_cols(inv_view),
-            frame_index: self.frame_index,
-            phase: slice.phase,
-            interval: slice.interval,
-            _pad: 0,
-        };
-        frame_buf.write(queue, bytemuck::bytes_of(&frame_data));
-
         if self.pipeline.is_none() {
             let module = self
                 .shader
@@ -406,6 +364,49 @@ impl Pass for ProbeTracePass {
             });
             self.pipeline = Some((pipeline, bgl, sampler));
         }
+
+        // Rays into an empty BVH would land in the probes as black, at the hysteresis-free first
+        // update, leaving them to climb out slowly once it's built (the static BLAS is built off
+        // the render thread, so the first frames have none).
+        if !self.bvh_ready.load(Ordering::Relaxed) {
+            return;
+        }
+        self.frame_index = self.frame_index.wrapping_add(1);
+        let slice = *self.update_slice.lock().expect("update_slice poisoned");
+
+        let Some(&bvh_nodes_buf) = ctx.buffers.get(&self.bvh_nodes_id) else { return };
+        let Some(&bvh_tris_buf) = ctx.buffers.get(&self.bvh_tris_id) else { return };
+        let Some(&bvh_info_buf) = ctx.buffers.get(&self.bvh_info_id) else { return };
+        let Some(&bvh_instances_buf) = ctx.buffers.get(&self.bvh_instances_id) else { return };
+        let Some(&probe_params_buf) = ctx.buffers.get(&self.probe_params_id) else { return };
+        let Some(&sky_buf) = ctx.buffers.get(&self.sky_buffer_id) else { return };
+        let Some(&counts_buf) = ctx.buffers.get(&self.counts_buffer_id) else { return };
+        let Some(&point_buf) = ctx.buffers.get(&self.point_buffer_id) else { return };
+        let Some(&spot_buf) = ctx.buffers.get(&self.spot_buffer_id) else { return };
+        let Some(&area_buf) = ctx.buffers.get(&self.area_buffer_id) else { return };
+        let Some(&radiance_buf) = ctx.buffers.get(&self.ray_radiance_id) else { return };
+        let Some(&direction_buf) = ctx.buffers.get(&self.ray_direction_id) else { return };
+        let Some(&frame_buf) = ctx.buffers.get(&self.frame_uniform_id) else { return };
+        let atlas = self.current_atlas.load(Ordering::Relaxed);
+        let Some(&irradiance_view) = ctx.views.get(&self.irradiance_atlas_ids[atlas]) else { return };
+        let Some(&visibility_view) = ctx.views.get(&self.visibility_atlas_ids[atlas]) else { return };
+
+        let cameras = world.get_entities::<Camera>();
+        let inv_view = cameras
+            .first()
+            .map(|c| c.view_matrix().inversed())
+            .unwrap_or(Mat4::identity());
+
+        let frame_data = ProbeTraceFrame {
+            frame_rotation: make_frame_rotation(self.frame_index),
+            inv_view: mat4_to_cols(inv_view),
+            frame_index: self.frame_index,
+            phase: slice.phase,
+            interval: slice.interval,
+            _pad: 0,
+        };
+        frame_buf.write(queue, bytemuck::bytes_of(&frame_data));
+
         let (pipeline, bgl, sampler) = self.pipeline.as_ref().unwrap();
 
         if self.bind_groups[atlas].is_none() {

@@ -917,63 +917,6 @@ impl Pass for ShadowPass {
             return;
         };
 
-        let cameras = world.get_entities::<Camera>();
-        let Some(camera) = cameras.first() else {
-            return;
-        };
-
-        let sky_lights = world.get_entities::<SkyLight>();
-        let dir = sky_lights
-            .first()
-            .map(|l| l.direction.normalized())
-            .unwrap_or(Vec3::new(0.0, -1.0, 0.0));
-
-        let up = if dir.dot(Vec3::unit_y()).abs() > 0.99 {
-            Vec3::new(1.0, 0.0, 0.0)
-        } else {
-            Vec3::unit_y()
-        };
-        let light_view = Mat4::look_at(camera.eye - dir, camera.eye, up);
-
-        // Glass and other blended surfaces stay out of the depth maps; they tint the light that
-        // passes them through the glass tint maps instead.
-        let (glass, meshes): (Vec<_>, Vec<_>) =
-            world.get_entity_handles::<Mesh>().into_iter().partition(|h| h.entity.is_blended());
-        let opaque_casters: Vec<_> =
-            meshes.iter().filter(|h| !h.entity.is_masked()).filter_map(|h| Caster::new(h, ctx.geometry, false)).collect();
-        let mut masked_casters: Vec<_> =
-            meshes.iter().filter(|h| h.entity.is_masked()).filter_map(|h| Caster::new(h, ctx.geometry, true)).collect();
-        masked_casters.sort_unstable_by_key(|c| c.key);
-        let glass_casters: Vec<_> = glass.iter().filter_map(|h| Caster::new(h, ctx.geometry, true)).collect();
-        let mut scene = Aabb::empty();
-        for caster in opaque_casters.iter().chain(&masked_casters).chain(&glass_casters) {
-            if !caster.bounds.is_empty() {
-                scene.extend(caster.bounds.min);
-                scene.extend(caster.bounds.max);
-            }
-        }
-        if scene.is_empty() {
-            return;
-        }
-
-        // Cascades only need to reach the farthest scene point, and their depth
-        // range only needs to span the scene, so precision and bias follow the
-        // scene's scale rather than the camera's far plane.
-        let view = camera.view_matrix();
-        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
-        let mut shadow_far = 0f32;
-        for corner in scene.corners() {
-            shadow_far = shadow_far.max(-view.transform_point3(corner).z);
-            let z = light_view.transform_point3(corner).z;
-            min_z = min_z.min(z);
-            max_z = max_z.max(z);
-        }
-        let shadow_far = shadow_far.clamp(camera.near * 2.0, camera.far);
-        let pad = (max_z - min_z) * 0.01 + 1e-3;
-        let depth_range = (-max_z - pad, -min_z + pad);
-
-        let splits = compute_cascade_splits(camera.near, shadow_far);
-
         // Lazy init: pipeline + cascade bind group + per-layer views.
         if self.pipeline.is_none() {
             let module = self.shader.compile(device).expect("shadow shader compile failed");
@@ -1206,6 +1149,63 @@ impl Pass for ShadowPass {
             self.culler = Some(PageCuller::new(device));
             self.pipeline = Some(pipeline);
         }
+
+        let cameras = world.get_entities::<Camera>();
+        let Some(camera) = cameras.first() else {
+            return;
+        };
+
+        let sky_lights = world.get_entities::<SkyLight>();
+        let dir = sky_lights
+            .first()
+            .map(|l| l.direction.normalized())
+            .unwrap_or(Vec3::new(0.0, -1.0, 0.0));
+
+        let up = if dir.dot(Vec3::unit_y()).abs() > 0.99 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::unit_y()
+        };
+        let light_view = Mat4::look_at(camera.eye - dir, camera.eye, up);
+
+        // Glass and other blended surfaces stay out of the depth maps; they tint the light that
+        // passes them through the glass tint maps instead.
+        let (glass, meshes): (Vec<_>, Vec<_>) =
+            world.get_entity_handles::<Mesh>().into_iter().partition(|h| h.entity.is_blended());
+        let opaque_casters: Vec<_> =
+            meshes.iter().filter(|h| !h.entity.is_masked()).filter_map(|h| Caster::new(h, ctx.geometry, false)).collect();
+        let mut masked_casters: Vec<_> =
+            meshes.iter().filter(|h| h.entity.is_masked()).filter_map(|h| Caster::new(h, ctx.geometry, true)).collect();
+        masked_casters.sort_unstable_by_key(|c| c.key);
+        let glass_casters: Vec<_> = glass.iter().filter_map(|h| Caster::new(h, ctx.geometry, true)).collect();
+        let mut scene = Aabb::empty();
+        for caster in opaque_casters.iter().chain(&masked_casters).chain(&glass_casters) {
+            if !caster.bounds.is_empty() {
+                scene.extend(caster.bounds.min);
+                scene.extend(caster.bounds.max);
+            }
+        }
+        if scene.is_empty() {
+            return;
+        }
+
+        // Cascades only need to reach the farthest scene point, and their depth
+        // range only needs to span the scene, so precision and bias follow the
+        // scene's scale rather than the camera's far plane.
+        let view = camera.view_matrix();
+        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+        let mut shadow_far = 0f32;
+        for corner in scene.corners() {
+            shadow_far = shadow_far.max(-view.transform_point3(corner).z);
+            let z = light_view.transform_point3(corner).z;
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+        let shadow_far = shadow_far.clamp(camera.near * 2.0, camera.far);
+        let pad = (max_z - min_z) * 0.01 + 1e-3;
+        let depth_range = (-max_z - pad, -min_z + pad);
+
+        let splits = compute_cascade_splits(camera.near, shadow_far);
 
         // Per-layer render attachment views, created once from the graph-allocated textures.
         let layer_views = |id: &ResourceId, layers: usize| -> Vec<wgpu::TextureView> {

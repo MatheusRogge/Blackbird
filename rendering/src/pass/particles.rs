@@ -295,8 +295,14 @@ impl Pass for ParticlesPass {
             output.as_image_copy(),
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
+        if self.pipeline.is_none() {
+            self.pipeline = Some(self.create_pipeline(device));
+        }
+        if self.light_pipeline.is_none() {
+            self.light_pipeline = Some(self.create_light_pipeline(device));
+        }
 
-        let lit_view = self.debug_flags.read().expect("debug_flags poisoned").view == GBufferView::Lit;
+        let lit_view =self.debug_flags.read().expect("debug_flags poisoned").view == GBufferView::Lit;
         if self.slots_in_use.load(Ordering::Relaxed) == 0 || !lit_view {
             return;
         }
@@ -310,12 +316,6 @@ impl Pass for ParticlesPass {
             return;
         };
 
-        if self.pipeline.is_none() {
-            self.pipeline = Some(self.create_pipeline(device));
-        }
-        if self.light_pipeline.is_none() {
-            self.light_pipeline = Some(self.create_light_pipeline(device));
-        }
         let light_buffer = self.light_buffer.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("particle_light"),

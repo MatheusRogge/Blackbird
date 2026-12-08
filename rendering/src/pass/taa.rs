@@ -172,15 +172,15 @@ impl Pass for TaaPass {
         ) else {
             return;
         };
+        if self.pipeline.is_none() {
+            self.pipeline = Some(Self::create_pipeline(device));
+        }
         let (width, height) = ctx.surface_size;
         let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         if !self.debug_flags.read().expect("debug_flags RwLock poisoned").taa {
             encoder.copy_texture_to_texture(color.as_image_copy(), output.as_image_copy(), extent);
             self.history = None;
             return;
-        }
-        if self.pipeline.is_none() {
-            self.pipeline = Some(Self::create_pipeline(device));
         }
         // A new history starts as this frame, rather than fading in from black.
         if self.history.as_ref().is_none_or(|h| h.size != ctx.surface_size) {

@@ -224,7 +224,7 @@ pub struct GeometryArena {
     indices: Pool,
     weights: Pool,
     skin_weights: HashMap<usize, Weights>,
-    skinning: Option<Skinning>,
+    skinning: Skinning,
     instances: wgpu::Buffer,
     instance_capacity: u32,
     free_instances: Vec<u32>,
@@ -274,7 +274,7 @@ impl GeometryArena {
             ),
             weights: Pool::new(device, "geometry_skin_weights", wgpu::BufferUsages::STORAGE, size_of::<SkinWeights>() as u64, weights),
             skin_weights: HashMap::new(),
-            skinning: None,
+            skinning: Skinning::new(device),
             indices: Pool::new(
                 device,
                 "geometry_indices",
@@ -386,7 +386,7 @@ impl GeometryArena {
         if jobs.is_empty() {
             return;
         }
-        let skinning = self.skinning.get_or_insert_with(|| Skinning::new(device));
+        let skinning = &mut self.skinning;
         queue.write_buffer(skinning.matrices.fit(device, size_of_val(matrices.as_slice()) as u64), 0, bytemuck::cast_slice(&matrices));
         queue.write_buffer(skinning.jobs.fit(device, size_of_val(jobs.as_slice()) as u64), 0, bytemuck::cast_slice(&jobs));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

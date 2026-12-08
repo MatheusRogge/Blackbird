@@ -664,6 +664,9 @@ impl Pass for ReflectionProbePass {
         else {
             return;
         };
+        if self.capture.is_none() {
+            self.capture = Some(self.create_capture(device, queue));
+        }
         let (enabled, flags_gpu) = {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
             (flags.reflection_probe && flags.reflections && flags.specular && flags.indirect, flags.to_gpu())
@@ -678,9 +681,6 @@ impl Pass for ReflectionProbePass {
         };
         flags_buf.write(queue, bytemuck::bytes_of(&flags_gpu));
 
-        if self.capture.is_none() {
-            self.capture = Some(self.create_capture(device, queue));
-        }
         let Some(lighting_bgs) = self.bindings.bind_groups(device, ctx) else { return };
         let Some(capture) = self.capture.as_mut() else { return };
 
