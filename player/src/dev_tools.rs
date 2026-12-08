@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use engine::logging::LogHistory;
 use engine::player_controller::PlayerController;
 use engine::rendering::camera::Camera;
-use engine::rendering::camera_controller::{CameraController, CameraMode};
+use engine::rendering::camera_controller::CameraController;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
 use engine::rendering::mesh::Mesh;
 use engine::ui::{UiLayer, egui};
@@ -50,7 +50,7 @@ impl FreeCamera {
     pub fn new(camera: EntityKey, move_speed: f32) -> Self {
         let mut movement = PlayerController::new(move_speed);
         movement.attach(camera);
-        Self { look: CameraController::new(camera, CameraMode::FirstPerson), movement }
+        Self { look: CameraController::new(camera), movement }
     }
 
     pub fn tick(&mut self, engine: &mut Engine, delta: f32) {

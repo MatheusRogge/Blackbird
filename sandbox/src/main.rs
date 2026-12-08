@@ -6,7 +6,7 @@ use engine::{
     plugin::{EnginePluginError, Plugin},
     rendering::{
         camera::Camera,
-        camera_controller::{CameraController, CameraMode},
+        camera_controller::CameraController,
         light::SkyLight,
         pbr::RenderGraphPBRBuilder,
         shader::ShaderAsset,
@@ -58,7 +58,7 @@ impl Plugin for MyGame {
         });
 
         self.player_controller.attach(camera_key);
-        self.camera_controller = Some(CameraController::new(camera_key, CameraMode::FirstPerson));
+        self.camera_controller = Some(CameraController::new(camera_key));
 
         let mut world = engine.world();
 

@@ -7,14 +7,8 @@ use ultraviolet::Vec3;
 
 use crate::camera::Camera;
 
-pub enum CameraMode {
-    FirstPerson,
-    ThirdPerson,
-}
-
 pub struct CameraController {
     pub camera_key: EntityKey,
-    pub mode: CameraMode,
     /// Radians of rotation per pixel of cursor movement.
     pub pan_speed: f32,
     /// World units moved per scroll line.
@@ -26,10 +20,9 @@ pub struct CameraController {
 }
 
 impl CameraController {
-    pub fn new(camera_key: EntityKey, mode: CameraMode) -> Self {
+    pub fn new(camera_key: EntityKey) -> Self {
         Self {
             camera_key,
-            mode,
             pan_speed: 0.005,
             zoom_speed: 2.0,
             min_zoom_distance: 1.0,
@@ -94,14 +87,7 @@ impl CameraController {
         }
 
         if pan_delta != (0.0, 0.0) {
-            match self.mode {
-                CameraMode::FirstPerson => {
-                    Self::apply_look(camera, pan_delta.0, pan_delta.1, self.pan_speed);
-                }
-                CameraMode::ThirdPerson => {
-                    Self::apply_orbit(camera, pan_delta.0, pan_delta.1, self.pan_speed);
-                }
-            }
+            Self::apply_look(camera, pan_delta.0, pan_delta.1, self.pan_speed);
         }
     }
 
@@ -129,25 +115,6 @@ impl CameraController {
             -dist * new_pitch.cos() * new_yaw.cos(),
         );
         camera.target = camera.eye + new_offset;
-        camera.up = Vec3::unit_y();
-    }
-
-    fn apply_orbit(camera: &mut Camera, delta_x: f32, delta_y: f32, speed: f32) {
-        let offset = camera.eye - camera.target;
-        let dist = offset.mag();
-
-        let yaw = f32::atan2(offset.x, offset.z);
-        let pitch = (offset.y / dist).asin();
-
-        let new_yaw = yaw - delta_x * speed;
-        let new_pitch = (pitch - delta_y * speed)
-            .clamp(-std::f32::consts::FRAC_PI_2 + 0.01, std::f32::consts::FRAC_PI_2 - 0.01);
-
-        camera.eye = camera.target + Vec3::new(
-            dist * new_pitch.cos() * new_yaw.sin(),
-            dist * new_pitch.sin(),
-            dist * new_pitch.cos() * new_yaw.cos(),
-        );
         camera.up = Vec3::unit_y();
     }
 }

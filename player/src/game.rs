@@ -8,7 +8,7 @@ use engine::gltf::{GLTFAsset, GltfScene, lights};
 use engine::player_controller::PlayerController;
 use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
-use engine::rendering::camera_controller::{CameraController, CameraMode};
+use engine::rendering::camera_controller::CameraController;
 use engine::{Engine, EntityKey};
 use ultraviolet::{Mat4, Vec3};
 #[cfg(feature = "dev")]
@@ -42,7 +42,7 @@ impl Walker {
     fn new(camera: EntityKey, move_speed: f32, eye_height: f32) -> Self {
         let mut movement = PlayerController::new(move_speed);
         movement.attach(camera);
-        Self { camera, look: CameraController::new(camera, CameraMode::FirstPerson), movement, eye_height }
+        Self { camera, look: CameraController::new(camera), movement, eye_height }
     }
 
     fn tick(&mut self, engine: &mut Engine, delta: f32) {
