@@ -822,7 +822,12 @@ impl Pass for ReflectionProbePass {
             self.fade_frames = 1;
         }
 
-        let fade = if self.published[1 - self.newest].is_some() { (self.fade_frames as f32 / 6.0).min(1.0) } else { 1.0 };
+        // Cubes from one center differ only by what changed in the scene: sample the newer alone
+        // rather than both for five frames of every six while the camera stands still.
+        let fade = match self.published[1 - self.newest] {
+            Some(older) if Some(older) != self.published[self.newest] => (self.fade_frames as f32 / 6.0).min(1.0),
+            _ => 1.0,
+        };
         let centers = self.published.map(|c| c.map_or([0.0; 4], |c| [c.x, c.y, c.z, 1.0]));
         let params = ReflectionProbeParams {
             centers,
