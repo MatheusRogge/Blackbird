@@ -45,7 +45,7 @@ impl DebugLayer {
 impl UiLayer for DebugLayer {
     fn ui(&mut self, ctx: &egui::Context, _world: &World) {
         if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, TOGGLE_KEY)) {
-            self.visible = !self.visible;
+            self.visible.toggle();
         }
         let stats = self.stats.read().expect("frame_stats RwLock poisoned").clone();
 

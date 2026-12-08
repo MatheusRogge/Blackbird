@@ -258,8 +258,8 @@ impl Game {
             let mut dev = self.dev.lock().expect("dev state poisoned");
             for event in &events {
                 match event {
-                    InputEvent::KeyPressed { key: Key::F1, .. } if keyboard_free => dev.show_tools = !dev.show_tools,
-                    InputEvent::KeyPressed { key: Key::F2, .. } if keyboard_free => dev.free_camera = !dev.free_camera,
+                    InputEvent::KeyPressed { key: Key::F1, .. } if keyboard_free => dev.show_tools.toggle(),
+                    InputEvent::KeyPressed { key: Key::F2, .. } if keyboard_free => dev.free_camera.toggle(),
                     _ => {}
                 }
             }

@@ -23,7 +23,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState, world: &World, debug_flags: 
     let typing = root.ctx().egui_wants_keyboard_input();
     if !typing && root.ctx().input_mut(|i| i.consume_shortcut(&GRID_SHORTCUT)) {
         let mut flags = debug_flags.write().expect("debug_flags poisoned");
-        flags.show_grid = !flags.show_grid;
+        flags.show_grid.toggle();
     }
     // While typing, these belong to the text field (its own undo, deleting characters).
     if !typing {
@@ -151,7 +151,7 @@ fn draw_project_menu(ui: &mut Ui, state: &mut EditorState) {
     ui.menu_button("Default Scene", |ui| {
         ui.radio_value(&mut project.default_scene, None, "None");
         for scene in scenes {
-            let label = scene.strip_prefix("scenes/").unwrap_or(&scene).to_string();
+            let label = scene.trim_prefix("scenes/").to_string();
             ui.radio_value(&mut project.default_scene, Some(scene), label);
         }
     });
@@ -161,42 +161,42 @@ fn draw_view_menu(ui: &mut Ui, state: &mut EditorState, debug_flags: &RwLock<Ren
     let mut flags = debug_flags.write().expect("debug_flags poisoned");
     let grid = egui::Button::selectable(flags.show_grid, "Grid").shortcut_text(ui.ctx().format_shortcut(&GRID_SHORTCUT));
     if ui.add(grid).clicked() {
-        flags.show_grid = !flags.show_grid;
+        flags.show_grid.toggle();
     }
     if ui.add(egui::Button::selectable(state.view_settings.gizmos, "Gizmos")).clicked() {
-        state.view_settings.gizmos = !state.view_settings.gizmos;
+        state.view_settings.gizmos.toggle();
     }
     if ui.add(egui::Button::selectable(state.timeline.show, "Animation")).clicked() {
-        state.timeline.show = !state.timeline.show;
+        state.timeline.show.toggle();
     }
     if ui.add(egui::Button::selectable(state.show_gi_panel, "Global Illumination…")).clicked() {
-        state.show_gi_panel = !state.show_gi_panel;
+        state.show_gi_panel.toggle();
         ui.close();
     }
     ui.separator();
     if ui.add(egui::Button::selectable(flags.reflections, "Reflections")).clicked() {
-        flags.reflections = !flags.reflections;
+        flags.reflections.toggle();
     }
     let ssr = egui::Button::selectable(flags.ssr, "Screen-space reflections");
     if ui.add_enabled(flags.reflections, ssr).clicked() {
-        flags.ssr = !flags.ssr;
+        flags.ssr.toggle();
     }
     let traced = egui::Button::selectable(flags.traced_reflections, "Ray-traced reflections");
     if ui.add_enabled(flags.reflections, traced).clicked() {
-        flags.traced_reflections = !flags.traced_reflections;
+        flags.traced_reflections.toggle();
     }
     let probe = egui::Button::selectable(flags.reflection_probe, "Reflection probe");
     if ui.add_enabled(flags.reflections, probe).clicked() {
-        flags.reflection_probe = !flags.reflection_probe;
+        flags.reflection_probe.toggle();
     }
     if ui.add(egui::Button::selectable(flags.ambient_occlusion, "Ambient occlusion")).clicked() {
-        flags.ambient_occlusion = !flags.ambient_occlusion;
+        flags.ambient_occlusion.toggle();
     }
     if ui.add(egui::Button::selectable(flags.contact_shadows, "Contact shadows")).clicked() {
-        flags.contact_shadows = !flags.contact_shadows;
+        flags.contact_shadows.toggle();
     }
     if ui.add(egui::Button::selectable(flags.particles, "Particles")).clicked() {
-        flags.particles = !flags.particles;
+        flags.particles.toggle();
     }
     ui.menu_button("G-buffer view", |ui| {
         for view in GBufferView::ALL {

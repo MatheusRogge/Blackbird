@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn one_sided_lights_skip_the_face_behind() {
-        let behind: Vec<bool> = (0..6).map(|f| face_behind(f, Vec3::unit_x())).collect();
+        let behind: Vec<bool> = Vec::from_fn(6, |f| face_behind(f, Vec3::unit_x()));
         assert_eq!(behind, [false, true, false, false, false, false]);
     }
 

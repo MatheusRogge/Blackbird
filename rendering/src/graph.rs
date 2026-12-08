@@ -190,7 +190,7 @@ impl GraphContext {
             .collect();
         let (slots, slot_count) = texture_pool::assign(&lifetimes);
 
-        let mut physical: Vec<Option<AllocatedResource>> = (0..slot_count).map(|_| None).collect();
+        let mut physical: Vec<Option<AllocatedResource>> = Vec::from_fn(slot_count, |_| None);
         let mut allocated = Vec::with_capacity(ids.len());
         for (lifetime, &slot) in lifetimes.iter().zip(&slots) {
             let texture = physical[slot].get_or_insert_with(|| {

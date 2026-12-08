@@ -1,6 +1,6 @@
 # Blackbird
 
-Rust game engine on wgpu (Vulkan backend only). Cargo workspace. Each crate sets edition 2024 and `rust-version = 1.99` in its own manifest (there is no `[workspace.package]`).
+Rust game engine on wgpu (Vulkan backend only). Cargo workspace. Each crate sets edition 2024 and `rust-version = 1.100` in its own manifest (there is no `[workspace.package]`). The toolchain is pinned in `rust-toolchain.toml` (with the Linux, Windows GNU and macOS targets); bump it together with `rust-version`.
 
 Each member crate has its own `AGENTS.md` with architecture, public API and gotchas. Read the one for the crate you are touching.
 
@@ -54,7 +54,7 @@ Channels are `sync_channel(1)`, so game and render run in lockstep with at most 
 
 ```bash
 cargo check --workspace
-cargo clippy --workspace          # workspace lints: clippy correctness=deny, others warn
+cargo clippy --workspace          # workspace lints: clippy correctness=deny, others warn; cargo unused_dependencies=deny
 cargo run -p sandbox              # PBR demo (hard-coded glTF path in sandbox/src/main.rs)
 cargo run -p sandbox --bin sprites
 cargo run -p sandbox --bin capture -- <asset-root> <scene> out.png [options]   # headless PNG of a scene (see sandbox/AGENTS.md)

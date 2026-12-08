@@ -90,7 +90,7 @@ fn draw_header(ui: &mut Ui, state: &mut EditorState) {
         let timeline = &mut state.timeline;
         let play = if timeline.playing { "⏸" } else { "▶" };
         if ui.button(play).on_hover_text("Play / pause (previews in the viewport)").clicked() {
-            timeline.playing = !timeline.playing;
+            timeline.playing.toggle();
             timeline.preview = true;
             timeline.all = None;
         }
