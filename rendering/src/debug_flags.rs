@@ -108,6 +108,8 @@ pub struct RenderDebugFlags {
     /// Local light shadows (maps and contact) of the most important lights at half resolution,
     /// upsampled (`lighting`'s shadow mask). Off: every pixel looks its shadows up itself.
     pub shadow_mask: bool,
+    /// Temporal anti-aliasing (`taa`) and the camera jitter it resolves.
+    pub taa: bool,
     pub view:     GBufferView,
 
     pub show_bvh:        bool,
@@ -148,6 +150,7 @@ impl Default for RenderDebugFlags {
             particles: true,
             ambient_occlusion: true,
             contact_shadows: true,
+            taa: true,
             shadow_mask: true,
             view:     GBufferView::Lit,
 

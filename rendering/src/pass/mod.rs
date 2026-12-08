@@ -23,6 +23,7 @@ pub mod ssr_temporal;
 pub mod shadow;
 mod shadow_cull;
 pub mod shadow_pages;
+pub mod taa;
 pub mod transparent;
 
 use crate::{

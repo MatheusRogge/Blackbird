@@ -223,6 +223,7 @@ pub fn layer_toggles(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
         });
     });
     ui.checkbox(&mut flags.particles, "Particles");
+    ui.checkbox(&mut flags.taa, "Temporal AA");
     egui::ComboBox::from_label("View").selected_text(flags.view.label()).show_ui(ui, |ui| {
         for view in GBufferView::ALL {
             ui.selectable_value(&mut flags.view, view, view.label());

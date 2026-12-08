@@ -26,6 +26,7 @@ use crate::{
         prev_frame::{FrameHistory, PrevFramePass},
         ssr::{SsrInputs, SsrPass},
         ssr_temporal::SsrTemporalPass,
+        taa::TaaPass,
         shadow::ShadowPass,
         transparent::TransparentPass,
     },
@@ -105,10 +106,9 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
 
         let surface_view_id = graph.create_external_resource();
 
-        let (camera_pass, camera_buffer_id) = CameraPass::new(&mut graph);
-        let camera_node_id = graph.add_pass(device, camera_pass);
-
         let debug_flags = graph.debug_flags_arc();
+        let (camera_pass, camera_buffer_id) = CameraPass::new(&mut graph, Arc::clone(&debug_flags));
+        let camera_node_id = graph.add_pass(device, camera_pass);
 
         let shadow_casters: SharedShadowCasters = Arc::default();
         let emissive_lights: SharedEmissiveLights = Arc::default();
@@ -315,6 +315,9 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         );
         graph.add_pass(device, particles_pass);
 
+        let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.material_id, camera_buffer_id, Arc::clone(&debug_flags));
+        graph.add_pass(device, taa_pass);
+
         let (debug_overlay_pass, debug_overlay_outputs) = DebugOverlayPass::new(
             &mut graph,
             bvh_outputs.nodes_id,
@@ -328,7 +331,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         graph.add_pass(device, debug_overlay_pass);
 
         let present_pass = PresentPass::new(
-            particles_id,
+            taa_id,
             debug_overlay_outputs.debug_overlay_id,
             surface_view_id,
             surface_config.format,

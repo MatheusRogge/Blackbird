@@ -24,7 +24,7 @@ struct Model {
     // x: alpha cutoff (0 = never discard), y: 1 if double-sided, z: metallic, w: roughness.
     material: vec4<f32>,
     base_color: vec4<f32>,
-    // rgb: emissive factor × strength.
+    // rgb: emissive factor × strength, w: 1 if the mesh moved this frame.
     emissive: vec4<f32>,
     // x: transmission, y: IOR, z: volume thickness (mesh-local), w: attenuation distance (0 = none).
     transmission: vec4<f32>,
@@ -56,7 +56,7 @@ struct VertexOutput {
     @location(3) world_tangent: vec4<f32>,
     @location(4) @interpolate(flat) material: vec4<f32>,
     @location(5) @interpolate(flat) base_color: vec4<f32>,
-    @location(6) @interpolate(flat) emissive: vec3<f32>,
+    @location(6) @interpolate(flat) emissive: vec4<f32>,
     @location(7) @interpolate(flat) diffuse_transmission: vec4<f32>,
 };
 
@@ -81,7 +81,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32) -> VertexOut
     out.world_tangent = vec4<f32>(normalize((m.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz), in.tangent.w);
     out.material = m.material;
     out.base_color = m.base_color;
-    out.emissive = m.emissive.rgb;
+    out.emissive = m.emissive;
     out.diffuse_transmission = m.diffuse_transmission;
 
     return out;
@@ -115,7 +115,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     let albedo = textureSample(albedo_tex, tex_sampler, in.uv) * in.base_color * vec4<f32>(in.color, 1.0);
     let normal_sample = textureSample(normal_tex, tex_sampler, in.uv).rgb;
     let metallic_roughness = textureSample(metallic_roughness_tex, tex_sampler, in.uv);
-    let emissive = textureSample(emissive_tex, tex_sampler, in.uv).rgb * in.emissive;
+    let emissive = textureSample(emissive_tex, tex_sampler, in.uv).rgb * in.emissive.rgb;
 
     var N = normalize(in.world_normal);
     if !front_facing && in.material.y > 0.5 {
@@ -136,7 +136,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
     let roughness = specular_aa_roughness(metallic_roughness.g * in.material.w, normal_variance);
     let metallic = metallic_roughness.b * in.material.z;
-    out.material = vec4<f32>(roughness, metallic, 1.0, 0.0);
+    // a: moved this frame, which `taa` trusts its history less for.
+    out.material = vec4<f32>(roughness, metallic, 1.0, in.emissive.w);
     out.emissive = vec4<f32>(emissive, 1.0);
     out.transmission = in.diffuse_transmission;
 

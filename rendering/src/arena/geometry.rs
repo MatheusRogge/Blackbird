@@ -35,7 +35,8 @@ pub struct GpuModel {
     /// x: alpha cutoff (0 = never discard), y: 1 if double-sided, z: metallic, w: roughness.
     pub material: [f32; 4],
     pub base_color: [f32; 4],
-    /// rgb: emissive factor × strength, w: unused.
+    /// rgb: emissive factor × strength, w: 1 if the mesh moved this frame (skinned, or its
+    /// transform changed), which `gbuffer` passes on to `taa`.
     pub emissive: [f32; 4],
     /// x: transmission factor, y: index of refraction, z: volume thickness (mesh-local),
     /// w: attenuation distance (0 = no absorption).
@@ -114,6 +115,8 @@ struct MeshSlot {
     geometry: GeometryKey,
     skin: Option<Skinned>,
     draw: MeshDraw,
+    /// Its transform last frame.
+    transform: Mat4,
 }
 
 /// Mirrors `Job` in skinning.wgsl.
@@ -415,8 +418,11 @@ impl GeometryArena {
 
         let mut models = vec![GpuModel::zeroed(); self.next_instance as usize];
         for handle in meshes {
-            if let Some(slot) = self.meshes.get(&handle.id) {
-                models[slot.draw.instance as usize] = gpu_model(handle.entity);
+            if let Some(slot) = self.meshes.get_mut(&handle.id) {
+                let mut model = gpu_model(handle.entity);
+                model.emissive[3] = f32::from(u8::from(slot.skin.is_some() || slot.transform != handle.entity.transform));
+                slot.transform = handle.entity.transform;
+                models[slot.draw.instance as usize] = model;
             }
         }
 
@@ -484,7 +490,7 @@ impl GeometryArena {
                 None,
             ),
         };
-        self.meshes.insert(key, MeshSlot { geometry: geometry_key, skin, draw });
+        self.meshes.insert(key, MeshSlot { geometry: geometry_key, skin, draw, transform: mesh.transform });
         true
     }
 

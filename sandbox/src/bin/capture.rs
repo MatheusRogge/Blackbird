@@ -140,6 +140,7 @@ fn parse_args() -> Result<Options> {
             "--no-reflections" => flags.reflections = false,
             "--no-ssr" => flags.ssr = false,
             "--no-traced-reflections" => flags.traced_reflections = false,
+            "--no-taa" => flags.taa = false,
             "--no-reflection-probe" => flags.reflection_probe = false,
             "--no-emissive-lights" => flags.emissive_lights = false,
             "--no-indirect" => flags.indirect = false,
