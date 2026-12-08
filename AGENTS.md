@@ -59,7 +59,7 @@ cargo run -p sandbox              # PBR demo (hard-coded glTF path in sandbox/sr
 cargo run -p sandbox --bin sprites
 cargo run -p sandbox --bin capture -- <asset-root> <scene> out.png [options]   # headless PNG of a scene (see sandbox/AGENTS.md)
 cargo run -p editor
-cargo test --workspace            # assets has unit tests (paths, manifest, pack, dependency walk)
+cargo test -p <crate>             # verify a change with the touched crates' tests only
 
 cargo run -p build_tool -- build <project-dir>                # development build → <project>/builds/development
 cargo run -p build_tool -- build <project-dir> --production   # production build → <project>/builds/production
@@ -81,7 +81,7 @@ Only assets reachable from the roots ship. A resolver that reads extra files mus
 
 The `dev` profile builds dependencies at `opt-level = 2` (workspace crates stay unoptimized): unoptimized wgpu costs several times more CPU per draw, which made debug frame timings misleading.
 
-Only `assets` has tests so far. CI (`.github/workflows/rust.yml`) runs `cargo build` and `cargo test` on `master`.
+Verify changes with `cargo test -p <crate>` / `cargo clippy -p <crate>` for the crates you touched (plus dependents when a public API changes). Don't run `cargo test --workspace` locally: it builds every crate in test mode and is heavy. CI (`.github/workflows/rust.yml`) runs the full `cargo build` and `cargo test` on `master`. The `gltf` package name collides with the crates.io dependency, so use `-p gltf@0.1.0`.
 
 ## Conventions
 
