@@ -9,7 +9,7 @@ The user-facing facade. Owns the `Engine` state object, the `Plugin` system, and
 | *(none)* | `Engine`, `Plugin`, `HeadlessApplication`, `PlayerController` |
 | `assets` | `assets` crate, `Engine::assets()`, `register_asset_resolvers` |
 | `gltf` | + `gltf` crate (resolver for `.gltf`/`.glb`) |
-| `window` | + `assets`, `rendering` + `winit` + `pollster`, `windowed::WindowedApplication`, frame stats |
+| `window` | + `assets`, `rendering` + `winit` + `pollster`, `windowed::WindowedApplication`, `camera_controller::CameraController`, frame stats |
 | `ui` | + `ui` crate, `WindowedApplication::add_ui_layer` |
 | `full` | assets + gltf + window + ui |
 | `debug` | window + ui + `rendering/debug`: inserts `rendering::DebugLayer` (F1 frame timing overlay) as the first UI layer |
@@ -69,6 +69,9 @@ Winit translation: named keys map to `Key::*`. Everything else becomes `Key::Sca
 
 ### `player_controller.rs`
 `PlayerController::new(speed)`, `.attach(EntityKey)`, `.tick::<E: Controllable>(engine, delta)`. It consumes WASD (scancodes 17/31/30/32) and re-queues every other event. Call it from your plugin's `tick`.
+
+### `camera_controller.rs` (feature `window`)
+`CameraController::new(camera_key)`, `.tick(input, world, delta, ui_wants_pointer)`: first-person mouse look while the left button is held, and scroll zoom toward `target`. It consumes left-button, mouse-move and scroll events and re-queues the rest. Pair it with `PlayerController` for WASD.
 
 ### `logging.rs` (feature `logging`)
 `logging::init(LogConfig { level, file, history }) -> LogHistory` installs the global logger. `RUST_LOG` still overrides `level`. Each record goes to stderr, to the file if set (parent dirs are created) and to the last `history` lines, which `LogHistory::snapshot()` returns for in-game consoles.

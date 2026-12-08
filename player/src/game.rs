@@ -8,7 +8,7 @@ use engine::gltf::{GLTFAsset, GltfScene, lights};
 use engine::player_controller::PlayerController;
 use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
-use engine::rendering::camera_controller::CameraController;
+use engine::camera_controller::CameraController;
 use engine::{Engine, EntityKey};
 use ultraviolet::{Mat4, Vec3};
 #[cfg(feature = "dev")]

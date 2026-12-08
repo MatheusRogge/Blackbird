@@ -5,7 +5,7 @@ use engine_core::{
 };
 use ultraviolet::Vec3;
 
-use crate::camera::Camera;
+use rendering::camera::Camera;
 
 pub struct CameraController {
     pub camera_key: EntityKey,

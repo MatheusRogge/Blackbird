@@ -2,11 +2,11 @@ use engine::{
     Engine, EntityKey,
     assets::AssetLoadHandle,
     gltf::{GLTFAsset, GltfScene},
+    camera_controller::CameraController,
     player_controller::PlayerController,
     plugin::{EnginePluginError, Plugin},
     rendering::{
         camera::Camera,
-        camera_controller::CameraController,
         light::SkyLight,
         pbr::RenderGraphPBRBuilder,
         shader::ShaderAsset,

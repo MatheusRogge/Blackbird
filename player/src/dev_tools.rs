@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use engine::logging::LogHistory;
 use engine::player_controller::PlayerController;
 use engine::rendering::camera::Camera;
-use engine::rendering::camera_controller::CameraController;
+use engine::camera_controller::CameraController;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
 use engine::rendering::mesh::Mesh;
 use engine::ui::{UiLayer, egui};

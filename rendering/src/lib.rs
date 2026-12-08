@@ -7,7 +7,6 @@ pub mod debug_flags;
 #[cfg(feature = "rendering_2d")]
 pub mod rendering_2d;
 pub mod camera;
-pub mod camera_controller;
 pub mod graph;
 pub mod light;
 pub mod mesh;

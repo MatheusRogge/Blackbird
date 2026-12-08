@@ -5,6 +5,8 @@ use engine_core::{input::InputBuffer, world::World};
 use threading::Executor;
 
 pub mod player_controller;
+#[cfg(feature = "window")]
+pub mod camera_controller;
 pub mod plugin;
 pub mod application;
 
