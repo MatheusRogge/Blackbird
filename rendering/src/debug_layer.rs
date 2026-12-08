@@ -115,6 +115,8 @@ fn frame_timings(ui: &mut egui::Ui, stats: &FrameStats) {
     let gpu_times: Vec<f32> = stats.passes.iter().filter_map(|p| p.gpu_ms).collect();
     let gpu = (!gpu_times.is_empty()).then(|| gpu_times.iter().sum::<f32>());
     ui.label(egui::RichText::new(format!("{:5.1} fps   {:6.2} ms frame", stats.fps, stats.frame_ms)).strong());
+    ui.label(format!("1% low {:6.2} ms   0.1% low {:6.2} ms", stats.low_1_ms, stats.low_01_ms))
+        .on_hover_text("Average frame time of the slowest 1 % / 0.1 % of the last 3000 frames");
     ui.horizontal(|ui| {
         ui.label(format!("cpu {:6.2} ms", stats.cpu_ms));
         match gpu {
@@ -130,6 +132,13 @@ fn frame_timings(ui: &mut egui::Ui, stats: &FrameStats) {
             }
         }
     });
+    if !stats.hitches.is_empty() {
+        egui::CollapsingHeader::new(format!("{} hitches", stats.hitches.len())).id_salt("hitches").show(ui, |ui| {
+            for hitch in stats.hitches.iter().rev() {
+                ui.label(format!("frame {:7}  {:7.1} ms  (avg {:5.1})", hitch.frame, hitch.ms, hitch.avg_ms));
+            }
+        });
+    }
     if stats.passes.is_empty() {
         return;
     }

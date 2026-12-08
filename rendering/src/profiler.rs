@@ -8,6 +8,11 @@ use std::{
 use crate::arena::ArenaStats;
 
 const HISTORY: usize = 60;
+/// Frame intervals kept for the lows: about 50 s at 60 fps, so the 0.1 % low averages 3 frames.
+const PACING_HISTORY: usize = 3000;
+const HITCH_LOG: usize = 8;
+/// A frame taking this many times the running average is a hitch.
+const HITCH_FACTOR: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct PassStats {
@@ -26,12 +31,26 @@ pub struct DrawCounts {
     pub instances: u32,
 }
 
+/// A frame whose interval was over `HITCH_FACTOR` × the running average.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hitch {
+    pub frame: u64,
+    pub ms: f32,
+    /// The running average it was compared against.
+    pub avg_ms: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FrameStats {
     pub frame: u64,
     /// Time between frames (60-frame average): what the frame rate is made of, GPU waits included.
     pub frame_ms: f32,
     pub fps: f32,
+    /// Average interval of the slowest 1 % / 0.1 % of the last `PACING_HISTORY` frames.
+    pub low_1_ms: f32,
+    pub low_01_ms: f32,
+    /// The latest hitches, newest last.
+    pub hitches: Vec<Hitch>,
     /// CPU time recording the render graph (60-frame average).
     pub cpu_ms: f32,
     pub passes: Vec<PassStats>,
@@ -40,7 +59,11 @@ pub struct FrameStats {
 
 impl fmt::Display for FrameStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "frame={} fps={:.1} frame={:.2}ms cpu={:.2}ms", self.frame, self.fps, self.frame_ms, self.cpu_ms)?;
+        write!(
+            f,
+            "frame={} fps={:.1} frame={:.2}ms 1%low={:.2}ms 0.1%low={:.2}ms cpu={:.2}ms",
+            self.frame, self.fps, self.frame_ms, self.low_1_ms, self.low_01_ms, self.cpu_ms
+        )?;
         let m = &self.memory;
         write!(
             f,
@@ -66,6 +89,8 @@ pub struct FrameProfiler {
     cpu_times: VecDeque<f32>,
     /// Time from each frame's start to the next's.
     frame_intervals: VecDeque<f32>,
+    pacing: VecDeque<f32>,
+    hitches: VecDeque<Hitch>,
     last_frame_start: Option<Instant>,
     pass_times: HashMap<&'static str, VecDeque<f32>>,
     pass_order: Vec<&'static str>,
@@ -82,6 +107,8 @@ impl Default for FrameProfiler {
             frame: 0,
             cpu_times: VecDeque::with_capacity(HISTORY),
             frame_intervals: VecDeque::with_capacity(HISTORY),
+            pacing: VecDeque::with_capacity(PACING_HISTORY),
+            hitches: VecDeque::with_capacity(HITCH_LOG),
             last_frame_start: None,
             pass_times: HashMap::new(),
             pass_order: Vec::new(),
@@ -97,7 +124,20 @@ impl FrameProfiler {
     pub fn begin_frame(&mut self) {
         let now = Instant::now();
         if let Some(last) = self.last_frame_start {
-            push_capped(&mut self.frame_intervals, (now - last).as_secs_f32() * 1000.0);
+            let ms = (now - last).as_secs_f32() * 1000.0;
+            // Against the average before this frame, which a long hitch would inflate.
+            let avg_ms = rolling_avg(&self.frame_intervals);
+            if self.frame_intervals.len() == HISTORY && ms > HITCH_FACTOR * avg_ms {
+                if self.hitches.len() == HITCH_LOG {
+                    self.hitches.pop_front();
+                }
+                self.hitches.push_back(Hitch { frame: self.frame, ms, avg_ms });
+            }
+            push_capped(&mut self.frame_intervals, ms);
+            if self.pacing.len() == PACING_HISTORY {
+                self.pacing.pop_front();
+            }
+            self.pacing.push_back(ms);
         }
         self.last_frame_start = Some(now);
         self.frame_start = now;
@@ -136,10 +176,17 @@ impl FrameProfiler {
             })
         }).collect();
 
+        let mut pacing: Vec<f32> = self.pacing.iter().copied().collect();
+        let low_1_ms = slowest_average(&mut pacing, 0.01);
+        let low_01_ms = slowest_average(&mut pacing, 0.001);
+
         self.last_stats = FrameStats {
             frame: self.frame,
             frame_ms,
             fps,
+            low_1_ms,
+            low_01_ms,
+            hitches: self.hitches.iter().copied().collect(),
             cpu_ms: rolling_avg(&self.cpu_times),
             passes,
             memory: ArenaStats::default(),
@@ -282,4 +329,42 @@ fn rolling_avg(history: &VecDeque<f32>) -> f32 {
         return 0.0;
     }
     history.iter().sum::<f32>() / history.len() as f32
+}
+
+/// Average of the slowest `share` of `intervals` (at least one), reordering them.
+fn slowest_average(intervals: &mut [f32], share: f32) -> f32 {
+    if intervals.is_empty() {
+        return 0.0;
+    }
+    let count = ((intervals.len() as f32 * share).ceil() as usize).max(1);
+    let split = intervals.len() - count;
+    intervals.select_nth_unstable_by(split, f32::total_cmp);
+    intervals[split..].iter().sum::<f32>() / count as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slowest_average_takes_the_slowest_share() {
+        let mut intervals: Vec<f32> = (1..=200).map(|i| i as f32).collect();
+        assert_eq!(slowest_average(&mut intervals, 0.01), 199.5);
+        assert_eq!(slowest_average(&mut intervals, 0.001), 200.0);
+        assert_eq!(slowest_average(&mut [], 0.01), 0.0);
+    }
+
+    #[test]
+    fn a_frame_over_twice_the_average_is_a_hitch() {
+        let mut profiler = FrameProfiler::default();
+        profiler.frame_intervals.extend([10.0; HISTORY]);
+        // A 30 ms interval against a 10 ms average.
+        profiler.last_frame_start = Some(Instant::now() - Duration::from_millis(30));
+        profiler.begin_frame();
+        profiler.end_frame();
+        let stats = profiler.stats();
+        assert_eq!(stats.hitches.len(), 1);
+        assert!(stats.hitches[0].ms >= 30.0);
+        assert_eq!(stats.low_01_ms, stats.hitches[0].ms);
+    }
 }
