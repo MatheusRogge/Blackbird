@@ -16,5 +16,4 @@ pollster    = { version = "1.0.1" }
 image       = { version = "0.25", default-features = false, features = ["png"] }
 
 engine      = { path = "../engine/",     features = ["full", "debug"] }
-engine_core = { path = "../core/" }
 rendering   = { path = "../rendering/", features = ["rendering_2d"] }
