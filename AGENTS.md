@@ -9,7 +9,7 @@ Each member crate has its own `AGENTS.md` with architecture, public API and gotc
 | Crate dir | Package name | Role |
 |-----------|--------------|------|
 | `core/` | `engine_core` | `World`, `Entity`, `InputEvent`/`InputBuffer`. No GPU, no windowing. |
-| `threading/` | `threading` | `Executor` trait + `DefaultExecutor` (one worker thread + named threads). |
+| `threading/` | `threading` | `Executor` trait + `DefaultExecutor` (one worker thread). |
 | `assets/` | `assets` | `AssetManager`, extension-keyed `AssetResolver`s, `AssetSource` (dir / `.bbpak`), dependency walk, manifests, codegen. |
 | `rendering/` | `rendering` | wgpu `Renderer`, `RenderGraph`, all passes, PBR + DDGI pipeline, 2D sprites. |
 | `gltf/` | `gltf` | glTF/GLB resolver, `GltfScene` incremental loader into `World`. |

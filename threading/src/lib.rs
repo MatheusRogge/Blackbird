@@ -1,3 +1,3 @@
 mod executor;
 
-pub use executor::{DefaultExecutor, Executor, ShutdownSignal};
+pub use executor::{DefaultExecutor, Executor};

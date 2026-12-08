@@ -1,31 +1,15 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-
-pub struct ShutdownSignal(Receiver<()>);
-
-impl ShutdownSignal {
-    pub fn should_stop(&self) -> bool {
-        self.0.try_recv().is_ok()
-    }
-}
 
 pub trait Executor: Send + Sync + 'static {
     fn spawn(&self, task: Box<dyn FnOnce() + Send + 'static>);
-    fn spawn_named(&self, name: String, f: Box<dyn FnOnce(ShutdownSignal) + Send + 'static>);
     fn shutdown(&self);
-}
-
-struct NamedThread {
-    name: String,
-    shutdown_tx: Sender<()>,
-    handle: Option<JoinHandle<()>>,
 }
 
 struct DefaultExecutorState {
     task_tx: Option<Sender<Box<dyn FnOnce() + Send + 'static>>>,
-    named_threads: Vec<NamedThread>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -50,7 +34,6 @@ impl DefaultExecutor {
         Self {
             state: Mutex::new(DefaultExecutorState {
                 task_tx: Some(task_tx),
-                named_threads: Vec::new(),
                 worker: Some(worker),
             }),
         }
@@ -71,39 +54,8 @@ impl Executor for DefaultExecutor {
         }
     }
 
-    fn spawn_named(&self, name: String, f: Box<dyn FnOnce(ShutdownSignal) + Send + 'static>) {
-        let (shutdown_tx, shutdown_rx) = mpsc::channel();
-        let signal = ShutdownSignal(shutdown_rx);
-
-        let handle = thread::Builder::new()
-            .name(name.clone())
-            .spawn(move || f(signal))
-            .expect("failed to spawn named thread");
-
-        let mut state = self.state.lock().expect("executor state mutex poisoned");
-        state.named_threads.push(NamedThread {
-            name,
-            shutdown_tx,
-            handle: Some(handle),
-        });
-    }
-
     fn shutdown(&self) {
         let mut state = self.state.lock().expect("executor state mutex poisoned");
-
-        for t in &state.named_threads {
-            let _ = t.shutdown_tx.send(());
-        }
-
-        for t in &mut state.named_threads {
-            if let Some(h) = t.handle.take()
-                && h.join().is_err()
-            {
-                eprintln!("[executor] named thread '{}' panicked", t.name);
-            }
-        }
-
-        state.named_threads.clear();
 
         // Drop task_tx so the worker thread exits on next recv()
         state.task_tx = None;
