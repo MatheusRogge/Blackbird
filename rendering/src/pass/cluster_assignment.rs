@@ -2,7 +2,6 @@ use bytemuck::{Pod, Zeroable};
 use engine_core::world::World;
 
 use crate::{
-    camera::Camera,
     graph::{NodeId, RenderGraph},
     light::{MAX_POINT_LIGHTS, MAX_SKY_LIGHTS, PointLight, SkyLight},
     pass::exposure::{SharedExposure, camera_exposure},
@@ -141,8 +140,8 @@ impl Pass for ClusterAssignmentPass {
         ctx: &PassContext<'_>,
         world: &World,
     ) {
-        let cameras = world.get_entities::<Camera>();
-        let Some(camera) = cameras.first() else {
+        let camera = crate::camera::active(world);
+        let Some(camera) = camera else {
             return;
         };
 

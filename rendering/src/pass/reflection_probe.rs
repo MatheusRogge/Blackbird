@@ -11,7 +11,6 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     arena::{GeometryArena, InstanceList},
-    camera::Camera,
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     mesh::{Mesh, Vertex},
@@ -671,7 +670,7 @@ impl Pass for ReflectionProbePass {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
             (flags.reflection_probe && flags.reflections && flags.specular && flags.indirect, flags.to_gpu())
         };
-        let camera = world.get_entities::<Camera>().first().map(|c| c.eye);
+        let camera = crate::camera::active(world).map(|c| c.eye);
         let (true, Some(eye)) = (enabled, camera) else {
             self.cycle_center = None;
             self.published = [None; 2];

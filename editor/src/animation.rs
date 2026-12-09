@@ -76,6 +76,19 @@ impl EditorClip {
         self.tracks.iter().map(|t| t.curve.duration()).fold(0.0, f32::max)
     }
 
+    /// Where the clip is `elapsed` seconds after it started at its speed, wrapping or holding at
+    /// its end (as `GltfScene::pose_all` plays it).
+    pub fn local_time(&self, elapsed: f32) -> f32 {
+        let (time, duration) = (elapsed * self.speed, self.duration());
+        if duration <= 0.0 {
+            0.0
+        } else if self.looping {
+            time.rem_euclid(duration)
+        } else {
+            time.min(duration)
+        }
+    }
+
     /// Adds a key for `target` at `time` (replacing one within a millisecond), creating the track
     /// if needed. Returns the track's index.
     pub fn set_key(&mut self, target: EditorTarget, time: f32, value: Value) -> usize {
@@ -96,7 +109,11 @@ impl EditorClip {
         match keys.iter_mut().find(|k| (k.time - time).abs() < 1e-3) {
             Some(key) => key.value = value,
             None => {
-                let interpolation = keys.iter().rev().find(|k| k.time < time).map_or(Interpolation::Linear, |k| k.interpolation);
+                let interpolation = if target == EditorTarget::Scene(Target::ActiveCamera) {
+                    Interpolation::Step
+                } else {
+                    keys.iter().rev().find(|k| k.time < time).map_or(Interpolation::Linear, |k| k.interpolation)
+                };
                 keys.push(Key::new(time, value, interpolation));
                 keys.sort_by(|a, b| a.time.total_cmp(&b.time));
             }
@@ -305,6 +322,7 @@ pub fn label(state: &EditorState, target: EditorTarget) -> String {
         EditorTarget::Scene(Target::PunctualLight(i, p) | Target::AreaLight(i, p)) => {
             format!("Light {i} · {}", light(p))
         }
+        EditorTarget::Scene(Target::ActiveCamera) => "Active camera".to_string(),
         EditorTarget::Light(id, p) => {
             let name = state
                 .lights
@@ -352,6 +370,14 @@ pub fn current_value(state: &EditorState, target: EditorTarget) -> Option<Value>
                 let fov = camera_nodes(state, c).iter().find_map(|n| Some(state.node_edits.get(n)?.camera.as_ref()?.fov_y_deg))?;
                 Some(v1(fov.to_radians()))
             }
+            // Keying from a camera's inspector cuts to that camera.
+            Target::ActiveCamera => {
+                let selected = match state.selected {
+                    Some(crate::state::Selection::GltfNode(n)) if node_camera(state, n).is_some() => Some(n),
+                    _ => None,
+                };
+                Some(v1(selected.or(state.main_camera)? as f32))
+            }
             Target::PunctualLight(..) | Target::AreaLight(..) => None,
         },
         EditorTarget::Light(id, p) => {
@@ -388,17 +414,42 @@ fn camera_nodes(state: &EditorState, camera: usize) -> Vec<usize> {
     doc.nodes().filter(|n| n.camera().is_some_and(|c| c.index() == camera)).map(|n| n.index()).collect()
 }
 
-/// The previewed clip, if the viewport shows one, and the playhead.
-fn previewed(state: &EditorState) -> Option<(&EditorClip, f32)> {
-    let clip = state.timeline.clip.filter(|_| state.timeline.preview && state.timeline.all.is_none())?;
-    Some((state.clips.get(clip)?, state.timeline.time))
+/// The clips the viewport shows, each at its own time: every clip in Play All, else the previewed
+/// clip at the playhead.
+fn previewed(state: &EditorState) -> Vec<(&EditorClip, f32)> {
+    if let Some(all) = state.timeline.all {
+        return state.clips.iter().map(|clip| (clip, clip.local_time(all.time))).collect();
+    }
+    let clip = state.timeline.clip.filter(|_| state.timeline.preview).and_then(|c| state.clips.get(c));
+    clip.map(|clip| (clip, state.timeline.time)).into_iter().collect()
+}
+
+/// The camera node the scene is seen through: the cut track of the clips the viewport shows (or
+/// of the selected clip at the playhead), else the main camera.
+pub fn active_camera(state: &EditorState) -> Option<usize> {
+    let mut clips = previewed(state);
+    if clips.is_empty() {
+        clips.extend(state.timeline.clip.and_then(|c| state.clips.get(c)).map(|clip| (clip, state.timeline.time)));
+    }
+    let cut = clips.iter().rev().find_map(|(clip, time)| {
+        let track = clip.tracks.iter().find(|t| t.target == EditorTarget::Scene(Target::ActiveCamera))?;
+        Some(track.curve.sample(*time)[0].round() as usize)
+    });
+    cut.filter(|&n| node_camera(state, n).is_some() && !state.is_node_deleted(n)).or(state.main_camera)
 }
 
 /// Camera node `n`'s world transform and field of view (radians) in the previewed clip at the
 /// playhead, for Assume Camera View. `None` when nothing previews.
 pub fn posed_camera(state: &EditorState, n: usize) -> Option<(Mat4, Option<f32>)> {
-    let (clip, time) = previewed(state)?;
-    let sample = |target| clip.tracks.iter().find(|t| t.target == EditorTarget::Scene(target)).map(|t| t.curve.sample(time));
+    let clips = previewed(state);
+    if clips.is_empty() {
+        return None;
+    }
+    let sample = |target| {
+        clips.iter().find_map(|(clip, time)| {
+            clip.tracks.iter().find(|t| t.target == EditorTarget::Scene(target)).map(|t| t.curve.sample(*time))
+        })
+    };
     let local = |node: usize| {
         let (mut translation, mut rotation, mut scale) = match state.node_edits.get(&node) {
             Some(edit) => (edit.translation, edit.rotation, edit.scale),
@@ -478,7 +529,7 @@ pub fn animatable(state: &EditorState) -> Vec<EditorTarget> {
                 targets.extend(ParticleProperty::ALL.map(|p| EditorTarget::Scene(Target::Particles(n, p))));
             }
             if let Some(camera) = node_camera(state, n) {
-                targets.push(EditorTarget::Scene(Target::CameraFov(camera)));
+                targets.extend([Target::CameraFov(camera), Target::ActiveCamera].map(EditorTarget::Scene));
             }
         }
         Some(Selection::Light(i)) => {

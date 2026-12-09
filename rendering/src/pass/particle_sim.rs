@@ -7,7 +7,6 @@ use bytemuck::{Pod, Zeroable};
 use engine_core::{entity::EntityKey, world::World};
 
 use crate::{
-    camera::Camera,
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleLighting},
@@ -385,7 +384,7 @@ impl Pass for ParticleSimPass {
         }
         let total = self.states.last().map_or(0, |s| s.first + s.count);
         let (w, h) = ctx.surface_size;
-        let fovy = world.get_entities::<Camera>().first().map_or(1.0, |c| c.fovy);
+        let fovy = crate::camera::active(world).map_or(1.0, |c| c.fovy);
         params.counts = [self.states.len() as u32, total, spawns, 0];
         params.screen = [w as f32, h as f32, 1.0 / (fovy * 0.5).tan(), 0.0];
         params_buf.write(queue, bytemuck::bytes_of(&params));

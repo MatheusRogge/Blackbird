@@ -51,6 +51,10 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                         .map(|m| EditorTarget::Scene(Target::EmissiveFactor(m)))
                         .collect();
                     let fov = animation::node_camera(state, idx).map(|c| EditorTarget::Scene(Target::CameraFov(c)));
+                    let was_active = animation::active_camera(state) == Some(idx);
+                    let cut_track = state.timeline.clip.and_then(|c| state.clips.get(c)).is_some_and(|clip| {
+                        clip.tracks.iter().any(|t| t.target == EditorTarget::Scene(Target::ActiveCamera))
+                    });
                     let node_kind = state.scene_nodes.iter()
                         .find_map(|n| find_node(n, idx))
                         .map(|n| n.kind.clone());
@@ -90,13 +94,16 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                                 });
                             }
                             if let Some(camera) = &mut edit.camera {
-                                let mut is_main = state.main_camera == Some(idx);
+                                let mut active = was_active;
                                 let fov: Vec<EditorTarget> = fov.into_iter().collect();
-                                draw_camera(ui, camera, &mut is_main, state.camera_settings.exposure_stops, &mut keys, &fov);
-                                if is_main {
-                                    state.main_camera = Some(idx);
-                                } else if state.main_camera == Some(idx) {
-                                    state.main_camera = None;
+                                draw_camera(ui, camera, &mut active, state.camera_settings.exposure_stops, &mut keys, &fov);
+                                if active != was_active {
+                                    if !cut_track {
+                                        state.main_camera = active.then_some(idx);
+                                    } else if active {
+                                        // With cuts animated, checking it cuts to this camera at the playhead.
+                                        keys.click(EditorTarget::Scene(Target::ActiveCamera));
+                                    }
                                 }
                             }
                         });
@@ -549,14 +556,19 @@ fn draw_material(ui: &mut egui::Ui, edit: &mut NodeEdit, keys: &mut KeyButtons, 
 fn draw_camera(
     ui: &mut egui::Ui,
     camera: &mut CameraEdit,
-    is_main: &mut bool,
+    active: &mut bool,
     project_stops: f32,
     keys: &mut KeyButtons,
     fov: &[EditorTarget],
 ) {
     ui.collapsing("Camera", |ui| {
-        ui.checkbox(is_main, "Player camera")
-            .on_hover_text("The camera the player renders this scene from. Other cameras are removed when it plays.");
+        ui.horizontal(|ui| {
+            keys.label(ui, "", &[EditorTarget::Scene(Target::ActiveCamera)]);
+            ui.checkbox(active, "Active camera").on_hover_text(
+                "The camera the scene is seen through. It starts the game; the ◆ keys a cut to it at the \
+                 playhead, and once the clip has cuts, checking it keys one.",
+            );
+        });
 
         egui::Grid::new("camera_grid")
             .num_columns(2)

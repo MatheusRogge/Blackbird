@@ -109,6 +109,7 @@ struct View {
     view_proj: Mat4,
     inv_view_proj: Mat4,
     eye: Vec3,
+    forward: Vec3,
     fovy: f32,
     screen: Rect,
 }
@@ -120,6 +121,7 @@ impl View {
             inv_view_proj: view_proj.inversed(),
             view_proj,
             eye: camera.eye,
+            forward: (camera.target - camera.eye).normalized(),
             fovy: camera.fovy,
             screen,
         }
@@ -159,7 +161,7 @@ impl View {
 }
 
 pub fn draw(ctx: &egui::Context, state: &mut EditorState, world: &World, viewport: Rect) {
-    if state.document.is_none() || state.camera_preview_node.is_some() {
+    if state.document.is_none() || state.viewed_camera().is_some() {
         return;
     }
     let Some(camera) = state
@@ -356,11 +358,12 @@ pub fn place(state: &mut EditorState, world: &World, kind: AddKind, viewport: Re
 /// plane, else a few meters along the ray.
 fn placement(world: &World, state: &EditorState, view: &View, pointer: Pos2) -> Placement {
     let (origin, dir) = view.ray(pointer);
+    let (eye, forward) = (view.eye, view.forward);
     if let Some(hit) = raycast(world, state, (origin, dir)) {
-        return Placement { point: hit.point, normal: hit.normal, view_dir: dir };
+        return Placement { point: hit.point, normal: hit.normal, view_dir: dir, eye, forward };
     }
     let t = if dir.y < -1e-4 { -origin.y / dir.y } else { FALLBACK_DISTANCE };
-    Placement { point: origin + dir * t.min(1000.0), normal: Vec3::unit_y(), view_dir: dir }
+    Placement { point: origin + dir * t.min(1000.0), normal: Vec3::unit_y(), view_dir: dir, eye, forward }
 }
 
 fn selected_target(state: &EditorState) -> Option<Target> {

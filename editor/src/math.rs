@@ -90,6 +90,15 @@ pub fn quat_look(dir: Vec3) -> Quat {
     quat_between(Vec3::new(0.0, 0.0, -1.0), dir)
 }
 
+/// Rotation taking the local -Z axis onto `dir` with no roll (local +Y stays in the vertical plane),
+/// the way a camera is held.
+pub fn quat_upright(dir: Vec3) -> Quat {
+    let dir = dir.normalized();
+    let yaw = (-dir.x).atan2(-dir.z);
+    let pitch = dir.y.clamp(-1.0, 1.0).asin();
+    quat_mul(quat_from_axis_angle(Vec3::unit_y(), yaw), quat_from_axis_angle(Vec3::unit_x(), pitch))
+}
+
 /// Shortest rotation taking direction `from` onto `to`.
 pub fn quat_between(from: Vec3, to: Vec3) -> Quat {
     let (from, to) = (from.normalized(), to.normalized());
@@ -147,6 +156,18 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn upright_looks_along_the_direction_without_roll() {
+        for dir in [Vec3::new(1.0, -0.5, 2.0), Vec3::new(0.0, 0.3, -1.0), Vec3::new(-3.0, 1.0, 0.5)] {
+            let q = quat_upright(dir);
+            let forward = rotate(q, -Vec3::unit_z());
+            let dir = dir.normalized();
+            assert!(close(forward.x, dir.x) && close(forward.y, dir.y) && close(forward.z, dir.z), "{forward:?} vs {dir:?}");
+            assert!(close(rotate(q, Vec3::unit_x()).y, 0.0), "the right axis stays level");
+            assert!(rotate(q, Vec3::unit_y()).y > 0.0, "up stays up");
+        }
     }
 
     fn same_rotation(a: Quat, b: Quat) -> bool {

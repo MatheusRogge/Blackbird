@@ -233,8 +233,8 @@ impl Pass for MotionBlurPass {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
             (flags.motion_blur, flags.camera_motion_blur, flags.shutter_angle)
         };
-        let cameras = world.get_entities::<Camera>();
-        let fraction = cameras.first().map_or(0.0, |c| shutter_fraction(c, shutter_angle));
+        let active = crate::camera::active(world);
+        let fraction = active.map_or(0.0, |c| shutter_fraction(c, shutter_angle));
         if !enabled || fraction <= 0.0 {
             let extent = wgpu::Extent3d { width: out_size.0, height: out_size.1, depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(input_texture.as_image_copy(), output_texture.as_image_copy(), extent);
@@ -314,6 +314,7 @@ mod tests {
             depth_of_field: None,
             shutter_speed,
             frame_time: DEFAULT_FRAME_TIME,
+            active: false,
         }
     }
 

@@ -7,7 +7,7 @@ use crate::{
     pass::{PassContext, Pass, PassDesc},
     resource::{BindingResource, ResourceDescriptor, ResourceId},
 };
-use engine_core::world::World;
+use engine_core::{entity::EntityKey, world::World};
 use ultraviolet::Mat4;
 
 #[repr(C)]
@@ -70,6 +70,8 @@ pub struct CameraPass {
     node_id: Option<NodeId>,
     pub camera_buffer_id: ResourceId,
     prev: Option<CameraUniform>,
+    /// The camera `prev` came from: a cut to another one starts without motion.
+    prev_camera: Option<EntityKey>,
     frame: u32,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
 }
@@ -86,6 +88,7 @@ impl CameraPass {
                 node_id: None,
                 camera_buffer_id,
                 prev: None,
+                prev_camera: None,
                 frame: 0,
                 debug_flags,
             },
@@ -145,10 +148,12 @@ impl Pass for CameraPass {
         ctx: &PassContext<'_>,
         world: &World,
     ) {
-        let cameras = world.get_entities::<Camera>();
-        let Some(main_camera) = cameras.first() else {
+        let (Some(key), Some(main_camera)) = (crate::camera::active_key(world), crate::camera::active(world)) else {
             return;
         };
+        if self.prev_camera.replace(key) != Some(key) {
+            self.prev = None;
+        }
 
         let jittered = self.debug_flags.read().expect("debug_flags RwLock poisoned").taa;
         let mut uniform = CameraUniform::from_camera(main_camera, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);

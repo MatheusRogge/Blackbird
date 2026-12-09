@@ -23,6 +23,8 @@ pub struct Camera {
     pub shutter_speed: Option<f32>,
     /// The world time (s) the last tick advanced, which motion vectors span; set by `tick`.
     pub frame_time: f32,
+    /// The camera the renderer draws from (`camera::active`); with none marked, the first.
+    pub active: bool,
 }
 
 /// `Camera::frame_time` until the first tick.

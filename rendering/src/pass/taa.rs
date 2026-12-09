@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use engine_core::world::World;
+use engine_core::{entity::EntityKey, world::World};
 
 use crate::{
     debug_flags::RenderDebugFlags,
@@ -46,6 +46,8 @@ pub struct TaaPass {
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
     pipeline: Option<Pipelines>,
     history: Option<History>,
+    /// The camera the history was rendered from: a cut to another drops it.
+    camera: Option<EntityKey>,
     /// Keyed by the input view addresses (screen textures move on resize).
     bind_group: Option<([usize; 3], wgpu::BindGroup)>,
 }
@@ -77,6 +79,7 @@ impl TaaPass {
             debug_flags,
             pipeline: None,
             history: None,
+            camera: None,
             bind_group: None,
         };
         (pass, output_id)
@@ -184,7 +187,7 @@ impl Pass for TaaPass {
         _queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassContext<'_>,
-        _world: &World,
+        world: &World,
     ) {
         let (Some(&output_view), Some(&output), Some(&color_view), Some(&color), Some(&depth), Some(&velocity), Some(&camera)) = (
             ctx.views.get(&self.output_id),
@@ -210,6 +213,11 @@ impl Pass for TaaPass {
             encoder.copy_texture_to_texture(color.as_image_copy(), output.as_image_copy(), extent);
             self.history = None;
             return;
+        }
+        let active = crate::camera::active_key(world);
+        if self.camera != active {
+            self.camera = active;
+            self.history = None;
         }
         // A new history starts as this frame, rather than fading in from black (when upscaling,
         // the neighbourhood clip pulls it in over the first frames).

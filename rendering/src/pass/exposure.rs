@@ -195,8 +195,8 @@ impl Pass for ExposurePass {
     ) {
         let gpu = self.gpu.get_or_insert_with(|| Self::create_gpu(device));
         let Some(&color) = ctx.views.get(&self.color_id) else { return };
-        let cameras = world.get_entities::<Camera>();
-        let Some(camera) = cameras.first().filter(|c| c.auto_exposure) else { return };
+        let camera = crate::camera::active(world);
+        let Some(camera) = camera.filter(|c| c.auto_exposure) else { return };
         // The exposure this frame was lit with, before any histogram below moves it.
         let exposure = camera_exposure(camera, &self.adapted);
 

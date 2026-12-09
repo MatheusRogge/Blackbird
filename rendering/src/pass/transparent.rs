@@ -6,7 +6,6 @@ use ultraviolet::{Mat4, Vec2, Vec4};
 use crate::{
     arena::GeometryArena,
     bounds::Aabb,
-    camera::Camera,
     debug_flags::{GBufferView, RenderDebugFlags},
     graph::{NodeId, RenderGraph},
     mesh::{Mesh, Vertex},
@@ -633,7 +632,7 @@ impl Pass for TransparentPass {
             )
         };
         let (w, h) = ctx.surface_size;
-        let camera = world.get_entities::<Camera>().first().map(|c| (c.eye, c.view_proj_matrix(w as f32 / h as f32)));
+        let camera = crate::camera::active(world).map(|c| (c.eye, c.view_proj_matrix(w as f32 / h as f32)));
         let mut meshes: Vec<_> = world
             .get_entity_handles::<Mesh>()
             .into_iter()

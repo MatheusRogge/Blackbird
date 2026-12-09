@@ -1,7 +1,6 @@
 use engine_core::world::World;
 
 use crate::{
-    camera::Camera,
     graph::{NodeId, RenderGraph},
     mesh::{Mesh, Vertex},
     arena::{GeometryArena, InstanceList},
@@ -518,7 +517,7 @@ impl Pass for GBufferPass {
         // Draws grouped by pipeline, then material, then geometry: meshes sharing all three are
         // one instanced draw.
         let (w, h) = ctx.surface_size;
-        let view_proj = world.get_entities::<Camera>().first().map(|c| c.view_proj_matrix(w as f32 / h as f32));
+        let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
         let visible = meshes.iter().filter_map(|handle| {
             let draw = ctx.geometry.get(handle.id)?;
             let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * handle.entity.transform));

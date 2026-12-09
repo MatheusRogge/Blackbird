@@ -6,7 +6,6 @@ use engine_core::{entity::EntityKey, world::World};
 use ultraviolet::Vec4;
 
 use crate::{
-    camera::Camera,
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     light::{
@@ -235,8 +234,8 @@ impl Pass for LightUploadPass {
         ctx: &PassContext<'_>,
         world: &World,
     ) {
-        let cameras = world.get_entities::<Camera>();
-        let Some(camera) = cameras.first() else {
+        let camera = crate::camera::active(world);
+        let Some(camera) = camera else {
             return;
         };
         let view = camera.view_matrix();

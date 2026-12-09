@@ -61,5 +61,12 @@ pub fn items(ui: &mut Ui, state: &EditorState) -> Option<AddKind> {
         picked = Some(AddKind::PlayerStart);
         ui.close();
     }
+    if ui.add_enabled(state.document.is_some(), egui::Button::new("🎥 Camera"))
+        .on_hover_text("A camera at the current view.")
+        .clicked()
+    {
+        picked = Some(AddKind::Camera);
+        ui.close();
+    }
     picked
 }

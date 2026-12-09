@@ -192,25 +192,21 @@ impl Game {
             depth_of_field: None,
             shutter_speed: None,
             frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
+            active: false,
         });
         drop(world);
         self.walker = Some(Walker::new(key, self.project.camera.move_speed, eye.y));
     }
 
-    /// After the first batch the scene's own cameras exist. Keeps only the scene's main camera if
-    /// it marks one (the renderer draws from the first camera), gives cameras without physical
-    /// settings the project's exposure, and falls back to a default camera.
+    /// After the first batch the scene's own cameras exist (all kept, for animated cuts; the
+    /// renderer draws from the active one, the scene's main camera to begin with). Gives cameras
+    /// without physical settings the project's exposure, and falls back to a default camera.
     fn ensure_camera(&mut self, engine: &mut Engine) {
         let exposure = self.project.camera.exposure();
         let auto_exposure = self.project.camera.auto_exposure;
         let mut world = engine.world();
         if let Some(scene) = &self.scene {
             let document = scene.document();
-            if let Some(main) = scene.main_camera() {
-                for &key in scene.node_cameras().values().filter(|&&key| key != main) {
-                    world.remove_entity(key);
-                }
-            }
             for (&node, &key) in scene.node_cameras() {
                 let physical = document.nodes().nth(node).and_then(|n| n.camera()).and_then(|c| PhysicalCamera::read(&c));
                 if physical.is_none()
@@ -236,6 +232,7 @@ impl Game {
                 depth_of_field: None,
                 shutter_speed: None,
                 frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
+                active: false,
             });
         }
         drop(world);
@@ -278,7 +275,7 @@ impl Game {
 
         match (free_camera_wanted, self.free_camera.is_some()) {
             (true, false) => {
-                let key = engine.world().get_entity_handles::<Camera>().first().map(|h| h.id);
+                let key = engine::rendering::camera::active_key(&engine.world());
                 self.free_camera = key.map(|key| FreeCamera::new(key, self.project.camera.move_speed));
             }
             (false, true) => self.free_camera = None,

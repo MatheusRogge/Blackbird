@@ -243,11 +243,6 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
     let mut scene = GltfScene::new(Arc::clone(&asset));
     scene.bind_lights(lights);
     while scene.load_batch(world, 1000) {}
-    if let Some(main) = scene.main_camera() {
-        for &key in scene.node_cameras().values().filter(|&&key| key != main) {
-            world.remove_entity(key);
-        }
-    }
 
     let mut player_start = None;
     let objects = objects::read_objects(&asset.document)?;
@@ -291,6 +286,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             depth_of_field: None,
             shutter_speed: None,
             frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
+            active: false,
         });
     }
 
@@ -308,9 +304,10 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             depth_of_field: None,
             shutter_speed: None,
             frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
+            active: false,
         });
     }
-    let key = world.get_entity_handles::<Camera>()[0].id;
+    let key = engine::rendering::camera::active_key(world).context("no camera")?;
     let camera = world.get_entity_mut::<Camera>(key).context("camera vanished")?;
     let forward = camera.target - camera.eye;
     if let Some(eye) = options.eye {
@@ -349,7 +346,9 @@ fn clear_scene(world: &mut World) {
 }
 
 fn move_camera(world: &mut World, step: Vec3, turn: f32) {
-    let Some(camera) = world.get_entities_mut::<Camera>().into_iter().next() else { return };
+    let Some(camera) = engine::rendering::camera::active_key(world).and_then(|key| world.get_entity_mut::<Camera>(key)) else {
+        return;
+    };
     let forward = camera.target - camera.eye;
     let (sin, cos) = turn.sin_cos();
     let forward = Vec3::new(forward.x * cos + forward.z * sin, forward.y, forward.z * cos - forward.x * sin);

@@ -6,7 +6,6 @@ use engine_core::world::World;
 
 use crate::{
     bounds::Aabb,
-    camera::Camera,
     mesh::Mesh,
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
@@ -227,8 +226,8 @@ impl Pass for ProbeAtlasPass {
         // Following the camera alone left far parts of a fitting scene outside the grid, without
         // indirect light, until the camera walked towards them.
         let cell_origin: [i32; 3] = {
-            let cameras = world.get_entities::<Camera>();
-            let eye = cameras.first().map(|c| c.eye).unwrap_or_default();
+            let camera = crate::camera::active(world);
+            let eye = camera.map(|c| c.eye).unwrap_or_default();
             let mut scene = Aabb::empty();
             for handle in world.get_entity_handles::<Mesh>() {
                 if let Some(draw) = ctx.geometry.get(handle.id) {

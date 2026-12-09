@@ -6,7 +6,6 @@ use engine_core::world::World;
 use ultraviolet::Mat4;
 
 use crate::{
-    camera::Camera,
     graph::{NodeId, RenderGraph},
     pass::{
         Pass, PassContext, PassDesc,
@@ -391,9 +390,8 @@ impl Pass for ProbeTracePass {
         let Some(&irradiance_view) = ctx.views.get(&self.irradiance_atlas_ids[atlas]) else { return };
         let Some(&visibility_view) = ctx.views.get(&self.visibility_atlas_ids[atlas]) else { return };
 
-        let cameras = world.get_entities::<Camera>();
-        let inv_view = cameras
-            .first()
+        let camera = crate::camera::active(world);
+        let inv_view = camera
             .map(|c| c.view_matrix().inversed())
             .unwrap_or(Mat4::identity());
 

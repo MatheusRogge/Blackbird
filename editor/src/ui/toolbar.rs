@@ -112,6 +112,10 @@ pub fn draw(root: &mut Ui, state: &mut EditorState, world: &World, debug_flags: 
             ui.menu_button("Camera", |ui| {
                 draw_camera_settings(ui, &mut state.camera_settings);
                 ui.separator();
+                ui.checkbox(&mut state.preview_active_camera, "Look Through Active Camera").on_hover_text(
+                    "See the scene through the active camera, following its animated cuts while a clip previews.",
+                );
+                ui.separator();
                 let camera = state.editor_camera_key.and_then(|key| world.get_entity::<Camera>(key));
                 let copy = ui.add_enabled(camera.is_some(), egui::Button::new("Copy View as Capture Args"))
                     .on_hover_text("--eye / --target / --exposure for sandbox's capture tool, to render this view headless");

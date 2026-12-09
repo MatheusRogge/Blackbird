@@ -8,7 +8,6 @@
 use engine_core::world::World;
 
 use crate::{
-    camera::Camera,
     graph::{NodeId, RenderGraph},
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
@@ -237,8 +236,8 @@ impl Pass for DofPass {
             self.pipelines = Some(self.create_pipelines(device));
         }
         let size = (ctx.output[2].max(1), ctx.output[3].max(1));
-        let cameras = world.get_entities::<Camera>();
-        let Some((dof, fovy)) = cameras.first().and_then(|c| c.depth_of_field.map(|d| (d, c.fovy))) else {
+        let active = crate::camera::active(world);
+        let Some((dof, fovy)) = active.and_then(|c| c.depth_of_field.map(|d| (d, c.fovy))) else {
             let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(input_texture.as_image_copy(), output_texture.as_image_copy(), extent);
             return;

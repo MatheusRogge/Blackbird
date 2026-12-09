@@ -506,6 +506,9 @@ impl GltfScene {
     pub fn load_batch(&mut self, world: &mut World, count: usize) -> bool {
         if !self.cameras_loaded {
             self.node_cameras = load_cameras(&self.asset.document, self.root, world);
+            if let Some(camera) = self.main_camera().and_then(|key| world.get_entity_mut::<Camera>(key)) {
+                camera.active = true;
+            }
             self.node_emitters = load_emitters(&self.asset.document, self.root, world);
             self.cameras_loaded = true;
         }
@@ -586,6 +589,7 @@ fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> Has
             depth_of_field: physical.and_then(|p| p.depth_of_field()),
             shutter_speed: physical.map(|p| p.shutter_speed),
             frame_time: rendering::camera::DEFAULT_FRAME_TIME,
+            active: false,
             aspect: perspective.aspect_ratio(),
             up,
             eye,

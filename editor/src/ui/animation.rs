@@ -691,6 +691,11 @@ impl KeyButtons {
         .inner
     }
 
+    /// Keys `target` as if its ◆ was clicked.
+    pub fn click(&mut self, target: EditorTarget) {
+        self.clicked.push(target);
+    }
+
     pub fn apply(self, state: &mut EditorState) {
         for target in self.clicked {
             key_at_playhead(state, target);

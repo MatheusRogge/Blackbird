@@ -1376,8 +1376,8 @@ impl Pass for ShadowPass {
             self.pipeline = Some(pipeline);
         }
 
-        let cameras = world.get_entities::<Camera>();
-        let Some(camera) = cameras.first() else {
+        let camera = crate::camera::active(world);
+        let Some(camera) = camera else {
             return;
         };
 

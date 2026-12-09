@@ -23,6 +23,9 @@ use crate::GltfScene;
 
 pub const EXTRAS_KEY: &str = "blackbird_animations";
 
+/// The `Target::ActiveCamera` pointer's key under the root `extras`.
+pub const ACTIVE_CAMERA_KEY: &str = "blackbird_active_camera";
+
 /// A property a track animates, parsed from its pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -39,6 +42,8 @@ pub enum Target {
     Particles(usize, ParticleProperty),
     /// A perspective camera's vertical field of view, in radians, by its index in `cameras`.
     CameraFov(usize),
+    /// The node whose camera the scene is seen through (its index, held between keys): camera cuts.
+    ActiveCamera,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -99,6 +104,7 @@ impl Target {
                 Self::Particles(index(n)?, *ParticleProperty::ALL.iter().find(|q| q.key() == *p)?)
             }
             ["cameras", c, "perspective", "yfov"] => Self::CameraFov(index(c)?),
+            ["extras", ACTIVE_CAMERA_KEY] => Self::ActiveCamera,
             _ => return None,
         })
     }
@@ -120,6 +126,7 @@ impl Target {
             Self::AreaLight(l, p) => format!("/extras/blackbird_lights/{l}/{}", light(p)),
             Self::Particles(n, p) => format!("/nodes/{n}/extras/blackbird_particles/{}", p.key()),
             Self::CameraFov(c) => format!("/cameras/{c}/perspective/yfov"),
+            Self::ActiveCamera => format!("/extras/{ACTIVE_CAMERA_KEY}"),
         }
     }
 
@@ -127,7 +134,7 @@ impl Target {
         match self {
             Self::Rotation(_) => 4,
             Self::Translation(_) | Self::Scale(_) | Self::EmissiveFactor(_) => 3,
-            Self::EmissiveStrength(_) | Self::CameraFov(_) => 1,
+            Self::EmissiveStrength(_) | Self::CameraFov(_) | Self::ActiveCamera => 1,
             Self::PunctualLight(_, p) | Self::AreaLight(_, p) => match p {
                 LightProperty::Intensity => 1,
                 LightProperty::Color => 3,
@@ -231,7 +238,8 @@ impl TrackData {
             .map(|k| Key {
                 time: k.time,
                 value: k.value.value(),
-                interpolation: k.interpolation.into(),
+                // Cameras cut: blending node indices would pass through the cameras between them.
+                interpolation: if target == Target::ActiveCamera { Interpolation::Step } else { k.interpolation.into() },
                 in_tangent: k.in_tangent.as_ref().map_or([0.0; 4], Values::value),
                 out_tangent: k.out_tangent.as_ref().map_or([0.0; 4], Values::value),
             })
@@ -537,6 +545,10 @@ impl GltfScene {
                 let key = self.camera_entities(camera).next()?;
                 Some(scalar(world.get_entity::<Camera>(key)?.fovy))
             }
+            Target::ActiveCamera => {
+                let node = self.node_cameras.iter().find(|&(_, &k)| world.get_entity::<Camera>(k).is_some_and(|c| c.active))?.0;
+                Some(scalar(*node as f32))
+            }
             Target::Particles(node, property) => {
                 let e = world.get_entity::<ParticleEmitter>(*self.node_emitters.get(&node)?)?;
                 Some(match property {
@@ -586,6 +598,17 @@ impl GltfScene {
                 for key in keys {
                     if let Some(c) = world.get_entity_mut::<Camera>(key) {
                         c.fovy = v[0].clamp(0.01, 3.1);
+                    }
+                }
+            }
+            Target::ActiveCamera => {
+                let node = v[0].round() as usize;
+                // A node without a camera (deleted, or a bad key) leaves the current one active.
+                if self.node_cameras.contains_key(&node) {
+                    for (&n, &key) in &self.node_cameras {
+                        if let Some(c) = world.get_entity_mut::<Camera>(key) {
+                            c.active = n == node;
+                        }
                     }
                 }
             }
@@ -776,6 +799,33 @@ mod tests {
     }
 
     #[test]
+    fn the_active_camera_cuts_between_cameras() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "cameras": [{ "type": "perspective", "perspective": { "yfov": 1.0, "znear": 0.1 } }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1], "extras": { "blackbird_main_camera": 0 } }],
+            "nodes": [{ "camera": 0 }, { "camera": 0, "translation": [5, 0, 0] }],
+            "extras": { "blackbird_animations": [{ "name": "Cuts", "tracks": [
+                { "pointer": "/extras/blackbird_active_camera", "keys": [
+                    { "time": 0.0, "value": 0 }, { "time": 1.0, "value": 1, "interpolation": "linear" }, { "time": 2.0, "value": 7 }] }] }] }
+        }"#;
+        let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset { document, buffers, images }));
+        let mut world = World::default();
+        while scene.load_batch(&mut world, 10) {}
+        let eye = |world: &World| rendering::camera::active(world).map(|c| c.eye.x);
+        assert_eq!(eye(&world), Some(0.0), "the main camera starts active");
+
+        scene.pose(&mut world, 0, 1.5);
+        assert_eq!(eye(&world), Some(5.0), "held from the key at 1 s, even when keyed linear");
+        scene.pose(&mut world, 0, 2.5);
+        assert_eq!(eye(&world), Some(5.0), "a node without a camera keeps the current one");
+        scene.reset_animation(&mut world);
+        assert_eq!(eye(&world), Some(0.0));
+    }
+
+    #[test]
     fn pose_all_plays_every_clip_from_one_start() {
         let json = r#"{
             "asset": { "version": "2.0" },
@@ -847,6 +897,7 @@ mod tests {
             Target::AreaLight(4, LightProperty::Intensity),
             Target::Particles(29, ParticleProperty::SpawnRate),
             Target::CameraFov(1),
+            Target::ActiveCamera,
         ] {
             assert_eq!(Target::parse(&target.pointer()), Some(target));
         }

@@ -42,8 +42,8 @@ const RELOAD_MAX_RETRIES: u32 = 3;
 /// How long an unsaved change waits before auto-save writes the recovery copy.
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(60);
 /// Lens of the editor's viewport camera, restored after Assume Camera View.
-const EDITOR_FOV_Y_DEG: f32 = 45.0;
-const EDITOR_NEAR: f32 = 0.01;
+pub const EDITOR_FOV_Y_DEG: f32 = 45.0;
+pub const EDITOR_NEAR: f32 = 0.01;
 const EDITOR_FAR: f32 = 10000.0;
 
 /// A model file placed by objects, loaded once and shared by all of them.
@@ -195,6 +195,7 @@ impl EditorPlugin {
             depth_of_field: None,
             shutter_speed: None,
             frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
+            active: false,
         });
         self.camera_controller = Some(EditorCameraController::new(camera_key));
 
@@ -251,7 +252,7 @@ impl Plugin for EditorPlugin {
 
         let (in_camera_preview, mut settings) = {
             let s = self.state.lock().expect("editor state mutex poisoned");
-            (s.camera_preview_node.is_some(), s.camera_settings.clone())
+            (s.viewed_camera().is_some(), s.camera_settings.clone())
         };
         if !in_camera_preview && let Some(ctrl) = &mut self.camera_controller {
             let ui_wants_pointer = engine.ui_wants_pointer();
@@ -911,9 +912,13 @@ impl EditorPlugin {
     }
 
     fn apply_edits(&self, engine: &mut Engine) {
-        let s = self.state.lock().expect("editor state mutex poisoned");
+        let mut s = self.state.lock().expect("editor state mutex poisoned");
         let Some(cam_key) = s.editor_camera_key else { return };
-        let preview = s.camera_preview_node.and_then(|idx| {
+        let viewed = s.viewed_camera();
+        if let Some(idx) = viewed {
+            s.ensure_node_edit(idx);
+        }
+        let preview = viewed.and_then(|idx| {
             let mut camera = s.node_edits.get(&idx)?.camera.clone()?;
             let (world, fov) = crate::animation::posed_camera(&s, idx).unwrap_or((s.node_world(idx), None));
             if let Some(fov) = fov {

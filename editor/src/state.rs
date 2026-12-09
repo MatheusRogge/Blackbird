@@ -237,6 +237,8 @@ pub enum AddKind {
     /// Absolute path of a `.gltf` in the project.
     Model(PathBuf),
     PlayerStart,
+    /// A glTF camera node at the editor camera's view.
+    Camera,
 }
 
 /// Where the Add menu's pick ray met the scene: the point, the surface normal there, and the
@@ -246,6 +248,9 @@ pub struct Placement {
     pub point: Vec3,
     pub normal: Vec3,
     pub view_dir: Vec3,
+    /// The editor camera's eye and forward direction (new cameras start at its view).
+    pub eye: Vec3,
+    pub forward: Vec3,
 }
 
 /// Everything undo / redo restores. `node_edits` only holds edits that differ from the loaded
@@ -254,6 +259,8 @@ pub struct Placement {
 pub struct Snapshot {
     node_edits: Vec<(usize, NodeEdit)>,
     deleted_nodes: BTreeSet<usize>,
+    /// Nodes added since the scene loaded and not deleted (`added_nodes`).
+    added_nodes: BTreeSet<usize>,
     lights: Vec<SceneLight>,
     objects: Vec<EditorObject>,
     main_camera: Option<usize>,
@@ -297,6 +304,9 @@ pub struct EditorState {
     /// Deleted glTF nodes (their subtrees go with them): collapsed in the viewport, detached from
     /// the scene on save.
     pub deleted_nodes: HashSet<usize>,
+    /// Nodes the editor appended to `document` (Add ▸ Camera) since it loaded. They stay in the
+    /// document; undoing an add hides one as deleted, so save detaches it.
+    added_nodes: HashSet<usize>,
     pub gizmo_mode: GizmoMode,
 
     pub editor_camera_key: Option<EntityKey>,
@@ -332,6 +342,8 @@ pub struct EditorState {
     pub exit_after_save: bool,
 
     pub camera_preview_node: Option<usize>,
+    /// The viewport looks through the active camera (`animation::active_camera`), following cuts.
+    pub preview_active_camera: bool,
     /// Node whose camera the player renders from, saved in the scene's `extras`.
     pub main_camera: Option<usize>,
     /// Inspector "Burst" requests (emitter node, particle count), drained by the plugin.
@@ -376,8 +388,10 @@ impl EditorState {
             timeline: Timeline::default(),
             node_baselines: HashMap::new(),
             deleted_nodes: HashSet::new(),
+            added_nodes: HashSet::new(),
             gizmo_mode: GizmoMode::default(),
             camera_preview_node: None,
+            preview_active_camera: false,
             main_camera: None,
             particle_bursts: Vec::new(),
             burst_size: 100,
@@ -462,6 +476,7 @@ impl EditorState {
     pub fn clear_node_edits(&mut self) {
         self.node_edits.clear();
         self.node_baselines.clear();
+        self.added_nodes.clear();
     }
 
     pub fn new_id(&mut self) -> u64 {
@@ -491,7 +506,8 @@ impl EditorState {
         node_edits.sort_by_key(|(idx, _)| *idx);
         Snapshot {
             node_edits,
-            deleted_nodes: self.deleted_nodes.iter().copied().collect(),
+            deleted_nodes: self.deleted_nodes.difference(&self.added_nodes).copied().collect(),
+            added_nodes: self.added_nodes.difference(&self.deleted_nodes).copied().collect(),
             lights: self.lights.clone(),
             objects: self.objects.clone(),
             main_camera: self.main_camera,
@@ -509,6 +525,7 @@ impl EditorState {
             self.node_edits.insert(idx, edit);
         }
         self.deleted_nodes = snapshot.deleted_nodes.into_iter().collect();
+        self.deleted_nodes.extend(self.added_nodes.iter().filter(|n| !snapshot.added_nodes.contains(n)));
         self.lights = snapshot.lights;
         self.objects = snapshot.objects;
         self.main_camera = snapshot.main_camera;
@@ -601,7 +618,7 @@ impl EditorState {
 
     /// Adds a light or object at `placement` and selects it.
     pub fn add(&mut self, kind: AddKind, placement: Placement) {
-        let Placement { point, normal, view_dir } = placement;
+        let Placement { point, normal, view_dir, eye, forward } = placement;
         // Facing away from the camera, upright.
         let heading = {
             let flat = Vec3::new(view_dir.x, 0.0, view_dir.z);
@@ -649,10 +666,58 @@ impl EditorState {
                 object(&name, point, heading, ObjectKind::Model { uri: path.to_string_lossy().into_owned() })
             }
             AddKind::PlayerStart => object("Player Start", point, heading, ObjectKind::PlayerStart),
+            AddKind::Camera => {
+                match self.add_camera_node(eye, forward) {
+                    Ok(node) => self.selected = Some(Selection::GltfNode(node)),
+                    Err(e) => self.status = format!("Adding a camera failed: {e}"),
+                }
+                return;
+            }
         };
         let id = self.new_id();
         self.objects.push(EditorObject { id, data });
         self.selected = Some(Selection::Object(id));
+    }
+
+    /// Appends a perspective camera node at `eye` looking along `forward` (upright) to the default
+    /// scene and returns its index.
+    fn add_camera_node(&mut self, eye: Vec3, forward: Vec3) -> anyhow::Result<usize> {
+        let mut root = self.document.as_ref().ok_or_else(|| anyhow::anyhow!("no scene open"))?.as_json().clone();
+        let camera = root.cameras.len();
+        let node = root.nodes.len();
+        let name = format!("Camera {}", root.nodes.iter().filter(|n| n.camera.is_some()).count() + 1);
+        root.cameras.push(serde_json::from_value(serde_json::json!({
+            "type": "perspective",
+            "perspective": { "yfov": crate::plugin::EDITOR_FOV_Y_DEG.to_radians(), "znear": crate::plugin::EDITOR_NEAR },
+        }))?);
+        root.nodes.push(serde_json::from_value(serde_json::json!({
+            "name": name,
+            "camera": camera,
+            "translation": <[f32; 3]>::from(eye),
+            "rotation": math::quat_upright(forward),
+        }))?);
+        let index = gltf_api::json::Index::new(node as u32);
+        match root.scene.map_or(0, |s| s.value()) {
+            s if s < root.scenes.len() => root.scenes[s].nodes.push(index),
+            _ => {
+                // No scene shows every root node; keep showing them alongside the camera.
+                let children: HashSet<usize> = root.nodes.iter().flat_map(|n| n.children.iter().flatten().map(|c| c.value())).collect();
+                let roots: Vec<usize> = (0..=node).filter(|n| !children.contains(n)).collect();
+                root.scenes.push(serde_json::from_value(serde_json::json!({ "nodes": roots }))?);
+                root.scene = Some(gltf_api::json::Index::new(root.scenes.len() as u32 - 1));
+            }
+        }
+        self.document = Some(Document::from_json(root)?);
+        self.scene_nodes.push(SceneNode { index: node, name, kind: NodeKind::Camera, children: Vec::new() });
+        self.added_nodes.insert(node);
+        self.ensure_node_edit(node);
+        Ok(node)
+    }
+
+    /// The camera node the viewport looks through: Assume Camera View's, else the active camera's
+    /// with Look Through Active Camera on.
+    pub fn viewed_camera(&self) -> Option<usize> {
+        self.camera_preview_node.or_else(|| self.preview_active_camera.then(|| crate::animation::active_camera(self)).flatten())
     }
 
     /// The open scene as a project-relative path, if it lives inside the project.
@@ -739,6 +804,61 @@ mod tests {
 
         state.mark_unsaved();
         assert!(state.is_dirty(), "a restored recovery copy differs from the file");
+    }
+
+    #[test]
+    fn an_added_camera_is_undone_and_saved_like_any_node() {
+        let shared = state_with_scene();
+        let mut state = shared.lock().unwrap();
+        let view = Placement {
+            point: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            view_dir: -Vec3::unit_z(),
+            eye: Vec3::new(1.0, 2.0, 3.0),
+            forward: Vec3::new(0.0, 0.0, -1.0),
+        };
+        state.add(AddKind::Camera, view);
+        assert_eq!(state.selected, Some(Selection::GltfNode(1)));
+        let doc = state.document.as_ref().unwrap();
+        let node = doc.nodes().nth(1).unwrap();
+        assert!(node.camera().is_some());
+        assert!(doc.scenes().next().unwrap().nodes().any(|n| n.index() == 1), "joins the first scene when none is the default");
+        assert_eq!(state.node_edits[&1].translation, [1.0, 2.0, 3.0]);
+        assert!(state.is_dirty());
+        let now = state.snapshot();
+        state.history.commit(now);
+
+        state.undo();
+        assert!(state.is_node_deleted(1), "undoing the add hides the node");
+        assert!(!state.is_dirty(), "and is back to the saved scene");
+        state.redo();
+        assert!(!state.is_node_deleted(1));
+        assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn the_active_camera_follows_cuts_at_the_playhead() {
+        use crate::animation::{EditorClip, EditorTarget, active_camera};
+        use engine::gltf::animation::Target;
+        let json = r#"{ "asset": { "version": "2.0" }, "cameras": [{ "type": "perspective", "perspective": { "yfov": 1, "znear": 0.1 } }],
+            "scenes": [{ "nodes": [0, 1] }], "nodes": [{ "camera": 0 }, { "camera": 0 }] }"#;
+        let shared = EditorState::new();
+        let mut state = shared.lock().unwrap();
+        state.document = Some(gltf_api::Gltf::from_slice(json.as_bytes()).unwrap().document);
+        state.main_camera = Some(0);
+        assert_eq!(active_camera(&state), Some(0));
+
+        let mut clip = EditorClip::new("Cuts".into());
+        clip.set_key(EditorTarget::Scene(Target::ActiveCamera), 0.0, [0.0; 4]);
+        clip.set_key(EditorTarget::Scene(Target::ActiveCamera), 1.0, [1.0, 0.0, 0.0, 0.0]);
+        state.clips.push(clip);
+        state.timeline.clip = Some(0);
+        state.timeline.time = 0.9;
+        assert_eq!(active_camera(&state), Some(0), "cuts hold until the next key");
+        state.timeline.time = 1.2;
+        assert_eq!(active_camera(&state), Some(1));
+        state.deleted_nodes.insert(1);
+        assert_eq!(active_camera(&state), Some(0), "a deleted camera falls back to the main one");
     }
 
     #[test]

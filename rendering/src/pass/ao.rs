@@ -11,7 +11,6 @@ use engine_core::world::World;
 
 use crate::{
     arena::GeometryArena,
-    camera::Camera,
     debug_flags::RenderDebugFlags,
     mesh::{Mesh, Vertex},
     graph::{NodeId, RenderGraph},
@@ -396,7 +395,7 @@ impl Pass for AoPass {
         let Some((_, ao_bg, blur_bg)) = &self.bind_groups else { return };
         let Some((_, glass_bg)) = &self.glass_bg else { return };
 
-        let view_proj = world.get_entities::<Camera>().first().map(|c| c.view_proj_matrix(w as f32 / h as f32));
+        let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
         let glass: Vec<_> = world
             .get_entity_handles::<Mesh>()
             .into_iter()
