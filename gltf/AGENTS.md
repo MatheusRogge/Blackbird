@@ -47,6 +47,9 @@ Rain on materials: a material's `extras.blackbird_wetness { wetness, streaks }` 
 ### `subsurface.rs`
 A material's `extras.blackbird_subsurface { radius (m), color (default skin's (1, 0.37, 0.3)), thickness (m, default 0: no light through from behind) }` (`EXTRAS_KEY`; no ratified glTF extension covers it) becomes `MaterialFactors::subsurface_radius` / `subsurface_color` / `subsurface_thickness` (radius capped at `rendering::pass::sss::MAX_RADIUS`), scattered by the `sss` pass. Invalid ones are logged and ignored.
 
+### `hair.rs`
+A material's `extras.blackbird_hair { direction (radians from the tangent toward the bitangent, default π/2: along the texture's V, as hair cards are laid out), shift (cuticle tilt in radians, default 0.035, clamped to `MAX_SHIFT` 0.2) }` (`EXTRAS_KEY`) becomes `MaterialFactors::hair` (`rendering::mesh::Hair`), shaded as strands (`SHADING_HAIR`). The color is the base color, the roughness the strands'. Cards should be `MASK` and double-sided. Invalid ones are logged and ignored.
+
 ### `particles.rs`
 `ParticleData` (serde): a node's `extras.blackbird_particles` (`EXTRAS_KEY`): `shape` (`box` with `half_extents` and optional `shear_along` direction, or `sphere` with `radius`), `count`, `spawn_rate`, `lifetime` / `size` ranges, `velocity`, `turbulence`, `color`, `opacity`, `blend` (only `additive`), `lighting` (`lit` / `unlit`), `visible_in_light_only`, `collision` (`none` / `settle`); unknown keys (`notes`) are ignored, an invalid object is logged and skipped. `ParticleData::read(node)`, `emitter(transform, seed)` → `rendering::particles::ParticleEmitter` (shear becomes XZ per unit Y, ranges are sorted). The editor keeps these extras on save because it never rewrites node `extras`.
 

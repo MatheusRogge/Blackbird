@@ -75,6 +75,17 @@ pub struct MaterialFactors {
     /// How thick (m) a subsurface material is where light passes through it from behind (ears,
     /// nostrils); 0 = none passes.
     pub subsurface_thickness: f32,
+    /// Hair cards: shaded as strands instead of the standard surface.
+    pub hair: Option<Hair>,
+}
+
+/// Strands running `direction` radians from the tangent toward the bitangent (π/2: along the
+/// texture's V), their highlights shifted by the cuticle tilt `shift` (radians, at most
+/// `MAX_HAIR_SHIFT` in `wgsl/gbuffer.wgsl`). Color is the base color, roughness the strands'.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hair {
+    pub direction: f32,
+    pub shift: f32,
 }
 
 /// Rain on a surface, applied where `gbuffer` writes it: `wetness` (0 … 1) darkens a dielectric's
@@ -122,6 +133,7 @@ impl Default for MaterialFactors {
             subsurface_radius: 0.0,
             subsurface_color: [1.0; 3],
             subsurface_thickness: 0.0,
+            hair: None,
         }
     }
 }

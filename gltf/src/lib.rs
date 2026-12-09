@@ -4,6 +4,7 @@ pub mod lights;
 pub mod objects;
 pub mod particles;
 pub mod subsurface;
+pub mod hair;
 pub mod wet;
 
 use assets::{Asset, AssetError, AssetResolver, LoadContext};
@@ -296,6 +297,7 @@ fn build_mesh_primitives(
             subsurface_radius: subsurface.map_or(0.0, |s| s.radius),
             subsurface_color: subsurface.map_or([1.0; 3], |s| s.color),
             subsurface_thickness: subsurface.map_or(0.0, |s| s.thickness),
+            hair: hair::read(&material),
             ..layers(&material)
         };
 

@@ -59,6 +59,8 @@ pub struct GpuModel {
     pub sheen: [f32; 4],
     /// rgb: subsurface scatter color, w: subsurface radius (m, 0 = none).
     pub subsurface: [f32; 4],
+    /// x: 1 for hair, y: strand direction, z: highlight shift (`MaterialFactors::hair`), w: unused.
+    pub hair: [f32; 4],
 }
 
 /// Where a mesh lives inside the shared geometry buffers. `instance` indexes
@@ -625,6 +627,7 @@ fn gpu_model(mesh: &Mesh) -> GpuModel {
         layers: [m.clearcoat, m.clearcoat_roughness, m.anisotropy, m.anisotropy_rotation],
         sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],
         subsurface: [m.subsurface_color[0], m.subsurface_color[1], m.subsurface_color[2], m.subsurface_radius],
+        hair: m.hair.map_or([0.0; 4], |h| [1.0, h.direction, h.shift, 0.0]),
     }
 }
 

@@ -54,6 +54,7 @@ struct VertexOutput {
     @location(12) @interpolate(flat) layers: vec4<f32>,
     @location(13) @interpolate(flat) sheen: vec4<f32>,
     @location(14) @interpolate(flat) subsurface: vec4<f32>,
+    @location(15) @interpolate(flat) hair: vec4<f32>,
 };
 
 struct GBufferOutput {
@@ -95,6 +96,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.layers = m.layers;
     out.sheen = m.sheen;
     out.subsurface = m.subsurface;
+    out.hair = m.hair;
 
     return out;
 }
@@ -166,6 +168,12 @@ fn ripple_tilt(p: vec2<f32>, r: vec4<f32>, time: f32) -> vec2<f32> {
     return tilt * r.w;
 }
 
+// Jimenez 2014's noise, offset per frame (`frame` mod 1024): a threshold in [0, 1) per pixel.
+fn interleaved_gradient_noise(pixel: vec2<f32>, frame: f32) -> f32 {
+    let p = floor(pixel) + 5.588238 * (frame % 64.0);
+    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
+
 // Geometric specular antialiasing (Tokuyoshi & Kaplanyan 2019): where the shading normal changes
 // within a pixel (tile seams, normal-map detail in the distance), a highlight or a mirror
 // reflection would land on a few pixels and sparkle as the camera moves; the pixel's roughness is
@@ -223,7 +231,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     }
     // Derivatives also need uniform control flow, so before the discard.
     let normal_variance = specular_aa_variance(world_normal);
-    if albedo.a < in.material.x {
+    // Hair cards: alpha sharpened to the coverage of the cutoff's edge within the pixel (Golus's
+    // anti-aliased alpha test), then dithered per pixel and frame so TAA averages strand edges into
+    // partial coverage (alpha to coverage without MSAA).
+    let hair = in.hair.x > 0.0;
+    let coverage = saturate((albedo.a - in.material.x) / max(fwidth(albedo.a), 1e-4) + 0.5);
+    let dithered = hair && in.material.x > 0.0;
+    if select(albedo.a < in.material.x, coverage <= interleaved_gradient_noise(in.clip_position.xy, camera.depth_params.z), dithered) {
         discard;
     }
 
@@ -233,7 +247,12 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     // One model per pixel; a material with several layers keeps the first of these.
     var shading = SHADING_STANDARD;
     var params = vec4f(0.0);
-    if in.layers.x > 0.0 {
+    if hair {
+        shading = SHADING_HAIR;
+        let direction = T * cos(in.hair.y) + B * sin(in.hair.y);
+        let along = normalize(direction - world_normal * dot(direction, world_normal));
+        params = vec4f(encode_tangent(world_normal, along), in.hair.z / MAX_HAIR_SHIFT, 0.0, 0.0);
+    } else if in.layers.x > 0.0 {
         shading = SHADING_CLEARCOAT;
         params = vec4f(in.layers.x, in.layers.y, 0.0, 0.0);
     } else if in.layers.z > 0.0 {

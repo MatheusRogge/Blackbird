@@ -19,6 +19,11 @@ const SHADING_SHEEN: u32 = 4u;
 const SHADING_SUBSURFACE: u32 = 5u;
 // Scatter radius (m) that params.a = 1 stands for. Mirrors `pass::sss::MAX_RADIUS`.
 const MAX_SUBSURFACE_RADIUS: f32 = 0.05;
+// Hair cards (`blackbird_hair`): Marschner's lobes around the strands. params r = the strand
+// direction (`encode_tangent`), g = the highlight shift / MAX_HAIR_SHIFT.
+const SHADING_HAIR: u32 = 6u;
+// Cuticle tilt (radians) that params.g = 1 stands for. Mirrors `gltf::hair::MAX_SHIFT`.
+const MAX_HAIR_SHIFT: f32 = 0.2;
 
 fn encode_shading(id: u32) -> f32 {
     return f32(id) / 255.0;

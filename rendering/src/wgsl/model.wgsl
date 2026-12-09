@@ -27,4 +27,6 @@ struct Model {
     sheen: vec4<f32>,
     // rgb: subsurface scatter color, w: subsurface radius (m, 0 = none).
     subsurface: vec4<f32>,
+    // x: 1 for hair, y: strand direction (radians from the tangent toward the bitangent), z: highlight shift (radians).
+    hair: vec4<f32>,
 };

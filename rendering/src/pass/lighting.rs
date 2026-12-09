@@ -8,6 +8,7 @@ use crate::{
     debug_flags::{DebugFlagsGpu, RenderDebugFlags},
     graph::{NodeId, RenderGraph},
     light::SHADOW_MASK_LAYERS,
+    mesh::Mesh,
     pass::ao::AoOutputs,
     pass::cluster_assignment::ClusterOutputs,
     pass::gbuffer::GBufferOutputs,
@@ -31,7 +32,8 @@ pub struct LightingOutputs {
     pub specular_fallback_id: ResourceId,
     /// Rgba16Float. Subsurface pixels' diffuse light (exposed, also in `lit`), for `sss` to blur;
     /// 0 elsewhere. Drawn (`fs_subsurface`) only while `sss::scatters`; it includes the light through
-    /// thin parts (`MaterialFactors::subsurface_thickness`), which that draw also adds to `lit`.
+    /// thin parts (`MaterialFactors::subsurface_thickness`), which that draw also adds to `lit`. The
+    /// same render pass draws `fs_hair` while any mesh is hair, adding hair's direct light to `lit`.
     pub diffuse_id: ResourceId,
     /// Uniform `DebugFlagsGpu`, uploaded by this pass every frame.
     pub debug_flags_id: ResourceId,
@@ -448,6 +450,8 @@ pub struct LightingPass {
     mask_pipeline: Option<wgpu::RenderPipeline>,
     /// `fs_subsurface`, with and without `SHADOW_MASK`.
     subsurface_pipelines: Option<[wgpu::RenderPipeline; 2]>,
+    /// `fs_hair`, with and without `SHADOW_MASK`.
+    hair_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     gbuffer_bgl: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
     shadow_mask: Option<ShadowMask>,
@@ -526,6 +530,7 @@ impl LightingPass {
                 pipeline: None,
                 no_mask_pipeline: None,
                 subsurface_pipelines: None,
+                hair_pipelines: None,
                 mask_pipeline: None,
                 gbuffer_bgl: None,
                 sampler: None,
@@ -707,17 +712,17 @@ impl Pass for LightingPass {
                 })
             };
             let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-            let subsurface_pipeline = |constants: &[(&str, f64)]| {
+            let layered_pipeline = |entry: &str, constants: &[(&str, f64)]| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("lighting_subsurface"),
+                    label: Some(entry),
                     layout: Some(&pipeline_layout),
                     vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
-                        entry_point: Some("fs_subsurface"),
+                        entry_point: Some(entry),
                         targets: &[
                             target(wgpu::TextureFormat::Rgba16Float),
-                            // `lit` gains the light through thin parts.
+                            // `lit` gains the light through thin parts, and hair's direct light.
                             Some(wgpu::ColorTargetState {
                                 format: wgpu::TextureFormat::Rgba16Float,
                                 blend: Some(wgpu::BlendState { color: add, alpha: add }),
@@ -733,7 +738,9 @@ impl Pass for LightingPass {
                     cache: None,
                 })
             };
-            self.subsurface_pipelines = Some([subsurface_pipeline(&[]), subsurface_pipeline(&[("SHADOW_MASK", 0.0)])]);
+            let no_mask = [("SHADOW_MASK", 0.0)];
+            self.subsurface_pipelines = Some([layered_pipeline("fs_subsurface", &[]), layered_pipeline("fs_subsurface", &no_mask)]);
+            self.hair_pipelines = Some([layered_pipeline("fs_hair", &[]), layered_pipeline("fs_hair", &no_mask)]);
             let pipeline = main_pipeline("lighting_pipeline", &[]);
             let no_mask_pipeline = main_pipeline("lighting_no_mask_pipeline", &[("SHADOW_MASK", 0.0)]);
             let mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -869,7 +876,9 @@ impl Pass for LightingPass {
         drop(pass);
 
         let subsurface = self.debug_flags.read().expect("debug_flags poisoned").subsurface && crate::pass::sss::scatters(world);
-        if let (true, Some([with_mask, without_mask])) = (subsurface, &self.subsurface_pipelines) {
+        let hair = has_hair(world);
+        let mask = usize::from(gpu_flags.disable_shadow_mask != 0);
+        if let (true, Some(subsurface_pipelines), Some(hair_pipelines)) = (subsurface || hair, &self.subsurface_pipelines, &self.hair_pipelines) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting_subsurface"),
                 color_attachments: &[
@@ -889,12 +898,22 @@ impl Pass for LightingPass {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(if gpu_flags.disable_shadow_mask == 0 { with_mask } else { without_mask });
             pass.set_bind_group(0, gbuffer_bg, &[]);
             for (i, bind_group) in lighting_bgs.into_iter().enumerate() {
                 pass.set_bind_group(i as u32 + 1, bind_group, &[]);
             }
-            pass.draw(0..3, 0..1);
+            // Each discards the other's pixels.
+            for (pipelines, on) in [(subsurface_pipelines, subsurface), (hair_pipelines, hair)] {
+                if on {
+                    pass.set_pipeline(&pipelines[mask]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
         }
     }
+}
+
+/// Whether any mesh is shaded as hair (`fs_hair` draws only then).
+fn has_hair(world: &World) -> bool {
+    world.get_entities::<Mesh>().iter().any(|m| m.material.hair.is_some())
 }
