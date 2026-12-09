@@ -14,6 +14,7 @@
 //!   --no-ao --no-contact-shadows --no-shadow-mask --no-traced-reflections --no-taa --no-bloom
 //!   --view lit|albedo|normal|material|emissive|ao|indirect|ssr|reflections|reflection-sources|shadows|shadow-detail
 //!   --bloom-intensity X  share of the light bloom scatters (default 0.04)
+//!   --white-balance K --tint T --saturation S --contrast C   grading (defaults 6500, 0, 1, 1)
 //!   --gi-intensity X     indirect diffuse multiplier (default 1)
 //!   --gi-bounce X        share of the probes' irradiance reflected again by their hits, 0–1 (default 1)
 //!   --gi-spacing X       DDGI probe spacing in metres (default 5)
@@ -155,6 +156,10 @@ fn parse_args() -> Result<Options> {
             "--no-taa" => flags.taa = false,
             "--no-bloom" => flags.bloom = false,
             "--bloom-intensity" => flags.bloom_intensity = value()?.parse()?,
+            "--white-balance" => flags.white_balance = value()?.parse()?,
+            "--tint" => flags.tint = value()?.parse()?,
+            "--saturation" => flags.saturation = value()?.parse()?,
+            "--contrast" => flags.contrast = value()?.parse()?,
             "--no-reflection-probe" => flags.reflection_probe = false,
             "--no-emissive-lights" => flags.emissive_lights = false,
             "--no-indirect" => flags.indirect = false,

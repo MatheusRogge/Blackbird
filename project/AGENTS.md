@@ -7,7 +7,7 @@ Project { name, version, default_scene: Option<String>, camera: CameraSettings, 
 Project::create(dir, name) / load(dir) / save(dir) / parse(&[u8])
 Project::build_roots() -> Result<Vec<String>, ProjectError>   // project.json + default scene + build.include
 Project::relative_path(project_dir, path) / list_scenes(project_dir)
-ImageSettings { bloom_intensity }   // image formation, editor and player
+ImageSettings { bloom_intensity, white_balance, tint, saturation, contrast }   // image formation (bloom, the tone-mapping LUT's grading), editor and player
 CameraSettings { move_speed, fast_multiplier, exposure_stops, auto_exposure }   // exposure() = 2^stops: the exposure, or with auto_exposure the compensation
 BuildSettings { include: Vec<String> }
 ViewSettings { grid, gizmos, animation, reflections, ssr, traced_reflections, reflection_probe, ambient_occlusion, contact_shadows, particles }   // editor View menu

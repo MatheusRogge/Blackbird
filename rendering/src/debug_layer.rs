@@ -205,6 +205,15 @@ fn memory(ui: &mut egui::Ui, stats: &FrameStats) {
 }
 
 /// Toggles for each part of the lighting, the G-buffer view, and debug visualisations.
+/// The grading baked into the tone-mapping LUT (`present`); saved with the project.
+pub fn image_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    ui.add(egui::Slider::new(&mut flags.white_balance, 2000.0..=12000.0).suffix(" K").text("White balance"))
+        .on_hover_text("Colour temperature rendered as white: lower cools the image (for warm light). 6500 K is neutral.");
+    ui.add(egui::Slider::new(&mut flags.tint, -1.0..=1.0).text("Tint")).on_hover_text("Green (−) to magenta (+).");
+    ui.add(egui::Slider::new(&mut flags.saturation, 0.0..=2.0).text("Saturation"));
+    ui.add(egui::Slider::new(&mut flags.contrast, 0.5..=2.0).text("Contrast"));
+}
+
 /// The numeric settings a `QualityTier` sets, for tweaking the current one.
 pub fn performance_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     ui.add(egui::Slider::new(&mut flags.render_scale, 50..=100).suffix(" %").text("Render scale"))
@@ -258,6 +267,7 @@ pub fn layer_toggles(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     ui.checkbox(&mut flags.bloom, "Bloom");
     ui.add_enabled(flags.bloom, egui::Slider::new(&mut flags.bloom_intensity, 0.0..=0.3).text("Bloom intensity"))
         .on_hover_text("Share of the light scattered into the glow around bright things; saved with the project.");
+    image_controls(ui, flags);
     egui::ComboBox::from_label("View").selected_text(flags.view.label()).show_ui(ui, |ui| {
         for view in GBufferView::ALL {
             ui.selectable_value(&mut flags.view, view, view.label());

@@ -119,6 +119,15 @@ pub struct RenderDebugFlags {
     pub bloom: bool,
     /// Share of the light bloom scatters (0.04 is a lens's few percent).
     pub bloom_intensity: f32,
+    /// Colour temperature (K) of the light rendered as white (`present`'s LUT): lower values cool
+    /// the image to neutralise warm light. 6500 is neutral.
+    pub white_balance: f32,
+    /// Green (−) to magenta (+) correction on top, −1 … 1.
+    pub tint: f32,
+    /// Saturation around luma after tone mapping; 1 keeps AgX's.
+    pub saturation: f32,
+    /// A power on the tone-mapped image; 1 keeps AgX's contrast.
+    pub contrast: f32,
     /// How many of the most important shadowed lights get the shadow mask's PCSS and contact
     /// shadows (up to `light::SHADOW_MASK_LAYERS`); the rest get four bilinear taps.
     pub shadow_mask_lights: usize,
@@ -180,6 +189,10 @@ impl Default for RenderDebugFlags {
             taa: true,
             bloom: true,
             bloom_intensity: 0.04,
+            white_balance: 6500.0,
+            tint: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
             shadow_mask: true,
             shadow_mask_lights: 4,
             shadow_page_budget: 64,

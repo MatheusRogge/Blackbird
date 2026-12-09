@@ -164,6 +164,11 @@ fn render_flags(project: &Project) -> RenderDebugFlags {
     };
     flags.presets = project.quality.presets.clone();
     flags.set_quality(project.quality.tier);
-    flags.bloom_intensity = project.image.bloom_intensity;
+    let image = &project.image;
+    flags.bloom_intensity = image.bloom_intensity;
+    flags.white_balance = image.white_balance;
+    flags.tint = image.tint;
+    flags.saturation = image.saturation;
+    flags.contrast = image.contrast;
     flags
 }

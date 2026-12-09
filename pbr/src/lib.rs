@@ -293,7 +293,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             camera_buffer_id,
             probe_atlas_outputs.probe_params_id,
             bvh_outputs.node_count,
-            debug_flags,
+            Arc::clone(&debug_flags),
             ShaderAsset::from_raw(include_str!("../shaders/debug_overlay.wgsl")),
         );
         graph.add_pass(device, debug_overlay_pass);
@@ -304,6 +304,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             surface_view_id,
             surface_config.format,
             ShaderAsset::from_raw(include_str!("../shaders/present.wgsl")),
+            debug_flags,
         );
         graph.add_pass(device, present_pass);
 

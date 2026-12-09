@@ -3,7 +3,7 @@
 
 use engine::rendering::debug_flags::RenderDebugFlags;
 
-use crate::state::{EditorState, GiSettings, QualitySettings, ViewSettings};
+use crate::state::{EditorState, GiSettings, ImageSettings, QualitySettings, ViewSettings};
 
 /// Pushes freshly loaded project settings into the flags once (the tier first, so the saved toggles
 /// and GI settings it covers win), then mirrors the flags back into the state every frame.
@@ -12,14 +12,25 @@ pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
         flags.presets = state.quality.presets.clone();
         flags.set_quality(state.quality.tier);
         apply(&state.view_settings, &state.gi_settings, flags);
-        flags.bloom_intensity = state.image_settings.bloom_intensity;
+        let image = &state.image_settings;
+        flags.bloom_intensity = image.bloom_intensity;
+        flags.white_balance = image.white_balance;
+        flags.tint = image.tint;
+        flags.saturation = image.saturation;
+        flags.contrast = image.contrast;
         state.timeline.show = state.view_settings.animation;
         return;
     }
     if state.quality.tier != flags.quality || state.quality.presets != flags.presets {
         state.quality = QualitySettings { tier: flags.quality, presets: flags.presets.clone() };
     }
-    state.image_settings.bloom_intensity = flags.bloom_intensity;
+    state.image_settings = ImageSettings {
+        bloom_intensity: flags.bloom_intensity,
+        white_balance: flags.white_balance,
+        tint: flags.tint,
+        saturation: flags.saturation,
+        contrast: flags.contrast,
+    };
     let view = &mut state.view_settings;
     view.grid = flags.show_grid;
     view.animation = state.timeline.show;

@@ -117,11 +117,18 @@ pub struct QualitySettings {
 pub struct ImageSettings {
     /// Share of the light bloom scatters into the glow around bright things.
     pub bloom_intensity: f32,
+    /// Colour temperature (K) rendered as white; 6500 is neutral, lower cools the image.
+    pub white_balance: f32,
+    /// Green (−) to magenta (+), −1 … 1.
+    pub tint: f32,
+    pub saturation: f32,
+    /// A power on the tone-mapped image; 1 keeps the tone curve's.
+    pub contrast: f32,
 }
 
 impl Default for ImageSettings {
     fn default() -> Self {
-        Self { bloom_intensity: 0.04 }
+        Self { bloom_intensity: 0.04, white_balance: 6500.0, tint: 0.0, saturation: 1.0, contrast: 1.0 }
     }
 }
 
