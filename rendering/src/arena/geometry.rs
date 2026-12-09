@@ -35,8 +35,7 @@ pub struct GpuModel {
     /// x: alpha cutoff (0 = never discard), y: 1 if double-sided, z: metallic, w: roughness.
     pub material: [f32; 4],
     pub base_color: [f32; 4],
-    /// rgb: emissive factor × strength, w: 1 if the mesh moved this frame (skinned, or its
-    /// transform changed), which `gbuffer` passes on to `taa`.
+    /// rgb: emissive factor × strength, w: unused.
     pub emissive: [f32; 4],
     /// x: transmission factor, y: index of refraction, z: volume thickness (mesh-local),
     /// w: attenuation distance (0 = no absorption).
@@ -45,6 +44,11 @@ pub struct GpuModel {
     pub attenuation: [f32; 4],
     /// rgb: diffuse transmission color, w: diffuse transmission factor.
     pub diffuse_transmission: [f32; 4],
+    /// `model` last frame, for motion vectors (`gbuffer`'s velocity target).
+    pub prev_model: [[f32; 4]; 4],
+    /// x: offset in the vertex buffer from a vertex to its position last frame (a skinned mesh's
+    /// previous pose, which `skinning.wgsl` keeps), 0 for the vertex itself; yzw: unused.
+    pub motion: [i32; 4],
 }
 
 /// Where a mesh lives inside the shared geometry buffers. `instance` indexes
@@ -102,9 +106,13 @@ struct Weights {
     _data: Arc<[SkinWeights]>,
 }
 
-/// A skinned mesh's own vertex range, which `skin` writes from its bind pose every frame.
+/// A skinned mesh's own vertex range, which `skin` writes from its bind pose every frame, and a
+/// second one holding last frame's positions there.
 struct Skinned {
     output: Allocation,
+    previous: Allocation,
+    /// `output` holds a pose (the first skinning has nothing to move to `previous`).
+    posed: bool,
     weights: usize,
     source: u32,
     count: u32,
@@ -128,7 +136,10 @@ struct SkinJob {
     count: u32,
     weights: u32,
     matrices: u32,
-    _pad: [u32; 3],
+    prev: u32,
+    /// 1 on the first skinning, whose previous pose is itself.
+    fresh: u32,
+    _pad: u32,
 }
 
 struct Skinning {
@@ -311,6 +322,7 @@ impl GeometryArena {
                 }
                 if let Some(skinned) = &slot.skin {
                     vertices.free(skinned.output);
+                    vertices.free(skinned.previous);
                     if let Some(weights) = skin_weights.get_mut(&skinned.weights) {
                         weights.users -= 1;
                     }
@@ -362,7 +374,7 @@ impl GeometryArena {
         let mut widest = 0;
         for handle in meshes {
             let (Some(slot), Some(skin)) = (self.meshes.get_mut(&handle.id), &handle.entity.skin) else { continue };
-            let Some(skinned) = &slot.skin else { continue };
+            let Some(skinned) = slot.skin.as_mut() else { continue };
             let weights = &self.skin_weights[&skinned.weights];
             let first = matrices.len() as u32;
             // Joints a skin doesn't supply stay at their bind pose.
@@ -380,8 +392,11 @@ impl GeometryArena {
                 count: skinned.count,
                 weights: weights.allocation.offset,
                 matrices: first,
-                _pad: [0; 3],
+                prev: skinned.previous.offset,
+                fresh: u32::from(!skinned.posed),
+                _pad: 0,
             });
+            skinned.posed = true;
         }
         if jobs.is_empty() {
             return;
@@ -420,7 +435,8 @@ impl GeometryArena {
         for handle in meshes {
             if let Some(slot) = self.meshes.get_mut(&handle.id) {
                 let mut model = gpu_model(handle.entity);
-                model.emissive[3] = f32::from(u8::from(slot.skin.is_some() || slot.transform != handle.entity.transform));
+                model.prev_model = slot.transform.into();
+                model.motion[0] = slot.skin.as_ref().map_or(0, |s| s.previous.offset as i32 - s.output.offset as i32);
                 slot.transform = handle.entity.transform;
                 models[slot.draw.instance as usize] = model;
             }
@@ -466,9 +482,21 @@ impl GeometryArena {
                     self.skin_weights.insert(weights_key, Weights { allocation, joint_count, users: 0, _data: Arc::clone(&skin.weights) });
                 }
                 let Some(output) = self.vertices.reserve(mesh.vertices.len() as u32) else { return false };
+                let Some(previous) = self.vertices.reserve(mesh.vertices.len() as u32) else {
+                    self.vertices.free(output);
+                    return false;
+                };
                 self.skin_weights.get_mut(&weights_key).expect("inserted above").users += 1;
                 self.next_geometry += 1;
-                Some(Skinned { output, weights: weights_key, source: 0, count: mesh.vertices.len() as u32, bind_bounds: Aabb::empty() })
+                Some(Skinned {
+                    output,
+                    previous,
+                    posed: false,
+                    weights: weights_key,
+                    source: 0,
+                    count: mesh.vertices.len() as u32,
+                    bind_bounds: Aabb::empty(),
+                })
             }
             _ => None,
         };
@@ -499,7 +527,8 @@ impl GeometryArena {
     fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[EntityHandle<'_, Mesh>]) {
         let unique: HashMap<GeometryKey, &Mesh> = meshes.iter().map(|h| (geometry_key(h.entity), h.entity)).collect();
         let skinned = meshes.iter().filter_map(|h| h.entity.skin.as_ref().map(|s| (h.entity.vertices.len() as u64, s)));
-        let needed_vertices: u64 = unique.values().map(|m| m.vertices.len() as u64).sum::<u64>() + skinned.clone().map(|(n, _)| n).sum::<u64>();
+        // Skinned meshes take two ranges: this frame's pose and last frame's.
+        let needed_vertices: u64 = unique.values().map(|m| m.vertices.len() as u64).sum::<u64>() + 2 * skinned.clone().map(|(n, _)| n).sum::<u64>();
         let needed_indices: u64 = unique.values().map(|m| m.indices.len() as u64).sum();
         let unique_weights: HashMap<usize, u64> = skinned.map(|(_, s)| (Arc::as_ptr(&s.weights) as *const () as usize, s.weights.len() as u64)).collect();
         let needed_weights: u64 = unique_weights.values().sum();
@@ -579,6 +608,8 @@ fn gpu_model(mesh: &Mesh) -> GpuModel {
         transmission: [m.transmission, m.ior, m.thickness, distance],
         attenuation: [ar, ag, ab, 0.0],
         diffuse_transmission: [dr, dg, db, m.diffuse_transmission],
+        prev_model: transform.into(),
+        motion: [0; 4],
     }
 }
 

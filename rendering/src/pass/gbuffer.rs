@@ -11,6 +11,8 @@ use crate::{
     shader::ShaderAsset,
 };
 
+pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
 pub struct GBufferOutputs {
     pub albedo_id: ResourceId,
     pub normal_id: ResourceId,
@@ -19,6 +21,9 @@ pub struct GBufferOutputs {
     pub emissive_id: ResourceId,
     /// Rgba8Unorm, rgb: diffuse transmission color, a: diffuse transmission factor (0 = none).
     pub transmission_id: ResourceId,
+    /// Rg16Float, the UV offset from each pixel to where its surface was last frame (camera and
+    /// object motion, skinned poses included); 0 where nothing is drawn.
+    pub velocity_id: ResourceId,
     pub depth_id: ResourceId,
 }
 
@@ -43,6 +48,7 @@ pub struct GBufferPass {
     material_id: ResourceId,
     emissive_id: ResourceId,
     transmission_id: ResourceId,
+    velocity_id: ResourceId,
     depth_id: ResourceId,
 }
 
@@ -79,6 +85,11 @@ impl GBufferPass {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         });
 
+        let velocity_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
+            format: VELOCITY_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        });
+
         let depth_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -90,6 +101,7 @@ impl GBufferPass {
             material_id,
             emissive_id,
             transmission_id,
+            velocity_id,
             depth_id,
         };
 
@@ -111,6 +123,7 @@ impl GBufferPass {
                 material_id,
                 emissive_id,
                 transmission_id,
+                velocity_id,
                 depth_id,
             },
             outputs,
@@ -134,6 +147,7 @@ impl PassDesc for GBufferPass {
             self.material_id,
             self.emissive_id,
             self.transmission_id,
+            self.velocity_id,
             self.depth_id,
         ]
     }
@@ -266,6 +280,7 @@ impl Pass for GBufferPass {
         let material_view = ctx.views[&self.material_id];
         let emissive_view = ctx.views[&self.emissive_id];
         let transmission_view = ctx.views[&self.transmission_id];
+        let velocity_view = ctx.views[&self.velocity_id];
 
         if self.pipeline.is_none() {
             let shader_module = self
@@ -291,7 +306,20 @@ impl Pass for GBufferPass {
 
             let instance_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gbuffer_instance_layout"),
-                entries: &[GeometryArena::instance_layout_entry(0), InstanceList::layout_entry(1, wgpu::ShaderStages::VERTEX)],
+                entries: &[
+                    GeometryArena::instance_layout_entry(0),
+                    InstanceList::layout_entry(1, wgpu::ShaderStages::VERTEX),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
             });
 
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -339,6 +367,7 @@ impl Pass for GBufferPass {
                                 blend: None,
                                 write_mask: wgpu::ColorWrites::ALL,
                             }),
+                            Some(VELOCITY_FORMAT.into()),
                         ],
                         compilation_options: Default::default(),
                     }),
@@ -436,6 +465,12 @@ impl Pass for GBufferPass {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     },
                 }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: velocity_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { store: wgpu::StoreOp::Store, load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
+                }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
@@ -474,6 +509,7 @@ impl Pass for GBufferPass {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: ctx.geometry.instance_buffer().as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: ids.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: ctx.geometry.vertex_buffer().as_entire_binding() },
                 ],
             });
             self.instance_bind_group = Some((generation, bind_group));

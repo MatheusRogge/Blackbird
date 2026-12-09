@@ -275,7 +275,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         );
         graph.add_pass(device, particles_pass);
 
-        let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.material_id, camera_buffer_id, Arc::clone(&debug_flags));
+        let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);
 
         let (debug_overlay_pass, debug_overlay_outputs) = DebugOverlayPass::new(

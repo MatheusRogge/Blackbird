@@ -1,5 +1,5 @@
 //! Temporal anti-aliasing (`taa.wgsl`, embedded): blends the jittered frame (`particles`' output)
-//! into a pass-owned history reprojected through depth. Off with the `taa` debug flag, which
+//! into a pass-owned history reprojected through the G-buffer's velocity (the sky through depth). Off with the `taa` debug flag, which
 //! also stops the camera's jitter: the frame is copied through.
 
 use std::sync::{Arc, RwLock};
@@ -27,7 +27,7 @@ pub struct TaaPass {
     node_id: Option<NodeId>,
     color_id: ResourceId,
     depth_id: ResourceId,
-    material_id: ResourceId,
+    velocity_id: ResourceId,
     camera_buffer_id: ResourceId,
     output_id: ResourceId,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
@@ -43,7 +43,7 @@ impl TaaPass {
         graph: &mut RenderGraph,
         color_id: ResourceId,
         depth_id: ResourceId,
-        material_id: ResourceId,
+        velocity_id: ResourceId,
         camera_buffer_id: ResourceId,
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, ResourceId) {
@@ -58,7 +58,7 @@ impl TaaPass {
             node_id: None,
             color_id,
             depth_id,
-            material_id,
+            velocity_id,
             camera_buffer_id,
             output_id,
             debug_flags,
@@ -70,7 +70,7 @@ impl TaaPass {
     }
 
     fn create_pipeline(device: &wgpu::Device) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("taa"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("taa"), source: wgpu::ShaderSource::Wgsl(crate::shader::expand(SHADER).expect("taa imports").into()) });
         let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -96,7 +96,7 @@ impl TaaPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                texture(5, float),
+                texture(5, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -135,7 +135,7 @@ impl PassDesc for TaaPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        vec![self.color_id, self.depth_id, self.material_id, self.camera_buffer_id]
+        vec![self.color_id, self.depth_id, self.velocity_id, self.camera_buffer_id]
     }
 
     fn writes(&self) -> Vec<ResourceId> {
@@ -161,13 +161,13 @@ impl Pass for TaaPass {
         ctx: &PassContext<'_>,
         _world: &World,
     ) {
-        let (Some(&output_view), Some(&output), Some(&color_view), Some(&color), Some(&depth), Some(&material), Some(&camera)) = (
+        let (Some(&output_view), Some(&output), Some(&color_view), Some(&color), Some(&depth), Some(&velocity), Some(&camera)) = (
             ctx.views.get(&self.output_id),
             ctx.textures.get(&self.output_id),
             ctx.views.get(&self.color_id),
             ctx.textures.get(&self.color_id),
             ctx.views.get(&self.depth_id),
-            ctx.views.get(&self.material_id),
+            ctx.views.get(&self.velocity_id),
             ctx.buffers.get(&self.camera_buffer_id),
         ) else {
             return;
@@ -201,7 +201,7 @@ impl Pass for TaaPass {
         }
         let (Some((pipeline, layout, sampler)), Some(history)) = (&self.pipeline, &self.history) else { return };
 
-        let key = [color_view, depth, material].map(|v| std::ptr::from_ref(v) as usize);
+        let key = [color_view, depth, velocity].map(|v| std::ptr::from_ref(v) as usize);
         if self.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("taa"),
@@ -212,7 +212,7 @@ impl Pass for TaaPass {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth) },
                     wgpu::BindGroupEntry { binding: 3, resource: camera.binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(material) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(velocity) },
                 ],
             });
             self.bind_group = Some((key, bind_group));

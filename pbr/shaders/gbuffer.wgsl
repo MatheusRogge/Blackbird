@@ -21,6 +21,11 @@ var<storage, read> models: array<Model>;
 // The instance slot of each instance of the current draw (`InstanceList`).
 @group(2) @binding(1)
 var<storage, read> instance_ids: array<u32>;
+// The geometry arena's vertices as floats (`rendering::mesh::Vertex`, position first), for skinned
+// meshes' previous pose (`Model::motion`).
+@group(2) @binding(2)
+var<storage, read> vertex_floats: array<f32>;
+const VERTEX_FLOATS: i32 = 15;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -40,6 +45,9 @@ struct VertexOutput {
     @location(5) @interpolate(flat) base_color: vec4<f32>,
     @location(6) @interpolate(flat) emissive: vec4<f32>,
     @location(7) @interpolate(flat) diffuse_transmission: vec4<f32>,
+    // This frame's and last frame's clip position, for the velocity target.
+    @location(8) current_clip: vec4<f32>,
+    @location(9) previous_clip: vec4<f32>,
 };
 
 struct GBufferOutput {
@@ -49,14 +57,24 @@ struct GBufferOutput {
     @location(3) emissive: vec4<f32>,
     // rgb: diffuse transmission color, a: factor.
     @location(4) transmission: vec4<f32>,
+    // Offset in UV from this pixel to where its surface was last frame, in the history's
+    // (jittered as this frame) coordinates: `taa` reprojects with it.
+    @location(5) velocity: vec2<f32>,
 };
 
 @vertex
-fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32) -> VertexOutput {
+fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(vertex_index) vertex: u32) -> VertexOutput {
     var out: VertexOutput;
     let m = models[instance_ids[instance]];
 
     out.clip_position = camera.view_proj * m.model * vec4<f32>(in.position, 1.0);
+    var previous = in.position;
+    if m.motion.x != 0 {
+        let base = (i32(vertex) + m.motion.x) * VERTEX_FLOATS;
+        previous = vec3f(vertex_floats[base], vertex_floats[base + 1], vertex_floats[base + 2]);
+    }
+    out.current_clip = out.clip_position;
+    out.previous_clip = camera.prev_view_proj * m.prev_model * vec4<f32>(previous, 1.0);
     out.world_normal = normalize((m.normal * vec4<f32>(in.normal, 0.0)).xyz);
     out.color = in.color;
     out.uv = in.uv;
@@ -118,10 +136,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
     let roughness = specular_aa_roughness(metallic_roughness.g * in.material.w, normal_variance);
     let metallic = metallic_roughness.b * in.material.z;
-    // a: moved this frame, which `taa` trusts its history less for.
-    out.material = vec4<f32>(roughness, metallic, 1.0, in.emissive.w);
+    out.material = vec4<f32>(roughness, metallic, 1.0, 0.0);
     out.emissive = vec4<f32>(emissive, 1.0);
     out.transmission = in.diffuse_transmission;
+    // Last frame's position, with last frame's jitter undone and this frame's applied, as `taa`'s
+    // history needs. Behind last frame's camera: far off-screen, so the history is dropped.
+    let current = in.current_clip.xy / in.current_clip.w;
+    let previous = in.previous_clip.xy / in.previous_clip.w - camera.jitter.zw + camera.jitter.xy;
+    out.velocity = select(vec2f(2.0), (previous - current) * vec2f(0.5, -0.5), in.previous_clip.w > 0.0);
 
     return out;
 }

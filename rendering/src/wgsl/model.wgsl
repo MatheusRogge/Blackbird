@@ -5,7 +5,7 @@ struct Model {
     // x: alpha cutoff (0 = never discard), y: 1 if double-sided, z: metallic, w: roughness.
     material: vec4<f32>,
     base_color: vec4<f32>,
-    // rgb: emissive factor × strength, w: 1 if the mesh moved this frame.
+    // rgb: emissive factor × strength.
     emissive: vec4<f32>,
     // x: transmission, y: IOR, z: volume thickness (mesh-local), w: attenuation distance (0 = none).
     transmission: vec4<f32>,
@@ -13,4 +13,8 @@ struct Model {
     attenuation: vec4<f32>,
     // rgb: diffuse transmission color, a: diffuse transmission factor.
     diffuse_transmission: vec4<f32>,
+    // `model` last frame, for motion vectors.
+    prev_model: mat4x4<f32>,
+    // x: offset from a vertex to its position last frame in the vertex buffer (skinned meshes), 0 for itself.
+    motion: vec4<i32>,
 };

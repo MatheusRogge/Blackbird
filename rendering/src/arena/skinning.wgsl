@@ -10,9 +10,11 @@ struct Job {
     // First `SkinWeights` and first joint matrix.
     weights: u32,
     matrices: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // First vertex of last frame's positions, for motion vectors; `fresh` (the first skinning)
+    // makes the pose its own previous one.
+    prev: u32,
+    fresh: u32,
+    _pad: u32,
 }
 
 // rendering::mesh::Vertex as floats: position 0–2, normal 3–5, color 6–8, uv 9–10, tangent 11–14.
@@ -56,7 +58,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let src = (job.src + i) * VERTEX_FLOATS;
     let dst = (job.dst + i) * VERTEX_FLOATS;
-    store3(dst, (m * vec4f(load3(src), 1.0)).xyz);
+    let posed = (m * vec4f(load3(src), 1.0)).xyz;
+    // Each thread owns its vertex, so last frame's position is read before it is overwritten.
+    store3((job.prev + i) * VERTEX_FLOATS, select(load3(dst), posed, job.fresh != 0u));
+    store3(dst, posed);
     // The blended matrix, not its inverse transpose: joints rarely scale non-uniformly.
     store3(dst + 3u, safe_normalize((m * vec4f(load3(src + 3u), 0.0)).xyz));
     for (var k = 6u; k < 11u; k++) {

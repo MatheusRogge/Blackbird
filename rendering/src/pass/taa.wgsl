@@ -1,32 +1,19 @@
-// Temporal anti-aliasing: the jittered frame blended into a history reprojected through depth
-// (camera motion only), clipped to the current 3×3 neighbourhood so moving or uncovered surfaces
-// don't ghost. shortcut: no per-object motion vectors (moving meshes just trust history less);
-// add a velocity target when motion blur needs one.
+#import camera
 
-// A prefix of rendering::pass::camera::CameraUniform, plus `jitter`.
-struct Camera {
-    view_proj:      mat4x4<f32>,
-    inv_view_proj:  mat4x4<f32>,
-    inv_view:       mat4x4<f32>,
-    depth_params:   vec4<f32>,
-    prev_view_proj: mat4x4<f32>,
-    // This frame's and last frame's subpixel offsets, in NDC.
-    jitter:         vec4<f32>,
-}
+// Temporal anti-aliasing: the jittered frame blended into a history reprojected through the
+// G-buffer's velocity (camera and object motion; the sky by the camera's rotation through depth),
+// clipped to the current 3×3 neighbourhood so uncovered surfaces don't ghost.
 
 @group(0) @binding(0) var t_color: texture_2d<f32>;
 @group(0) @binding(1) var t_history: texture_2d<f32>;
 @group(0) @binding(2) var t_depth: texture_depth_2d;
-@group(0) @binding(3) var<uniform> camera: Camera;
+@group(0) @binding(3) var<uniform> camera: CameraUniform;
 @group(0) @binding(4) var s_linear: sampler;
-// The G-buffer material: a = 1 where a moving mesh (skinned, or transform changed) is drawn.
-@group(0) @binding(5) var t_material: texture_2d<f32>;
+// Per pixel, the UV offset to where its surface was last frame (`gbuffer`).
+@group(0) @binding(5) var t_velocity: texture_2d<f32>;
 
 // Share of the current frame in the result.
 const CURRENT_WEIGHT: f32 = 0.1;
-// On moving meshes, whose motion the camera-only reprojection misses: their history ghosted
-// (Osaka's pedestrians half transparent), and clipping alone didn't remove it.
-const MOVING_CURRENT_WEIGHT: f32 = 0.5;
 // History is clipped to the neighbourhood's mean ± this many standard deviations.
 const CLIP_SIGMAS: f32 = 1.0;
 
@@ -105,19 +92,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
 
-    // The surface under this pixel where last frame saw it. Homogeneous all the way, so sky
-    // (depth 0, a point at infinity) reprojects by the camera's rotation alone.
+    // The surface under this pixel where last frame saw it: the G-buffer's velocity where
+    // something is drawn; the sky (depth 0, a point at infinity) through the camera alone,
+    // homogeneous all the way so it reprojects by the camera's rotation.
     let uv = in.pos.xy / dims;
-    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let prev = camera.prev_view_proj * (camera.inv_view_proj * vec4f(ndc, textureLoad(t_depth, px, 0), 1.0));
-    // History holds unjittered frames: undo last frame's jitter, apply this frame's.
-    let history_ndc = prev.xy / prev.w - camera.jitter.zw + camera.jitter.xy;
-    let history_uv = vec2f(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5);
-    if prev.w <= 0.0 || any(history_uv < vec2f(0.0)) || any(history_uv > vec2f(1.0)) {
+    let depth = textureLoad(t_depth, px, 0);
+    var history_uv = uv + textureLoad(t_velocity, px, 0).xy;
+    if depth == 0.0 {
+        let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let prev = camera.prev_view_proj * (camera.inv_view_proj * vec4f(ndc, 0.0, 1.0));
+        // Undo last frame's jitter, apply this frame's.
+        let history_ndc = prev.xy / prev.w - camera.jitter.zw + camera.jitter.xy;
+        history_uv = select(vec2f(-1.0), vec2f(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5), prev.w > 0.0);
+    }
+    if any(history_uv < vec2f(0.0)) || any(history_uv > vec2f(1.0)) {
         return vec4f(current, 1.0);
     }
 
     let history = clip_to_box(compress(sample_history(history_uv, dims)), mean - CLIP_SIGMAS * sigma, mean + CLIP_SIGMAS * sigma);
-    let weight = select(CURRENT_WEIGHT, MOVING_CURRENT_WEIGHT, textureLoad(t_material, px, 0).a > 0.5);
-    return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
+    return vec4f(max(expand(mix(history, compress(current), CURRENT_WEIGHT)), vec3f(0.0)), 1.0);
 }
