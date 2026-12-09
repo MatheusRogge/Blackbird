@@ -73,8 +73,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 struct Grading {
     // Linear sRGB white balance (von Kries in LMS), columns.
     white_balance: mat3x3<f32>,
-    // x: saturation, y: contrast (a power on the AgX-encoded image), zw: unused.
+    // x: saturation, y: contrast (a power on the AgX-encoded image, times `gamma`), zw: unused.
     look: vec4<f32>,
+    // The look's ASC CDL on the AgX-encoded image: (c × gain + lift)^(gamma × contrast), rgb.
+    gain: vec4<f32>,
+    lift: vec4<f32>,
+    gamma: vec4<f32>,
 }
 
 @group(1) @binding(0) var lut_out: texture_storage_3d<rgba16float, write>;
@@ -93,7 +97,7 @@ fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
     return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 
-fn agx(linear: vec3<f32>, look: vec4<f32>) -> vec3<f32> {
+fn agx(linear: vec3<f32>, g: Grading) -> vec3<f32> {
     let inset = mat3x3<f32>(
         vec3f(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
         vec3f(0.0784335999999992, 0.878468636469772, 0.0784336),
@@ -107,10 +111,10 @@ fn agx(linear: vec3<f32>, look: vec4<f32>) -> vec3<f32> {
     var c = inset * linear;
     c = (clamp(log2(max(c, vec3f(1e-10))), vec3f(AGX_MIN_EV), vec3f(AGX_MAX_EV)) - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV);
     c = agx_contrast(c);
-    // The look: contrast as a power, saturation around luma.
-    c = pow(max(c, vec3f(0.0)), vec3f(look.y));
+    // The look: gain, lift and gamma (with contrast) per channel, then saturation around luma.
+    c = pow(max(c * g.gain.rgb + g.lift.rgb, vec3f(0.0)), g.gamma.rgb * g.look.y);
     let luma = dot(c, vec3f(0.2126, 0.7152, 0.0722));
-    c = luma + look.x * (c - luma);
+    c = luma + g.look.x * (c - luma);
     // AgX's output is display-encoded (2.2); the sRGB surface encodes linear values itself.
     return pow(max(outset * c, vec3f(0.0)), vec3f(2.2));
 }
@@ -122,5 +126,5 @@ fn cs_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let shaped = vec3f(gid) / (LUT_SIZE - 1.0);
     let linear = exp2(shaped * (LUT_MAX_LOG2 - LUT_MIN_LOG2) + LUT_MIN_LOG2);
-    textureStore(lut_out, gid, vec4f(agx(grading.white_balance * linear, grading.look), 1.0));
+    textureStore(lut_out, gid, vec4f(agx(grading.white_balance * linear, grading), 1.0));
 }

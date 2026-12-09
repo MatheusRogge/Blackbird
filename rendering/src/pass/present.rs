@@ -25,6 +25,9 @@ struct Grading {
     white_balance: [[f32; 4]; 3],
     /// Saturation, contrast, unused, unused.
     look: [f32; 4],
+    gain: [f32; 4],
+    lift: [f32; 4],
+    gamma: [f32; 4],
 }
 
 impl Grading {
@@ -33,8 +36,15 @@ impl Grading {
         Self {
             white_balance: std::array::from_fn(|c| [m[0][c], m[1][c], m[2][c], 0.0]),
             look: [flags.saturation, flags.contrast, 0.0, 0.0],
+            gain: rgb(flags.gain),
+            lift: rgb(flags.lift),
+            gamma: rgb(flags.gamma),
         }
     }
+}
+
+fn rgb([r, g, b]: [f32; 3]) -> [f32; 4] {
+    [r, g, b, 0.0]
 }
 
 type Mat3 = [[f32; 3]; 3];

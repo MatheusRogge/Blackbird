@@ -170,5 +170,8 @@ fn render_flags(project: &Project) -> RenderDebugFlags {
     flags.tint = image.tint;
     flags.saturation = image.saturation;
     flags.contrast = image.contrast;
+    flags.gain = image.gain;
+    flags.lift = image.lift;
+    flags.gamma = image.gamma;
     flags
 }

@@ -1,8 +1,9 @@
 //! Rendering dev tools: an overlay (F1) with two tabs, per-pass CPU and GPU times and memory
-//! stats, and folded away below them the render layer toggles, debug visualisations and GI settings.
-//! `gi_controls` and `layer_toggles` are shared with hosts that put these settings in their own UI.
-//! The overlay sits in the top-right of the host's scene viewport (`ui::SCENE_VIEWPORT_ID`), read a
-//! frame late since this layer runs first; the whole window without one.
+//! stats, and a "Render settings" window it opens, with the render settings by category (quality,
+//! lighting, shadows, reflections, global illumination, post-processing, debug). `gi_controls` is
+//! shared with hosts that put the GI settings in their own UI. The overlay sits in the top-right of
+//! the host's scene viewport (`ui::SCENE_VIEWPORT_ID`), read a frame late since this layer runs
+//! first; the whole window without one.
 
 use std::sync::{Arc, RwLock};
 
@@ -10,7 +11,7 @@ use engine_core::world::World;
 use ui::UiLayer;
 
 use crate::arena::texture_pool::AliasingReport;
-use crate::debug_flags::{GBufferView, QualityTier, RenderDebugFlags};
+use crate::debug_flags::{GBufferView, Look, QualityTier, RenderDebugFlags};
 use crate::light::{MAX_AREA_LIGHTS, MAX_SHADOWED_LIGHTS, SHADOW_MASK_LAYERS};
 use crate::profiler::FrameStats;
 
@@ -21,13 +22,66 @@ const ROW_HEIGHT: f32 = 26.0;
 const TOGGLE_KEY: egui::Key = egui::Key::F1;
 /// Width of a pass's GPU time bar at the frame's slowest pass.
 const BAR_WIDTH: f32 = 70.0;
-/// Room below the settings for the header and the frame's margins.
-const SETTINGS_MARGIN: f32 = 40.0;
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Tab {
     Timings,
     Memory,
+}
+
+/// A page of the Render settings window.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Category {
+    Quality,
+    Lighting,
+    Shadows,
+    Reflections,
+    GlobalIllumination,
+    PostProcessing,
+    Color,
+    Debug,
+}
+
+impl Category {
+    const ALL: [Self; 8] = [
+        Self::Quality,
+        Self::Lighting,
+        Self::Shadows,
+        Self::Reflections,
+        Self::GlobalIllumination,
+        Self::PostProcessing,
+        Self::Color,
+        Self::Debug,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Quality => "Quality",
+            Self::Lighting => "Lighting",
+            Self::Shadows => "Shadows",
+            Self::Reflections => "Reflections",
+            Self::GlobalIllumination => "Global illumination",
+            Self::PostProcessing => "Post-processing",
+            Self::Color => "Color",
+            Self::Debug => "Debug",
+        }
+    }
+
+    fn show(self, ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+        match self {
+            Self::Quality => quality_settings(ui, flags),
+            Self::Lighting => lighting_settings(ui, flags),
+            Self::Shadows => shadow_settings(ui, flags),
+            Self::Reflections => reflection_settings(ui, flags),
+            Self::GlobalIllumination => {
+                gi_controls(ui, flags);
+                ui.add(egui::Slider::new(&mut flags.skin_refit_triangles, 0..=100_000).step_by(1000.0).text("Skinned BVH triangles / frame"))
+                    .on_hover_text("Triangles of animated characters re-posed per frame for GI and traced reflections. 0 keeps their first pose.");
+            }
+            Self::PostProcessing => post_processing_settings(ui, flags),
+            Self::Color => color_settings(ui, flags),
+            Self::Debug => debug_settings(ui, flags),
+        }
+    }
 }
 
 pub struct DebugLayer {
@@ -35,11 +89,13 @@ pub struct DebugLayer {
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
     visible: bool,
     tab: Tab,
+    settings_open: bool,
+    category: Category,
 }
 
 impl DebugLayer {
     pub fn new(stats: Arc<RwLock<FrameStats>>, debug_flags: Arc<RwLock<RenderDebugFlags>>) -> Self {
-        Self { stats, debug_flags, visible: false, tab: Tab::Timings }
+        Self { stats, debug_flags, visible: false, tab: Tab::Timings, settings_open: false, category: Category::Quality }
     }
 }
 
@@ -79,22 +135,38 @@ impl UiLayer for DebugLayer {
                                 }
                             }
                             ui.add_space(4.0);
-                            // The settings scroll within what's left of the viewport: an area taller
-                            // than the window is clipped, leaving its lower controls out of reach.
-                            let left = viewport.bottom() - 10.0 - ui.min_rect().bottom() - SETTINGS_MARGIN;
-                            egui::CollapsingHeader::new("Render settings").default_open(false).show(ui, |ui| {
-                                ui.style_mut().override_text_style = None;
-                                egui::ScrollArea::vertical().max_height(left.max(80.0)).show(ui, |ui| {
-                                    let mut flags = self.debug_flags.write().expect("debug_flags RwLock poisoned");
-                                    layer_toggles(ui, &mut flags);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new("Global illumination").show(ui, |ui| {
-                                        gi_controls(ui, &mut flags);
-                                    });
-                                });
-                            });
+                            ui.style_mut().override_text_style = None;
+                            if ui.selectable_label(self.settings_open, "Render settings…").clicked() {
+                                self.settings_open.toggle();
+                            }
                         });
                 });
+        }
+
+        if self.settings_open {
+            let viewport = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(ui::SCENE_VIEWPORT_ID)))
+                .unwrap_or_else(|| ctx.content_rect());
+            let mut open = true;
+            egui::Window::new("Render settings")
+                .open(&mut open)
+                .default_pos(viewport.left_top() + egui::vec2(10.0, 10.0))
+                .default_width(340.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for category in Category::ALL {
+                            ui.selectable_value(&mut self.category, category, category.label());
+                        }
+                    });
+                    ui.separator();
+                    // Taller pages scroll within the window, which stays inside the viewport.
+                    egui::ScrollArea::vertical().max_height((viewport.height() - 120.0).max(120.0)).show(ui, |ui| {
+                        let mut flags = self.debug_flags.write().expect("debug_flags RwLock poisoned");
+                        self.category.show(ui, &mut flags);
+                    });
+                });
+            self.settings_open = open;
         }
 
         let mut open = self.debug_flags.read().expect("debug_flags RwLock poisoned").show_texture_aliasing;
@@ -204,56 +276,48 @@ fn memory(ui: &mut egui::Ui, stats: &FrameStats) {
     });
 }
 
-/// Toggles for each part of the lighting, the G-buffer view, and debug visualisations.
-/// The grading baked into the tone-mapping LUT (`present`); saved with the project.
-pub fn image_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
-    ui.add(egui::Slider::new(&mut flags.white_balance, 2000.0..=12000.0).suffix(" K").text("White balance"))
-        .on_hover_text("Colour temperature rendered as white: lower cools the image (for warm light). 6500 K is neutral.");
-    ui.add(egui::Slider::new(&mut flags.tint, -1.0..=1.0).text("Tint")).on_hover_text("Green (−) to magenta (+).");
-    ui.add(egui::Slider::new(&mut flags.saturation, 0.0..=2.0).text("Saturation"));
-    ui.add(egui::Slider::new(&mut flags.contrast, 0.5..=2.0).text("Contrast"));
-}
-
-/// The numeric settings a `QualityTier` sets, for tweaking the current one.
-pub fn performance_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
-    ui.add(egui::Slider::new(&mut flags.render_scale, 50..=100).suffix(" %").text("Render scale"))
-        .on_hover_text("Renders at this share of the output resolution and upscales it.");
-    ui.add(egui::Slider::new(&mut flags.max_shadowed_lights, 0..=MAX_SHADOWED_LIGHTS).text("Shadowed lights"))
-        .on_hover_text("Local lights that cast shadows, most important first.");
-    ui.add(egui::Slider::new(&mut flags.shadow_mask_lights, 0..=SHADOW_MASK_LAYERS).text("Soft-shadow lights"))
-        .on_hover_text("Shadowed lights with soft (PCSS) and contact shadows; the rest get cheaper filtering.");
-    ui.add(egui::Slider::new(&mut flags.shadow_page_budget, 0..=64).text("Shadow pages / frame"))
-        .on_hover_text("Local shadow map pages rendered per frame. Fewer leave detail missing longer after things move.");
-    ui.add(egui::Slider::new(&mut flags.max_emissive_lights, 0..=MAX_AREA_LIGHTS).text("Emissive lights"))
-        .on_hover_text("Flat emissive meshes (signs, screens) that light the scene as area lights, brightest first.");
-    ui.add(egui::Slider::new(&mut flags.skin_refit_triangles, 0..=100_000).step_by(1000.0).text("Skinned BVH triangles / frame"))
-        .on_hover_text("Triangles of animated characters re-posed per frame for GI and traced reflections. 0 keeps their first pose.");
-}
-
-/// Picks a `QualityTier`, applying its knobs; the toggles below can still change them after.
-pub fn quality_combo(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
-    egui::ComboBox::from_label("Quality").selected_text(flags.quality.label()).show_ui(ui, |ui| {
+/// The preset and the render scale.
+fn quality_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    egui::ComboBox::from_label("Preset").selected_text(flags.quality.label()).show_ui(ui, |ui| {
         for tier in QualityTier::ALL {
             if ui.selectable_label(flags.quality == tier, tier.label()).clicked() {
                 flags.set_quality(tier);
             }
         }
+    })
+    .response
+    .on_hover_text("Applies the tier's settings across the categories; each can still be changed after.");
+    ui.add(egui::Slider::new(&mut flags.render_scale, 50..=100).suffix(" %").text("Render scale"))
+        .on_hover_text("Renders at this share of the output resolution; TAA rebuilds the rest (TAAU).");
+}
+
+fn lighting_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    ui.checkbox(&mut flags.albedo, "Albedo");
+    ui.checkbox(&mut flags.direct, "Direct lights");
+    ui.checkbox(&mut flags.indirect, "Indirect (GI)");
+    ui.checkbox(&mut flags.specular, "Specular");
+    ui.checkbox(&mut flags.ambient_occlusion, "Ambient occlusion");
+    ui.checkbox(&mut flags.emissive_lights, "Emissive lights");
+    ui.add_enabled(flags.emissive_lights, egui::Slider::new(&mut flags.max_emissive_lights, 0..=MAX_AREA_LIGHTS).text("Max emissive lights"))
+        .on_hover_text("Flat emissive meshes (signs, screens) that light the scene as area lights, brightest first.");
+    ui.checkbox(&mut flags.particles, "Particles");
+}
+
+fn shadow_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    ui.checkbox(&mut flags.shadows, "Shadows");
+    ui.add_enabled_ui(flags.shadows, |ui| {
+        ui.checkbox(&mut flags.contact_shadows, "Contact shadows");
+        ui.checkbox(&mut flags.shadow_mask, "Half-resolution shadows");
+        ui.add(egui::Slider::new(&mut flags.max_shadowed_lights, 0..=MAX_SHADOWED_LIGHTS).text("Shadowed lights"))
+            .on_hover_text("Local lights that cast shadows, most important first.");
+        ui.add(egui::Slider::new(&mut flags.shadow_mask_lights, 0..=SHADOW_MASK_LAYERS).text("Soft-shadow lights"))
+            .on_hover_text("Shadowed lights with soft (PCSS) and contact shadows; the rest get cheaper filtering.");
+        ui.add(egui::Slider::new(&mut flags.shadow_page_budget, 0..=64).text("Shadow pages / frame"))
+            .on_hover_text("Local shadow map pages rendered per frame. Fewer leave detail missing longer after things move.");
     });
 }
 
-pub fn layer_toggles(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
-    quality_combo(ui, flags);
-    performance_controls(ui, flags);
-    ui.separator();
-    ui.checkbox(&mut flags.albedo, "Albedo");
-    ui.checkbox(&mut flags.indirect, "Indirect (GI)");
-    ui.checkbox(&mut flags.direct, "Direct lights");
-    ui.checkbox(&mut flags.shadows, "Shadows");
-    ui.checkbox(&mut flags.ambient_occlusion, "Ambient occlusion");
-    ui.checkbox(&mut flags.contact_shadows, "Contact shadows");
-    ui.checkbox(&mut flags.shadow_mask, "Half-resolution shadows");
-    ui.checkbox(&mut flags.emissive_lights, "Emissive lights");
-    ui.checkbox(&mut flags.specular, "Specular");
+fn reflection_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     ui.checkbox(&mut flags.reflections, "Reflections");
     ui.add_enabled_ui(flags.reflections, |ui| {
         ui.indent("reflections_indent", |ui| {
@@ -262,27 +326,74 @@ pub fn layer_toggles(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
             ui.checkbox(&mut flags.reflection_probe, "Reflection probe");
         });
     });
-    ui.checkbox(&mut flags.particles, "Particles");
+}
+
+/// Anti-aliasing and bloom; the bloom intensity is saved with the project.
+fn post_processing_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     ui.checkbox(&mut flags.taa, "Temporal AA");
     ui.checkbox(&mut flags.bloom, "Bloom");
     ui.add_enabled(flags.bloom, egui::Slider::new(&mut flags.bloom_intensity, 0.0..=0.3).text("Bloom intensity"))
-        .on_hover_text("Share of the light scattered into the glow around bright things; saved with the project.");
-    image_controls(ui, flags);
-    egui::ComboBox::from_label("View").selected_text(flags.view.label()).show_ui(ui, |ui| {
+        .on_hover_text("Share of the light scattered into the glow around bright things.");
+}
+
+/// An R G B row of drag values.
+fn rgb_row(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut [f32; 3], range: std::ops::RangeInclusive<f32>) {
+    ui.label(label).on_hover_text(hint);
+    ui.horizontal(|ui| {
+        for (channel, v) in ["R", "G", "B"].iter().zip(value.iter_mut()) {
+            ui.add(egui::DragValue::new(v).speed(0.005).range(range.clone()).fixed_decimals(2).prefix(format!("{channel} ")));
+        }
+    });
+    ui.end_row();
+}
+
+/// The grading baked into the tone-mapping LUT (`present`): white balance before AgX, the look after
+/// it. Saved with the project.
+fn color_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    ui.add(egui::Slider::new(&mut flags.white_balance, 2000.0..=12000.0).suffix(" K").text("White balance"))
+        .on_hover_text("Colour temperature rendered as white: lower cools the image (for warm light). 6500 K is neutral.");
+    ui.add(egui::Slider::new(&mut flags.tint, -1.0..=1.0).text("Tint")).on_hover_text("Green (−) to magenta (+).");
+    ui.add_space(6.0);
+    let current = flags.look().map_or("Custom", Look::label);
+    egui::ComboBox::from_label("Look").selected_text(current).show_ui(ui, |ui| {
+        for look in Look::ALL {
+            if ui.selectable_label(flags.look() == Some(look), look.label()).clicked() {
+                flags.set_look(look);
+            }
+        }
+    })
+    .response
+    .on_hover_text("Sets the controls below; Base is AgX as is, Punchy adds contrast and saturation, Golden warms it.");
+    ui.add(egui::Slider::new(&mut flags.saturation, 0.0..=2.0).text("Saturation"));
+    ui.add(egui::Slider::new(&mut flags.contrast, 0.5..=2.0).text("Contrast"));
+    egui::Grid::new("color_balance").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        rgb_row(ui, "Lift", "Added to each channel: raises (or crushes) the shadows.", &mut flags.lift, -0.2..=0.2);
+        rgb_row(ui, "Gamma", "A power on each channel: mid-tones (above 1 darkens them).", &mut flags.gamma, 0.2..=3.0);
+        rgb_row(ui, "Gain", "Each channel's scale: mostly the highlights.", &mut flags.gain, 0.0..=2.0);
+    });
+    if ui.button("Reset color").clicked() {
+        flags.white_balance = 6500.0;
+        flags.tint = 0.0;
+        flags.set_look(Look::Base);
+    }
+}
+
+fn debug_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    egui::ComboBox::from_label("G-buffer view").selected_text(flags.view.label()).show_ui(ui, |ui| {
         for view in GBufferView::ALL {
             ui.selectable_value(&mut flags.view, view, view.label());
         }
     });
-    ui.separator();
     ui.checkbox(&mut flags.show_bvh, "BVH AABBs");
     if flags.show_bvh {
         ui.indent("bvh_indent", |ui| {
             ui.checkbox(&mut flags.bvh_leaves_only, "Leaves only");
         });
     }
+    ui.checkbox(&mut flags.show_probes, "GI probes");
 }
 
-/// DDGI probe settings and the probe visualisation.
+/// DDGI probe settings.
 pub fn gi_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     egui::Grid::new("gi_controls").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Indirect intensity").on_hover_text("Multiplier on indirect diffuse light. 1 is physically based.");
@@ -317,7 +428,6 @@ pub fn gi_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
         });
         ui.end_row();
     });
-    ui.checkbox(&mut flags.show_probes, "Show probes");
 }
 
 /// Passes run left to right, each row is one physical texture, and each bar is

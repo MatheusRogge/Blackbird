@@ -124,11 +124,24 @@ pub struct ImageSettings {
     pub saturation: f32,
     /// A power on the tone-mapped image; 1 keeps the tone curve's.
     pub contrast: f32,
+    /// Per-channel slope, offset and power on the tone-mapped image (ASC CDL).
+    pub gain: [f32; 3],
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
 }
 
 impl Default for ImageSettings {
     fn default() -> Self {
-        Self { bloom_intensity: 0.04, white_balance: 6500.0, tint: 0.0, saturation: 1.0, contrast: 1.0 }
+        Self {
+            bloom_intensity: 0.04,
+            white_balance: 6500.0,
+            tint: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            gain: [1.0; 3],
+            lift: [0.0; 3],
+            gamma: [1.0; 3],
+        }
     }
 }
 

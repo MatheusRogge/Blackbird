@@ -128,6 +128,12 @@ pub struct RenderDebugFlags {
     pub saturation: f32,
     /// A power on the tone-mapped image; 1 keeps AgX's contrast.
     pub contrast: f32,
+    /// Per-channel slope on the AgX-encoded image (ASC CDL), 1 = none.
+    pub gain: [f32; 3],
+    /// Per-channel offset on it, 0 = none.
+    pub lift: [f32; 3],
+    /// Per-channel power on it, times `contrast`, 1 = none.
+    pub gamma: [f32; 3],
     /// How many of the most important shadowed lights get the shadow mask's PCSS and contact
     /// shadows (up to `light::SHADOW_MASK_LAYERS`); the rest get four bilinear taps.
     pub shadow_mask_lights: usize,
@@ -193,6 +199,9 @@ impl Default for RenderDebugFlags {
             tint: 0.0,
             saturation: 1.0,
             contrast: 1.0,
+            gain: [1.0; 3],
+            lift: [0.0; 3],
+            gamma: [1.0; 3],
             shadow_mask: true,
             shadow_mask_lights: 4,
             shadow_page_budget: 64,
@@ -221,7 +230,51 @@ impl Default for RenderDebugFlags {
     }
 }
 
+/// A starting point for the colour grading (`RenderDebugFlags::set_look`): AgX's base look and two
+/// of its common looks (Blender's Punchy; Golden, from Wrensch's AgX approximation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Base,
+    Punchy,
+    Golden,
+}
+
+impl Look {
+    pub const ALL: [Self; 3] = [Self::Base, Self::Punchy, Self::Golden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "Base",
+            Self::Punchy => "Punchy",
+            Self::Golden => "Golden",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.label().eq_ignore_ascii_case(name))
+    }
+
+    /// Saturation, contrast, gain, lift, gamma.
+    fn values(self) -> (f32, f32, [f32; 3], [f32; 3], [f32; 3]) {
+        match self {
+            Self::Base => (1.0, 1.0, [1.0; 3], [0.0; 3], [1.0; 3]),
+            Self::Punchy => (1.4, 1.35, [1.0; 3], [0.0; 3], [1.0; 3]),
+            Self::Golden => (1.3, 0.8, [1.0, 0.9, 0.5], [0.0; 3], [1.0; 3]),
+        }
+    }
+}
+
 impl RenderDebugFlags {
+    /// Sets the grading's look controls (not white balance or tint) to `look`'s.
+    pub fn set_look(&mut self, look: Look) {
+        (self.saturation, self.contrast, self.gain, self.lift, self.gamma) = look.values();
+    }
+
+    /// The look the grading's look controls match, if any (else they were tweaked: "Custom").
+    pub fn look(&self) -> Option<Look> {
+        Look::ALL.into_iter().find(|l| l.values() == (self.saturation, self.contrast, self.gain, self.lift, self.gamma))
+    }
+
     /// Applies `presets`' values for `tier`; settings no preset holds (debug views, GI tuning but
     /// its update interval) stay as they are.
     pub fn set_quality(&mut self, tier: QualityTier) {
@@ -291,6 +344,17 @@ mod tests {
     #[test]
     fn default_flags_are_the_ultra_preset() {
         assert_eq!(knobs(&RenderDebugFlags::default()), QualityPreset::defaults(QualityTier::Ultra));
+    }
+
+    #[test]
+    fn looks_round_trip_and_tweaks_are_custom() {
+        let mut flags = RenderDebugFlags::default();
+        assert_eq!(flags.look(), Some(Look::Base), "the defaults are base AgX");
+        flags.set_look(Look::Punchy);
+        assert_eq!((flags.look(), flags.saturation, flags.contrast), (Some(Look::Punchy), 1.4, 1.35));
+        flags.gain[2] = 0.8;
+        assert_eq!(flags.look(), None);
+        assert_eq!(Look::from_name("GOLDEN"), Some(Look::Golden));
     }
 
     #[test]

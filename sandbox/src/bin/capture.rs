@@ -15,6 +15,7 @@
 //!   --view lit|albedo|normal|material|emissive|ao|indirect|ssr|reflections|reflection-sources|shadows|shadow-detail
 //!   --bloom-intensity X  share of the light bloom scatters (default 0.04)
 //!   --white-balance K --tint T --saturation S --contrast C   grading (defaults 6500, 0, 1, 1)
+//!   --look L             base|punchy|golden: sets saturation, contrast and lift / gamma / gain
 //!   --gi-intensity X     indirect diffuse multiplier (default 1)
 //!   --gi-bounce X        share of the probes' irradiance reflected again by their hits, 0–1 (default 1)
 //!   --gi-spacing X       DDGI probe spacing in metres (default 5)
@@ -42,7 +43,7 @@ use engine::assets::{AssetManager, DirectorySource};
 use engine::gltf::objects::{self, ObjectKind, PLAYER_EYE_HEIGHT};
 use engine::gltf::{GLTFAsset, GltfScene, lights};
 use engine::rendering::camera::Camera;
-use engine::rendering::debug_flags::{GBufferView, QualityTier, RenderDebugFlags};
+use engine::rendering::debug_flags::{GBufferView, Look, QualityTier, RenderDebugFlags};
 use engine::pbr::RenderGraphPBRBuilder;
 use engine::rendering::renderer::Renderer;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
@@ -160,6 +161,10 @@ fn parse_args() -> Result<Options> {
             "--tint" => flags.tint = value()?.parse()?,
             "--saturation" => flags.saturation = value()?.parse()?,
             "--contrast" => flags.contrast = value()?.parse()?,
+            "--look" => {
+                let name = value()?;
+                flags.set_look(Look::from_name(&name).with_context(|| format!("unknown look {name}: base, punchy or golden"))?);
+            }
             "--no-reflection-probe" => flags.reflection_probe = false,
             "--no-emissive-lights" => flags.emissive_lights = false,
             "--no-indirect" => flags.indirect = false,

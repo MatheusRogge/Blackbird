@@ -18,6 +18,9 @@ pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
         flags.tint = image.tint;
         flags.saturation = image.saturation;
         flags.contrast = image.contrast;
+        flags.gain = image.gain;
+        flags.lift = image.lift;
+        flags.gamma = image.gamma;
         state.timeline.show = state.view_settings.animation;
         return;
     }
@@ -30,6 +33,9 @@ pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
         tint: flags.tint,
         saturation: flags.saturation,
         contrast: flags.contrast,
+        gain: flags.gain,
+        lift: flags.lift,
+        gamma: flags.gamma,
     };
     let view = &mut state.view_settings;
     view.grid = flags.show_grid;

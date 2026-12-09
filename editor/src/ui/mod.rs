@@ -138,6 +138,7 @@ fn draw_gi_window(ctx: &egui::Context, state: &mut crate::state::EditorState, de
     egui::Window::new("Global Illumination").open(&mut open).resizable(false).show(ctx, |ui| {
         let mut flags = debug_flags.write().expect("debug_flags poisoned");
         debug_layer::gi_controls(ui, &mut flags);
+        ui.checkbox(&mut flags.show_probes, "Show probes");
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Reset to defaults").clicked() {
