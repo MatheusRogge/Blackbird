@@ -162,7 +162,7 @@ fn draw_gi_window(ctx: &egui::Context, state: &mut crate::state::EditorState, de
 fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorState, debug_flags: &RwLock<RenderDebugFlags>) {
     type Toggle = fn(&mut QualityPreset) -> &mut bool;
     type Count = fn(&mut QualityPreset) -> &mut u32;
-    const TOGGLES: [(&str, Toggle); 7] = [
+    const TOGGLES: [(&str, Toggle); 8] = [
         ("Screen-space reflections", |p| &mut p.ssr),
         ("Ray-traced reflections", |p| &mut p.traced_reflections),
         ("Reflection probe", |p| &mut p.reflection_probe),
@@ -170,6 +170,7 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("Contact shadows", |p| &mut p.contact_shadows),
         ("Half-resolution shadows", |p| &mut p.shadow_mask),
         ("Temporal AA", |p| &mut p.taa),
+        ("Bloom", |p| &mut p.bloom),
     ];
     const COUNTS: [(&str, Count, u32, u32); 8] = [
         ("Render scale (%)", |p| &mut p.render_scale, 50, 100),

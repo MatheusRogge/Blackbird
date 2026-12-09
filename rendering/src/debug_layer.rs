@@ -255,6 +255,9 @@ pub fn layer_toggles(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     });
     ui.checkbox(&mut flags.particles, "Particles");
     ui.checkbox(&mut flags.taa, "Temporal AA");
+    ui.checkbox(&mut flags.bloom, "Bloom");
+    ui.add_enabled(flags.bloom, egui::Slider::new(&mut flags.bloom_intensity, 0.0..=0.3).text("Bloom intensity"))
+        .on_hover_text("Share of the light scattered into the glow around bright things; saved with the project.");
     egui::ComboBox::from_label("View").selected_text(flags.view.label()).show_ui(ui, |ui| {
         for view in GBufferView::ALL {
             ui.selectable_value(&mut flags.view, view, view.label());

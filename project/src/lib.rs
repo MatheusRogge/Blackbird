@@ -111,6 +111,20 @@ pub struct QualitySettings {
     pub presets: QualityPresets,
 }
 
+/// How the rendered image is formed, used by the editor and the player alike.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageSettings {
+    /// Share of the light bloom scatters into the glow around bright things.
+    pub bloom_intensity: f32,
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self { bloom_intensity: 0.04 }
+    }
+}
+
 /// DDGI probe settings, used by the editor and the player alike.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -164,6 +178,8 @@ pub struct Project {
     pub gi: GiSettings,
     #[serde(default)]
     pub quality: QualitySettings,
+    #[serde(default)]
+    pub image: ImageSettings,
 }
 
 impl Project {
@@ -181,6 +197,7 @@ impl Project {
             view: ViewSettings::default(),
             gi: GiSettings::default(),
             quality: QualitySettings::default(),
+            image: ImageSettings::default(),
         };
         project.save(dir)?;
         Ok(project)

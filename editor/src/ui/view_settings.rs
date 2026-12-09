@@ -12,12 +12,14 @@ pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
         flags.presets = state.quality.presets.clone();
         flags.set_quality(state.quality.tier);
         apply(&state.view_settings, &state.gi_settings, flags);
+        flags.bloom_intensity = state.image_settings.bloom_intensity;
         state.timeline.show = state.view_settings.animation;
         return;
     }
     if state.quality.tier != flags.quality || state.quality.presets != flags.presets {
         state.quality = QualitySettings { tier: flags.quality, presets: flags.presets.clone() };
     }
+    state.image_settings.bloom_intensity = flags.bloom_intensity;
     let view = &mut state.view_settings;
     view.grid = flags.show_grid;
     view.animation = state.timeline.show;

@@ -164,5 +164,6 @@ fn render_flags(project: &Project) -> RenderDebugFlags {
     };
     flags.presets = project.quality.presets.clone();
     flags.set_quality(project.quality.tier);
+    flags.bloom_intensity = project.image.bloom_intensity;
     flags
 }

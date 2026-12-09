@@ -9,7 +9,7 @@ use ultraviolet::{Mat4, Vec3};
 pub use engine::gltf::camera::PhysicalCamera;
 pub use engine::gltf::lights::LightData;
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
-pub use project::{CameraSettings, GiSettings, QualitySettings, ViewSettings};
+pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
 
 use crate::animation::{EditorClip, Timeline};
 use crate::asset_browser::AssetBrowserState;
@@ -307,6 +307,7 @@ pub struct EditorState {
     pub view_settings: ViewSettings,
     pub gi_settings: GiSettings,
     pub quality: QualitySettings,
+    pub image_settings: ImageSettings,
     /// The Quality Presets window (View menu).
     pub show_quality_panel: bool,
     /// Set when a project's settings are loaded: the UI pushes them into the debug flags once.
@@ -385,6 +386,7 @@ impl EditorState {
             view_settings: ViewSettings::default(),
             gi_settings: GiSettings::default(),
             quality: QualitySettings::default(),
+            image_settings: ImageSettings::default(),
             show_quality_panel: false,
             apply_view_settings: true,
             show_gi_panel: false,

@@ -115,6 +115,10 @@ pub struct RenderDebugFlags {
     pub shadow_mask: bool,
     /// Temporal anti-aliasing (`taa`) and the camera jitter it resolves.
     pub taa: bool,
+    /// Physically based bloom (`bloom`).
+    pub bloom: bool,
+    /// Share of the light bloom scatters (0.04 is a lens's few percent).
+    pub bloom_intensity: f32,
     /// How many of the most important shadowed lights get the shadow mask's PCSS and contact
     /// shadows (up to `light::SHADOW_MASK_LAYERS`); the rest get four bilinear taps.
     pub shadow_mask_lights: usize,
@@ -174,6 +178,8 @@ impl Default for RenderDebugFlags {
             ambient_occlusion: true,
             contact_shadows: true,
             taa: true,
+            bloom: true,
+            bloom_intensity: 0.04,
             shadow_mask: true,
             shadow_mask_lights: 4,
             shadow_page_budget: 64,
@@ -215,6 +221,7 @@ impl RenderDebugFlags {
         self.contact_shadows = p.contact_shadows;
         self.shadow_mask = p.shadow_mask;
         self.taa = p.taa;
+        self.bloom = p.bloom;
         self.shadow_mask_lights = p.shadow_mask_lights as usize;
         self.shadow_page_budget = p.shadow_page_budget as usize;
         self.ddgi_update_interval = p.ddgi_update_interval;
@@ -256,6 +263,7 @@ mod tests {
             contact_shadows: f.contact_shadows,
             shadow_mask: f.shadow_mask,
             taa: f.taa,
+            bloom: f.bloom,
             shadow_mask_lights: f.shadow_mask_lights as u32,
             shadow_page_budget: f.shadow_page_budget as u32,
             ddgi_update_interval: f.ddgi_update_interval,

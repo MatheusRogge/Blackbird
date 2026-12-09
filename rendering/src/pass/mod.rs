@@ -1,4 +1,5 @@
 pub mod ao;
+pub mod bloom;
 pub mod bvh_upload;
 pub mod camera;
 pub mod debug_overlay;

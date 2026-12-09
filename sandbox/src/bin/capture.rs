@@ -11,8 +11,9 @@
 //!   --auto-exposure      adapt the exposure to the frame (`Camera::auto_exposure`)
 //!   --quality T          low|medium|high|ultra (default ultra): applies the tier's knobs where it appears, so options after it override them
 //!   --no-specular --no-reflections --no-ssr --no-reflection-probe --no-emissive-lights --no-indirect --no-direct --no-shadows --no-particles
-//!   --no-ao --no-contact-shadows --no-shadow-mask --no-traced-reflections
+//!   --no-ao --no-contact-shadows --no-shadow-mask --no-traced-reflections --no-taa --no-bloom
 //!   --view lit|albedo|normal|material|emissive|ao|indirect|ssr|reflections|reflection-sources|shadows|shadow-detail
+//!   --bloom-intensity X  share of the light bloom scatters (default 0.04)
 //!   --gi-intensity X     indirect diffuse multiplier (default 1)
 //!   --gi-bounce X        share of the probes' irradiance reflected again by their hits, 0–1 (default 1)
 //!   --gi-spacing X       DDGI probe spacing in metres (default 5)
@@ -152,6 +153,8 @@ fn parse_args() -> Result<Options> {
             "--no-ssr" => flags.ssr = false,
             "--no-traced-reflections" => flags.traced_reflections = false,
             "--no-taa" => flags.taa = false,
+            "--no-bloom" => flags.bloom = false,
+            "--bloom-intensity" => flags.bloom_intensity = value()?.parse()?,
             "--no-reflection-probe" => flags.reflection_probe = false,
             "--no-emissive-lights" => flags.emissive_lights = false,
             "--no-indirect" => flags.indirect = false,
