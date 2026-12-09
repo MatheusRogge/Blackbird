@@ -108,8 +108,17 @@ const MOVED_MERGE_CELL: f32 = 1.0;
 /// The most pages rendered per frame besides the pinned coarse ones, which always render
 /// (`RenderDebugFlags::shadow_page_budget` picks how many).
 const LOCAL_PAGE_BUDGET: usize = 64;
-/// Page views (`ShadowView`) one frame can render: every pinned page of every slot plus the budget.
-const LOCAL_VIEWS: usize = LOCAL_SHADOW_FACES + LOCAL_PAGE_BUDGET;
+/// The most pages one frame restores from the static atlas to draw moving casters on.
+const LOCAL_OVERLAY_PAGES: usize = 512;
+/// Page views (`ShadowView`) one frame can render: every pinned page of every slot, the budget and
+/// the moving casters' pages.
+const LOCAL_VIEWS: usize = LOCAL_SHADOW_FACES + LOCAL_PAGE_BUDGET + LOCAL_OVERLAY_PAGES;
+/// Frames a caster stays still before it rejoins the static atlas, like `bvh_upload`'s.
+const SETTLE_FRAMES: u64 = 120;
+/// Pages asked for within this many frames get moving casters redrawn; the rest wait until they
+/// are asked for again (requests arrive a few frames late, through a ring of readbacks).
+const OVERLAY_REQUEST_FRAMES: u64 = 4;
+const RESTORE_SHADER: &str = include_str!("shadow_restore.wgsl");
 
 /// Every local light face, slot-major (`slot * 6 + face`). Mirrors `LocalShadowParams` in
 /// `lighting.wgsl`.
@@ -256,6 +265,16 @@ pub struct ShadowPass {
     /// local pages' opaque ones, which `culler` makes on the GPU.
     instances: InstanceList,
     culler: Option<PageCuller>,
+    /// Culls the moving opaque casters against every page they're redrawn on.
+    overlay_culler: Option<PageCuller>,
+    /// Moving masked casters' draws over the local pages they touch, sized once they're known.
+    overlay_instances: InstanceList,
+    /// Keyed by (geometry generation, overlay instance list generation).
+    overlay_bind_group: Option<((u64, u64), wgpu::BindGroup)>,
+    /// Writes a static atlas page's depth into the live atlas (`shadow_restore.wgsl`).
+    restore_pipeline: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    /// Keyed by the static atlas view's address.
+    restore_bind_group: Option<(usize, wgpu::BindGroup)>,
 
     shadow_map_id: ResourceId,
     shadow_params_id: ResourceId,
@@ -270,6 +289,8 @@ pub struct ShadowPass {
     shadowed_buffer_id: ResourceId,
     casters: SharedShadowCasters,
     local_map_id: ResourceId,
+    /// The local pages with still casters only, which moving ones are drawn over each frame.
+    local_static_map_id: ResourceId,
     local_params_id: ResourceId,
     local_vp_id: ResourceId,
     local_glass_tint_id: ResourceId,
@@ -289,6 +310,10 @@ pub struct ShadowPass {
     rendered: [Option<ShadowCaster>; MAX_SHADOWED_LIGHTS],
     /// Every caster's transform and world bounds last frame, to find what moved.
     last_casters: HashMap<EntityKey, (Mat4, Aabb)>,
+    /// When each moving caster last moved; one still for `SETTLE_FRAMES` leaves.
+    last_moved: HashMap<EntityKey, u64>,
+    /// Pages moving casters changed under while nobody was looking them up: redrawn once asked for.
+    overlay_stale: HashSet<u16>,
     last_generation: u64,
     frame: u64,
     local_params: LocalShadowParams,
@@ -327,11 +352,13 @@ impl ShadowPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let local_map_id = graph.alloc_resource_id(ResourceDescriptor::FixedTexture {
+        let local_atlas = || ResourceDescriptor::FixedTexture {
             size: wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        });
+        };
+        let local_map_id = graph.alloc_resource_id(local_atlas());
+        let local_static_map_id = graph.alloc_resource_id(local_atlas());
 
         let local_params_id = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
             size: std::mem::size_of::<LocalShadowParams>() as u64,
@@ -378,8 +405,13 @@ impl ShadowPass {
                 bgl: None,
                 instance_layout: None,
                 instance_bind_group: None,
-            instances: InstanceList::default(),
+                instances: InstanceList::default(),
                 culler: None,
+                overlay_culler: None,
+                overlay_instances: InstanceList::default(),
+                overlay_bind_group: None,
+                restore_pipeline: None,
+                restore_bind_group: None,
                 shadow_map_id,
                 shadow_params_id,
                 cascade_vp_id,
@@ -390,6 +422,7 @@ impl ShadowPass {
                 shadowed_buffer_id,
                 casters,
                 local_map_id,
+                local_static_map_id,
                 local_params_id,
                 local_vp_id,
                 local_glass_tint_id,
@@ -404,6 +437,8 @@ impl ShadowPass {
                 clear_tint_pipeline: None,
                 rendered: [None; MAX_SHADOWED_LIGHTS],
                 last_casters: HashMap::new(),
+                last_moved: HashMap::new(),
+                overlay_stale: HashSet::new(),
                 last_generation: 0,
                 frame: 0,
                 local_params: LocalShadowParams::zeroed(),
@@ -438,8 +473,11 @@ impl ShadowPass {
         ) else {
             return;
         };
-        let (Some(&depth_view), Some(&tint_view)) = (ctx.views.get(&self.local_map_id), ctx.views.get(&self.local_glass_tint_id))
-        else {
+        let (Some(&depth_view), Some(&static_view), Some(&tint_view)) = (
+            ctx.views.get(&self.local_map_id),
+            ctx.views.get(&self.local_static_map_id),
+            ctx.views.get(&self.local_glass_tint_id),
+        ) else {
             return;
         };
         let (
@@ -452,6 +490,8 @@ impl ShadowPass {
             Some((_, instance_bg)),
             Some(instance_layout),
             Some(culler),
+            Some(overlay_culler),
+            Some((restore_pipeline, restore_layout)),
         ) = (
             &self.local_pipeline,
             &self.local_masked_pipeline,
@@ -462,40 +502,61 @@ impl ShadowPass {
             &self.instance_bind_group,
             &self.instance_layout,
             &mut self.culler,
+            &mut self.overlay_culler,
+            &self.restore_pipeline,
         )
         else {
             return;
         };
 
-        // A light's maps only depend on the meshes reaching into its range: where one moves, appears
-        // or goes, only the pages its old and new bounds project onto render again. Resetting the
-        // whole light instead kept Osaka's lights (every one reaching swaying curtains or walking
-        // pedestrians) at their coarsest pages.
-        let mut moved = Vec::new();
+        // Still casters live in the static atlas, whose pages re-render only under one that appears,
+        // goes, starts moving or settles. A moving one (moved within `SETTLE_FRAMES`) is drawn
+        // every frame over the pages it touches now and touched last frame, each restored from the
+        // static atlas first, so its shadow keeps up without re-rendering what stands still.
+        // Re-rendering every page under a moving mesh instead left Osaka's ~500 such pages taking
+        // turns, a walker's shadow updating every ~8 frames.
+        let frame = self.frame + 1;
+        let mut static_changes = Vec::new();
+        let mut moving_changes = Vec::new();
         let mut casters_now = HashMap::with_capacity(self.last_casters.len());
-        for caster in opaque.iter().chain(masked).chain(glass) {
+        let can_move = opaque.iter().chain(masked).map(|c| (c, true));
+        for (caster, can_move) in can_move.chain(glass.iter().map(|c| (c, false))) {
+            let last_moved = self.last_moved.get(&caster.id).copied();
             match self.last_casters.remove(&caster.id) {
                 // A skinned mesh moves without its transform changing, but its bounds follow it.
-                Some((transform, old)) if transform == caster.transform && old == caster.bounds => {}
-                Some((_, old)) => moved.push(old.union(&caster.bounds)),
-                None => moved.push(caster.bounds),
+                Some((transform, old)) if transform == caster.transform && old == caster.bounds => {
+                    if last_moved.is_some_and(|f| frame - f >= SETTLE_FRAMES) {
+                        self.last_moved.remove(&caster.id);
+                        static_changes.push(caster.bounds);
+                    }
+                }
+                Some((_, old)) if can_move => {
+                    if last_moved.is_some() {
+                        moving_changes.push(old.union(&caster.bounds));
+                    } else {
+                        static_changes.push(old);
+                        moving_changes.push(caster.bounds);
+                    }
+                    self.last_moved.insert(caster.id, frame);
+                }
+                Some((_, old)) => static_changes.push(old.union(&caster.bounds)),
+                None => static_changes.push(caster.bounds),
             }
             casters_now.insert(caster.id, (caster.transform, caster.bounds));
         }
-        moved.extend(self.last_casters.values().map(|&(_, old)| old));
-        self.last_casters = casters_now;
-        // Merged by the cell their centre falls in, so each light projects tens of boxes, not the
-        // hundreds of meshes (curtain joints, pedestrians' parts) that moved.
-        let mut merged: HashMap<[i32; 3], Aabb> = HashMap::new();
-        for b in moved.into_iter().filter(|b| !b.is_empty()) {
-            let c = (b.min + b.max) * (0.5 / MOVED_MERGE_CELL);
-            merged.entry([c.x.floor() as i32, c.y.floor() as i32, c.z.floor() as i32]).and_modify(|m| *m = m.union(&b)).or_insert(b);
+        for (id, (_, old)) in std::mem::replace(&mut self.last_casters, casters_now) {
+            if self.last_moved.remove(&id).is_some() { moving_changes.push(old) } else { static_changes.push(old) }
         }
-        let moved: Vec<Aabb> = merged.into_values().collect();
+        let static_changes = merge_by_cell(static_changes);
+        let moving_changes = merge_by_cell(moving_changes);
+        let is_moving = |c: &&Caster<'_>| self.last_moved.contains_key(&c.id);
+        let (opaque_moving, opaque_still): (Vec<&Caster<'_>>, Vec<&Caster<'_>>) = opaque.iter().partition(is_moving);
+        let (masked_moving, masked_still): (Vec<&Caster<'_>>, Vec<&Caster<'_>>) = masked.iter().partition(is_moving);
         let rebuilt = std::mem::replace(&mut self.last_generation, ctx.geometry.generation()) != ctx.geometry.generation();
 
-        self.frame += 1;
+        self.frame = frame;
         let mut dirty = HashMap::new();
+        let mut moving_dirty = HashMap::new();
         let casters = *self.casters.lock().expect("shadow_casters poisoned");
         for (slot, caster) in casters.iter().enumerate() {
             let Some(caster) = caster else {
@@ -507,7 +568,8 @@ impl ShadowPass {
             if rebuilt || !self.rendered[slot].is_some_and(|r| r.renders_like(caster)) {
                 self.virtual_shadows.reset_slot(slot, caster.faces_enabled(), self.frame);
             } else {
-                dirty_cells(&mut dirty, slot, caster, &moved);
+                dirty_cells(&mut dirty, slot, caster, &static_changes);
+                dirty_cells(&mut moving_dirty, slot, caster, &moving_changes);
             }
             self.rendered[slot] = Some(*caster);
         }
@@ -542,9 +604,31 @@ impl ShadowPass {
 
         let budget = self.debug_flags.read().expect("debug_flags poisoned").shadow_page_budget;
         let mut jobs = self.virtual_shadows.pending(budget.min(LOCAL_PAGE_BUDGET));
-        jobs.truncate(LOCAL_VIEWS);
+        jobs.truncate(LOCAL_SHADOW_FACES + LOCAL_PAGE_BUDGET);
+        // Pages rendered into the static atlas this frame come first; every page gets the moving
+        // casters drawn over its restored static map.
+        let static_jobs = jobs.len();
+        if !moving_dirty.is_empty() || !self.overlay_stale.is_empty() {
+            let rendering: HashSet<u16> = jobs.iter().map(|&(_, page)| page).collect();
+            let mut overlay = self.virtual_shadows.mapped_under(&moving_dirty);
+            for page in &rendering {
+                self.overlay_stale.remove(page);
+            }
+            self.overlay_stale.extend(overlay.iter().map(|&(_, page)| page).filter(|page| !rendering.contains(page)));
+            let since = frame.saturating_sub(OVERLAY_REQUEST_FRAMES);
+            overlay = self.virtual_shadows.mapped_pages(&self.overlay_stale);
+            overlay.retain(|&(_, page)| self.virtual_shadows.requested_since(page, since));
+            // Coarser pages cover more of the light; they go first if there are too many.
+            overlay.sort_by_key(|(key, _)| std::cmp::Reverse(key.mip));
+            overlay.truncate(LOCAL_VIEWS - static_jobs);
+            for (_, page) in &overlay {
+                self.overlay_stale.remove(page);
+            }
+            jobs.extend(overlay);
+        }
         // (physical page, view-projection, uniform offset, face) of every page to render this frame.
         let mut pages: Vec<(u16, Mat4, u32, u32)> = Vec::with_capacity(jobs.len());
+        let mut static_count = 0;
         for (i, &(key, page)) in jobs.iter().enumerate() {
             let slot = key.face as usize / 6;
             let Some(caster) = self.rendered[slot] else { continue };
@@ -557,28 +641,61 @@ impl ShadowPass {
             let offset = CASCADE_VP_STRIDE * i as u64;
             vp_buf.write_at(queue, offset, bytemuck::bytes_of(&view));
             pages.push((page, vp, offset as u32, key.face));
+            static_count += usize::from(i < static_jobs);
         }
         // A page's view lies inside its face's, so pages test only what their face sees.
         let mut face_masked: HashMap<u32, Vec<&Caster<'_>>> = HashMap::new();
-        for &(.., face) in &pages {
+        for &(.., face) in &pages[..static_count] {
             face_masked.entry(face).or_insert_with(|| {
                 let Some(caster) = self.rendered[face as usize / 6] else { return Vec::new() };
                 let frustum = Frustum::new(face_view_proj(&caster, face as usize % 6));
-                masked.iter().filter(|c| !frustum.excludes(&c.bounds)).collect()
+                masked_still.iter().copied().filter(|c| !frustum.excludes(&c.bounds)).collect()
             });
         }
         let frusta: Vec<Frustum> = pages.iter().map(|&(_, vp, ..)| Frustum::new(vp)).collect();
-        culler.cull(device, queue, encoder, opaque.iter().map(|c| (c.bounds, c.draw)), &frusta);
-        let culled_bg = culler.instance_ids().map(|ids| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shadow_culled_instances"),
+        culler.cull(device, queue, encoder, opaque_still.iter().map(|c| (c.bounds, c.draw)), &frusta[..static_count]);
+        overlay_culler.cull(device, queue, encoder, opaque_moving.iter().map(|c| (c.bounds, c.draw)), &frusta);
+        let culled_bg = |culler: &PageCuller| {
+            culler.instance_ids().map(|ids| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow_culled_instances"),
+                    layout: instance_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: ctx.geometry.instance_buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: ids.as_entire_binding() },
+                    ],
+                })
+            })
+        };
+        let (overlay_culled_bg, culled_bg) = (culled_bg(overlay_culler), culled_bg(culler));
+
+        self.overlay_instances.begin(device, masked_moving.len() * pages.len());
+        let generation = (ctx.geometry.generation(), self.overlay_instances.generation());
+        if self.overlay_bind_group.as_ref().is_none_or(|(g, _)| *g != generation)
+            && let Some(ids) = self.overlay_instances.buffer()
+        {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow_overlay_instances"),
                 layout: instance_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: ctx.geometry.instance_buffer().as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: ids.as_entire_binding() },
                 ],
-            })
-        });
+            });
+            self.overlay_bind_group = Some((generation, bind_group));
+        }
+        let key = std::ptr::from_ref(static_view) as usize;
+        if self.restore_bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow_restore"),
+                layout: restore_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(static_view) }],
+            });
+            self.restore_bind_group = Some((key, bind_group));
+        }
+        let (Some((_, overlay_bg)), Some((_, restore_bg))) = (&self.overlay_bind_group, &self.restore_bind_group) else {
+            return;
+        };
 
         if !pages.is_empty() {
             let viewport = |pass: &mut wgpu::RenderPass<'_>, page: u16| {
@@ -592,18 +709,36 @@ impl ShadowPass {
                 pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
                 pass.set_scissor_rect(x, y, size, size);
             };
+            let depth_pass = |encoder: &mut wgpu::CommandEncoder, label, view| {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                })
+                .forget_lifetime()
+            };
+            let draw_masked = |pass: &mut wgpu::RenderPass<'_>, instances: &mut InstanceList, casters: &[&Caster<'_>], frustum: &Frustum| {
+                let mut current_texture = None;
+                for batch in batches(instances, visible(casters.iter().copied(), frustum)) {
+                    if current_texture != Some(batch.key) {
+                        let Some((_, texture_bg)) = self.masked_textures.get(&batch.key).or(self.masked_textures.get(&0)) else {
+                            continue;
+                        };
+                        pass.set_bind_group(2, texture_bg, &[]);
+                        current_texture = Some(batch.key);
+                    }
+                    pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
+                }
+            };
 
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow_local_pages"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            for (i, &(page, _, offset, face)) in pages.iter().enumerate() {
+            // Still casters into the static atlas.
+            let mut pass = depth_pass(encoder, "shadow_local_static", static_view);
+            for (i, &(page, _, offset, face)) in pages[..static_count].iter().enumerate() {
                 viewport(&mut pass, page);
                 pass.set_pipeline(clear_depth);
                 pass.draw(0..3, 0..1);
@@ -624,17 +759,35 @@ impl ShadowPass {
                 pass.set_pipeline(masked_pipeline);
                 pass.set_bind_group(0, bind_group, &[offset]);
                 pass.set_bind_group(1, instance_bg, &[]);
-                let mut current_texture = None;
-                for batch in batches(&mut self.instances, visible(face_masked.iter().copied(), &frusta[i])) {
-                    if current_texture != Some(batch.key) {
-                        let Some((_, texture_bg)) = self.masked_textures.get(&batch.key).or(self.masked_textures.get(&0)) else {
-                            continue;
-                        };
-                        pass.set_bind_group(2, texture_bg, &[]);
-                        current_texture = Some(batch.key);
-                    }
-                    pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
+                draw_masked(&mut pass, &mut self.instances, face_masked, &frusta[i]);
+            }
+            drop(pass);
+
+            // The live atlas: each page's static map, then the moving casters over it.
+            let mut pass = depth_pass(encoder, "shadow_local_pages", depth_view);
+            for (i, &(page, _, offset, _)) in pages.iter().enumerate() {
+                viewport(&mut pass, page);
+                pass.set_pipeline(restore_pipeline);
+                pass.set_bind_group(0, restore_bg, &[]);
+                pass.draw(0..3, 0..1);
+                if opaque_moving.is_empty() && masked_moving.is_empty() {
+                    continue;
                 }
+                pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
+                pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
+                if let Some(overlay_culled_bg) = &overlay_culled_bg {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, bind_group, &[offset]);
+                    pass.set_bind_group(1, overlay_culled_bg, &[]);
+                    overlay_culler.draw(&mut pass, i);
+                }
+                if masked_moving.is_empty() {
+                    continue;
+                }
+                pass.set_pipeline(masked_pipeline);
+                pass.set_bind_group(0, bind_group, &[offset]);
+                pass.set_bind_group(1, overlay_bg, &[]);
+                draw_masked(&mut pass, &mut self.overlay_instances, &masked_moving, &frusta[i]);
             }
             drop(pass);
 
@@ -648,7 +801,7 @@ impl ShadowPass {
                 })],
                 ..Default::default()
             });
-            for &(page, vp, offset, _) in &pages {
+            for &(page, vp, offset, _) in &pages[..static_count] {
                 tint_viewport(&mut pass, page);
                 pass.set_pipeline(clear_tint);
                 pass.draw(0..3, 0..1);
@@ -669,7 +822,8 @@ impl ShadowPass {
                 }
             }
         }
-        for &(page, ..) in &pages {
+        self.overlay_instances.finish(queue);
+        for &(page, ..) in &pages[..static_count] {
             self.virtual_shadows.rendered(page, self.frame);
         }
 
@@ -679,6 +833,17 @@ impl ShadowPass {
             table_buf.write_at(queue, offset, bytemuck::cast_slice(&self.virtual_shadows.table()[range]));
         }
     }
+}
+
+/// `boxes` merged by the `MOVED_MERGE_CELL` their centre falls in, so each light projects tens of
+/// boxes, not the hundreds of meshes (curtain joints, pedestrians' parts) that changed.
+fn merge_by_cell(boxes: Vec<Aabb>) -> Vec<Aabb> {
+    let mut merged: HashMap<[i32; 3], Aabb> = HashMap::new();
+    for b in boxes.into_iter().filter(|b| !b.is_empty()) {
+        let c = (b.min + b.max) * (0.5 / MOVED_MERGE_CELL);
+        merged.entry([c.x.floor() as i32, c.y.floor() as i32, c.z.floor() as i32]).and_modify(|m| *m = m.union(&b)).or_insert(b);
+    }
+    merged.into_values().collect()
 }
 
 /// Adds to `dirty` the cells of `slot`'s faces that `moved` (world boxes of meshes that moved)
@@ -892,6 +1057,7 @@ impl PassDesc for ShadowPass {
             self.shadow_params_id,
             self.cascade_vp_id,
             self.local_map_id,
+            self.local_static_map_id,
             self.local_params_id,
             self.local_vp_id,
             self.glass_tint_id,
@@ -907,7 +1073,8 @@ impl Pass for ShadowPass {
     }
 
     fn draw_counts(&self) -> Option<crate::profiler::DrawCounts> {
-        Some(self.instances.counts())
+        let (all, overlay) = (self.instances.counts(), self.overlay_instances.counts());
+        Some(crate::profiler::DrawCounts { draws: all.draws + overlay.draws, instances: all.instances + overlay.instances })
     }
 
     fn execute(
@@ -1155,6 +1322,57 @@ impl Pass for ShadowPass {
             self.bgl = Some(bgl);
             self.instance_layout = Some(instance_layout);
             self.culler = Some(PageCuller::new(device));
+            self.overlay_culler = Some(PageCuller::new(device));
+
+            let restore_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shadow_restore"),
+                source: wgpu::ShaderSource::Wgsl(RESTORE_SHADER.into()),
+            });
+            let restore_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("shadow_restore"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                    },
+                    count: None,
+                }],
+            });
+            let restore = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow_restore"),
+                layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("shadow_restore"),
+                    bind_group_layouts: &[Some(&restore_layout)],
+                    immediate_size: 0,
+                })),
+                vertex: wgpu::VertexState {
+                    module: &restore_module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &restore_module,
+                    entry_point: Some("fs_main"),
+                    targets: &[],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.restore_pipeline = Some((restore, restore_layout));
             self.pipeline = Some(pipeline);
         }
 

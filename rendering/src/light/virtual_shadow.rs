@@ -5,7 +5,7 @@
 //! lookup can always fall back to it. This module is the CPU side: page indexing, the physical
 //! pool (least recently requested pages are evicted first) and the page table the shader reads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ultraviolet::{Mat4, Vec3, Vec4};
 
@@ -235,9 +235,38 @@ impl VirtualShadows {
     /// `slot * 6 + face`: `DIRTY_GRID`² cells, row-major, v down) to render again. Until they do,
     /// the page table keeps their old map.
     pub fn invalidate(&mut self, dirty: &HashMap<u32, DirtyCells>) {
-        for p in &mut self.pages {
-            let Some(owner) = p.owner else { continue };
-            let Some(cells) = dirty.get(&(owner / PAGES_PER_FACE)) else { continue };
+        for page in self.pages_under(dirty).collect::<Vec<_>>() {
+            self.pages[page as usize].rendered = false;
+        }
+    }
+
+    /// Resident pages with a map in the page table (current or awaiting a re-render) that overlap a
+    /// set cell of `dirty`, as `invalidate` reads it.
+    pub fn mapped_under(&self, dirty: &HashMap<u32, DirtyCells>) -> Vec<(PageKey, u16)> {
+        self.pages_under(dirty)
+            .filter_map(|page| self.pages[page as usize].owner.map(|owner| (PageKey::from_index(owner), page)))
+            .filter(|(key, _)| self.table[key.index() as usize] != 0)
+            .collect()
+    }
+
+    /// Whether `page` was asked for by a request mask applied at `frame` or later.
+    pub fn requested_since(&self, page: u16, frame: u64) -> bool {
+        self.pages[page as usize].last_requested >= frame
+    }
+
+    /// `pages` that hold a map, with their keys.
+    pub fn mapped_pages(&self, pages: &HashSet<u16>) -> Vec<(PageKey, u16)> {
+        pages
+            .iter()
+            .filter_map(|&page| self.pages[page as usize].owner.map(|owner| (PageKey::from_index(owner), page)))
+            .filter(|(key, _)| self.table[key.index() as usize] != 0)
+            .collect()
+    }
+
+    fn pages_under<'a>(&'a self, dirty: &'a HashMap<u32, DirtyCells>) -> impl Iterator<Item = u16> + 'a {
+        self.pages.iter().enumerate().filter_map(move |(page, p)| {
+            let owner = p.owner?;
+            let cells = dirty.get(&(owner / PAGES_PER_FACE))?;
             let key = PageKey::from_index(owner);
             let (lo, hi) = if key.mip <= DIRTY_MIP {
                 let shift = DIRTY_MIP - key.mip;
@@ -246,10 +275,8 @@ impl VirtualShadows {
                 let shift = key.mip - DIRTY_MIP;
                 ((key.x << shift, key.y << shift), (((key.x + 1) << shift) - 1, ((key.y + 1) << shift) - 1))
             };
-            if (lo.1..=hi.1).any(|y| (lo.0..=hi.0).any(|x| cells[(y * DIRTY_GRID + x) as usize])) {
-                p.rendered = false;
-            }
-        }
+            (lo.1..=hi.1).any(|y| (lo.0..=hi.0).any(|x| cells[(y * DIRTY_GRID + x) as usize])).then_some(page as u16)
+        })
     }
 
     /// Applies a page request mask (a bit per table entry): requested resident pages are marked
@@ -556,6 +583,22 @@ mod tests {
         assert!(pending.contains(&under) && pending.contains(&PageKey::whole(1).index()));
         assert!(!pending.contains(&beside) && !pending.contains(&other_face));
         assert_ne!(v.table()[under as usize], 0, "keeps its old map until it renders");
+    }
+
+    #[test]
+    fn mapped_under_lists_only_pages_with_a_map() {
+        let mut v = VirtualShadows::default();
+        v.reset_slot(0, [true; 6], 1);
+        let mapped = PageKey { face: 1, mip: 0, x: 9, y: 13 }.index();
+        v.request(&mask(&[mapped]), 2, &[0; MAX_SHADOWED_LIGHTS]);
+        render_all(&mut v);
+        let unmapped = PageKey { face: 1, mip: 0, x: 10, y: 13 }.index();
+        v.request(&mask(&[mapped, unmapped]), 3, &[0; MAX_SHADOWED_LIGHTS]);
+        let mut cells = [false; (DIRTY_GRID * DIRTY_GRID) as usize];
+        cells[(3 * DIRTY_GRID + 2) as usize] = true;
+        let pages: Vec<u32> = v.mapped_under(&HashMap::from([(1, cells)])).iter().map(|(k, _)| k.index()).collect();
+        assert!(pages.contains(&mapped) && pages.contains(&PageKey::whole(1).index()));
+        assert!(!pages.contains(&unmapped), "a page without a map has nothing to restore");
     }
 
     #[test]
