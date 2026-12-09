@@ -10,7 +10,8 @@ use engine_core::world::World;
 use ui::UiLayer;
 
 use crate::arena::texture_pool::AliasingReport;
-use crate::debug_flags::{GBufferView, RenderDebugFlags};
+use crate::debug_flags::{GBufferView, QualityTier, RenderDebugFlags};
+use crate::light::{MAX_AREA_LIGHTS, MAX_SHADOWED_LIGHTS, SHADOW_MASK_LAYERS};
 use crate::profiler::FrameStats;
 
 const LABEL_WIDTH: f32 = 64.0;
@@ -204,7 +205,35 @@ fn memory(ui: &mut egui::Ui, stats: &FrameStats) {
 }
 
 /// Toggles for each part of the lighting, the G-buffer view, and debug visualisations.
+/// The numeric settings a `QualityTier` sets, for tweaking the current one.
+pub fn performance_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    ui.add(egui::Slider::new(&mut flags.render_scale, 50..=100).suffix(" %").text("Render scale"))
+        .on_hover_text("Renders at this share of the output resolution and upscales it.");
+    ui.add(egui::Slider::new(&mut flags.max_shadowed_lights, 0..=MAX_SHADOWED_LIGHTS).text("Shadowed lights"))
+        .on_hover_text("Local lights that cast shadows, most important first.");
+    ui.add(egui::Slider::new(&mut flags.shadow_mask_lights, 0..=SHADOW_MASK_LAYERS).text("Soft-shadow lights"))
+        .on_hover_text("Shadowed lights with soft (PCSS) and contact shadows; the rest get cheaper filtering.");
+    ui.add(egui::Slider::new(&mut flags.shadow_page_budget, 0..=64).text("Shadow pages / frame"))
+        .on_hover_text("Local shadow map pages rendered per frame. Fewer leave detail missing longer after things move.");
+    ui.add(egui::Slider::new(&mut flags.max_emissive_lights, 0..=MAX_AREA_LIGHTS).text("Emissive lights"))
+        .on_hover_text("Flat emissive meshes (signs, screens) that light the scene as area lights, brightest first.");
+}
+
+/// Picks a `QualityTier`, applying its knobs; the toggles below can still change them after.
+pub fn quality_combo(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    egui::ComboBox::from_label("Quality").selected_text(flags.quality.label()).show_ui(ui, |ui| {
+        for tier in QualityTier::ALL {
+            if ui.selectable_label(flags.quality == tier, tier.label()).clicked() {
+                flags.set_quality(tier);
+            }
+        }
+    });
+}
+
 pub fn layer_toggles(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
+    quality_combo(ui, flags);
+    performance_controls(ui, flags);
+    ui.separator();
     ui.checkbox(&mut flags.albedo, "Albedo");
     ui.checkbox(&mut flags.indirect, "Indirect (GI)");
     ui.checkbox(&mut flags.direct, "Direct lights");
@@ -252,6 +281,9 @@ pub fn gi_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
         ui.end_row();
         ui.label("Update interval").on_hover_text("Frames between probe updates. Each update adds a bounce and blends in new rays, so fewer frames converge faster but run the probe passes (~5 ms on a GTX 970) on more frames. Shimmer stays the same; for less, raise the hysteresis.");
         ui.add(egui::Slider::new(&mut flags.ddgi_update_interval, 1..=8).suffix(" frames"));
+        ui.end_row();
+        ui.label("Rays per probe").on_hover_text("Rays each probe traces per update. Fewer cost less but make indirect light noisier.");
+        ui.add(egui::Slider::new(&mut flags.ddgi_rays_per_probe, 32..=128));
         ui.end_row();
         ui.label("Normal bias").on_hover_text("How far shading points move along their normal before sampling the probes, against leaks through walls.");
         ui.add(egui::Slider::new(&mut flags.ddgi_normal_bias, 0.0..=1.0).suffix(" m"));

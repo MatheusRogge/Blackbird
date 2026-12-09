@@ -11,7 +11,7 @@ mod view_settings;
 use std::sync::{Arc, RwLock};
 
 use engine_core::world::World;
-use engine::rendering::debug_flags::RenderDebugFlags;
+use engine::rendering::debug_flags::{QualityPreset, QualityPresets, QualityTier, RenderDebugFlags};
 use engine::rendering::debug_layer;
 use engine::ui::UiLayer;
 
@@ -47,6 +47,7 @@ impl UiLayer for EditorUiLayer {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(engine::ui::SCENE_VIEWPORT_ID), viewport));
         gizmo::draw(ctx, &mut state, world, viewport);
         draw_gi_window(ctx, &mut state, &self.debug_flags);
+        draw_quality_window(ctx, &mut state, &self.debug_flags);
         build::draw_log_window(ctx, &mut state);
         draw_camera_hints(ctx);
         draw_prompt(ctx, &mut state);
@@ -154,6 +155,73 @@ fn draw_gi_window(ctx: &egui::Context, state: &mut crate::state::EditorState, de
         });
     });
     state.show_gi_panel = open;
+}
+
+/// View ▸ Quality Presets: what each tier sets, saved in `project.json` (builds use the selected
+/// tier). Clicking a tier's name selects it; edits to the selected tier apply at once.
+fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorState, debug_flags: &RwLock<RenderDebugFlags>) {
+    type Toggle = fn(&mut QualityPreset) -> &mut bool;
+    type Count = fn(&mut QualityPreset) -> &mut u32;
+    const TOGGLES: [(&str, Toggle); 7] = [
+        ("Screen-space reflections", |p| &mut p.ssr),
+        ("Ray-traced reflections", |p| &mut p.traced_reflections),
+        ("Reflection probe", |p| &mut p.reflection_probe),
+        ("Ambient occlusion", |p| &mut p.ambient_occlusion),
+        ("Contact shadows", |p| &mut p.contact_shadows),
+        ("Half-resolution shadows", |p| &mut p.shadow_mask),
+        ("Temporal AA", |p| &mut p.taa),
+    ];
+    const COUNTS: [(&str, Count, u32, u32); 7] = [
+        ("Render scale (%)", |p| &mut p.render_scale, 50, 100),
+        ("Shadowed lights", |p| &mut p.max_shadowed_lights, 0, 32),
+        ("Lights with soft shadows", |p| &mut p.shadow_mask_lights, 0, 4),
+        ("Shadow pages per frame", |p| &mut p.shadow_page_budget, 0, 64),
+        ("Emissive mesh lights", |p| &mut p.max_emissive_lights, 0, 32),
+        ("GI rays per probe", |p| &mut p.ddgi_rays_per_probe, 32, 128),
+        ("GI update interval (frames)", |p| &mut p.ddgi_update_interval, 1, 8),
+    ];
+
+    let mut open = state.show_quality_panel;
+    egui::Window::new("Quality Presets").open(&mut open).resizable(false).show(ctx, |ui| {
+        let mut flags = debug_flags.write().expect("debug_flags poisoned");
+        let selected = *flags.presets.get(flags.quality);
+        egui::Grid::new("quality_presets").num_columns(5).striped(true).show(ui, |ui| {
+            ui.label("");
+            for tier in QualityTier::ALL {
+                let name = egui::RichText::new(tier.label()).strong();
+                if ui.selectable_label(flags.quality == tier, name).on_hover_text("Use this tier").clicked() {
+                    flags.set_quality(tier);
+                }
+            }
+            ui.end_row();
+            for (label, field) in TOGGLES {
+                ui.label(label);
+                for tier in QualityTier::ALL {
+                    ui.checkbox(field(flags.presets.get_mut(tier)), "").on_hover_text(format!("{label} ({})", tier.label()));
+                }
+                ui.end_row();
+            }
+            for (label, field, min, max) in COUNTS {
+                ui.label(label);
+                for tier in QualityTier::ALL {
+                    ui.add(egui::DragValue::new(field(flags.presets.get_mut(tier))).range(min..=max));
+                }
+                ui.end_row();
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Reset to defaults").clicked() {
+                flags.presets = QualityPresets::default();
+            }
+            ui.label(egui::RichText::new("Saved with the project; builds use the selected tier.").small().weak());
+        });
+        if *flags.presets.get(flags.quality) != selected {
+            let tier = flags.quality;
+            flags.set_quality(tier);
+        }
+    });
+    state.show_quality_panel = open;
 }
 
 fn draw_camera_hints(ctx: &egui::Context) {

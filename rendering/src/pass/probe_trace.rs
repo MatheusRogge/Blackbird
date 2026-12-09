@@ -441,7 +441,7 @@ impl Pass for ProbeTracePass {
         });
         compute_pass.set_pipeline(pipeline);
         compute_pass.set_bind_group(0, bg, &[]);
-        compute_pass.dispatch_workgroups(RAYS_PER_PROBE / WORKGROUP_SIZE, PROBE_COUNT.div_ceil(slice.interval), 1);
+        compute_pass.dispatch_workgroups(slice.rays.div_ceil(WORKGROUP_SIZE), PROBE_COUNT.div_ceil(slice.interval), 1);
         self.update_slice.lock().expect("update_slice poisoned").traced = true;
     }
 }

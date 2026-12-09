@@ -79,15 +79,15 @@ pub struct ShadowedLights {
 }
 
 impl ShadowedLights {
-    /// Masks the first `SHADOW_MASK_LAYERS` of `slots` (most important first).
-    pub fn new(count: u32, slots: impl IntoIterator<Item = u32>) -> Self {
+    /// Masks the first `mask_lights` (at most `SHADOW_MASK_LAYERS`) of `slots` (most important first).
+    pub fn new(count: u32, slots: impl IntoIterator<Item = u32>, mask_lights: usize) -> Self {
         let mut lights = Self {
             count,
             _pad: [0; 3],
             mask_slots: [SHADOW_SLOT_NONE; SHADOW_MASK_LAYERS],
             layer: [[SHADOW_SLOT_NONE; 4]; MAX_SHADOWED_LIGHTS / 4],
         };
-        for (layer, slot) in slots.into_iter().take(SHADOW_MASK_LAYERS).enumerate() {
+        for (layer, slot) in slots.into_iter().take(mask_lights.min(SHADOW_MASK_LAYERS)).enumerate() {
             lights.mask_slots[layer] = slot;
             lights.layer[slot as usize / 4][slot as usize % 4] = layer as u32;
         }
@@ -97,7 +97,7 @@ impl ShadowedLights {
 
 impl Default for ShadowedLights {
     fn default() -> Self {
-        Self::new(0, [])
+        Self::new(0, [], 0)
     }
 }
 

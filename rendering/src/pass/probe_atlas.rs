@@ -89,6 +89,8 @@ pub struct ProbeAtlasOutputs {
 pub struct ProbeSlice {
     pub phase: u32,
     pub interval: u32,
+    /// Rays per probe this frame (`RenderDebugFlags::ddgi_rays_per_probe`), also in `ProbeGridParams`.
+    pub rays: u32,
     /// Set by `probe_trace` when it traced the slice this frame, which `probe_update` needs.
     pub traced: bool,
 }
@@ -139,7 +141,7 @@ impl ProbeAtlasPass {
         });
 
         let current_atlas = Arc::new(AtomicUsize::new(0));
-        let update_slice = Arc::new(Mutex::new(ProbeSlice { phase: 0, interval: 1, traced: false }));
+        let update_slice = Arc::new(Mutex::new(ProbeSlice { phase: 0, interval: 1, rays: RAYS_PER_PROBE, traced: false }));
         let outputs = ProbeAtlasOutputs {
             irradiance_atlas_ids,
             visibility_atlas_ids,
@@ -208,9 +210,10 @@ impl Pass for ProbeAtlasPass {
         );
         let (indirect_intensity, bounce) = (flags.ddgi_indirect_intensity, flags.ddgi_bounce);
         let interval = flags.ddgi_update_interval.max(1);
+        let rays = flags.ddgi_rays_per_probe.clamp(1, RAYS_PER_PROBE);
         drop(flags);
         let phase = self.frame % interval;
-        *self.update_slice.lock().expect("update_slice poisoned") = ProbeSlice { phase, interval, traced: false };
+        *self.update_slice.lock().expect("update_slice poisoned") = ProbeSlice { phase, interval, rays, traced: false };
         self.frame = (phase + 1) % interval;
 
         let max_ray_distance = {
@@ -260,7 +263,7 @@ impl Pass for ProbeAtlasPass {
             grid_origin,
             max_ray_distance,
             probe_spacing,
-            rays_per_probe: 128,
+            rays_per_probe: rays,
             irradiance_texel_size: IRRADIANCE_TEXEL_SIZE,
             visibility_texel_size: VISIBILITY_TEXEL_SIZE,
             hysteresis,

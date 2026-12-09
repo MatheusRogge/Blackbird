@@ -1,17 +1,22 @@
-//! Keeps the View menu and GI settings in `EditorState` (saved in `project.json`) in step with the
+//! Keeps the quality tier, View menu and GI settings in `EditorState` (saved in `project.json`) in step with the
 //! renderer's debug flags, which the View menu, the GI window and the F1 overlay all edit.
 
 use engine::rendering::debug_flags::RenderDebugFlags;
 
-use crate::state::{EditorState, GiSettings, ViewSettings};
+use crate::state::{EditorState, GiSettings, QualitySettings, ViewSettings};
 
-/// Pushes freshly loaded project settings into the flags once, then mirrors the flags back into
-/// the state every frame.
+/// Pushes freshly loaded project settings into the flags once (the tier first, so the saved toggles
+/// and GI settings it covers win), then mirrors the flags back into the state every frame.
 pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
     if std::mem::take(&mut state.apply_view_settings) {
+        flags.presets = state.quality.presets.clone();
+        flags.set_quality(state.quality.tier);
         apply(&state.view_settings, &state.gi_settings, flags);
         state.timeline.show = state.view_settings.animation;
         return;
+    }
+    if state.quality.tier != flags.quality || state.quality.presets != flags.presets {
+        state.quality = QualitySettings { tier: flags.quality, presets: flags.presets.clone() };
     }
     let view = &mut state.view_settings;
     view.grid = flags.show_grid;
@@ -53,3 +58,4 @@ fn apply(view: &ViewSettings, gi: &GiSettings, flags: &mut RenderDebugFlags) {
     flags.ddgi_bounce = gi.bounce;
     flags.ddgi_update_interval = gi.update_interval;
 }
+

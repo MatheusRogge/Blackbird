@@ -1,0 +1,157 @@
+//! Rendering quality presets: a named tier per hardware target, each a set of setting values a
+//! project can tune (saved in `project.json`) and the renderer applies
+//! (`rendering::debug_flags::RenderDebugFlags::set_quality`).
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(rename_all = "lowercase"))]
+pub enum QualityTier {
+    Low,
+    Medium,
+    High,
+    #[default]
+    Ultra,
+}
+
+impl QualityTier {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    /// The tier whose label is `name`, ignoring case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(name))
+    }
+}
+
+/// The value of every setting a tier controls. Fields missing from a saved preset take Ultra's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(default))]
+pub struct QualityPreset {
+    pub ssr: bool,
+    pub traced_reflections: bool,
+    pub reflection_probe: bool,
+    pub ambient_occlusion: bool,
+    pub contact_shadows: bool,
+    /// Half-resolution shadow mask for the most important local lights.
+    pub shadow_mask: bool,
+    pub taa: bool,
+    /// Shadowed lights that get the mask's PCSS and contact shadows (0–4).
+    pub shadow_mask_lights: u32,
+    /// Local shadow pages rendered per frame beyond the pinned coarse ones (0–64).
+    pub shadow_page_budget: u32,
+    /// Frames between DDGI probe updates.
+    pub ddgi_update_interval: u32,
+    /// Share of the output resolution the scene renders at, in percent (50–100); `present`
+    /// upscales the rest.
+    pub render_scale: u32,
+    /// Rays each DDGI probe traces per update (1–128).
+    pub ddgi_rays_per_probe: u32,
+    /// Local lights that cast shadows at all, most important first (0–32).
+    pub max_shadowed_lights: u32,
+    /// Flat emissive meshes turned into area lights, brightest first (0–32).
+    pub max_emissive_lights: u32,
+}
+
+impl QualityPreset {
+    /// The built-in values for `tier`: Low targets 1080p at 60 fps on a GTX 970, Ultra is everything
+    /// at full.
+    pub fn defaults(tier: QualityTier) -> Self {
+        let (detail, shadow_mask_lights, shadow_page_budget, ddgi_update_interval) = match tier {
+            QualityTier::Low => (false, 1, 16, 4),
+            QualityTier::Medium => (true, 2, 32, 3),
+            QualityTier::High => (true, 3, 48, 2),
+            QualityTier::Ultra => (true, 4, 64, 2),
+        };
+        let (render_scale, ddgi_rays_per_probe, max_shadowed_lights, max_emissive_lights) = match tier {
+            QualityTier::Low => (75, 64, 12, 16),
+            QualityTier::Medium => (90, 96, 20, 24),
+            QualityTier::High | QualityTier::Ultra => (100, 128, 32, 32),
+        };
+        Self {
+            ssr: true,
+            traced_reflections: detail,
+            reflection_probe: true,
+            ambient_occlusion: true,
+            contact_shadows: detail,
+            shadow_mask: true,
+            taa: true,
+            shadow_mask_lights,
+            shadow_page_budget,
+            ddgi_update_interval,
+            render_scale,
+            ddgi_rays_per_probe,
+            max_shadowed_lights,
+            max_emissive_lights,
+        }
+    }
+}
+
+impl Default for QualityPreset {
+    fn default() -> Self {
+        Self::defaults(QualityTier::Ultra)
+    }
+}
+
+/// One preset per tier. Tiers missing from a saved set take their built-in values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(default))]
+pub struct QualityPresets {
+    pub low: QualityPreset,
+    pub medium: QualityPreset,
+    pub high: QualityPreset,
+    pub ultra: QualityPreset,
+}
+
+impl Default for QualityPresets {
+    fn default() -> Self {
+        Self {
+            low: QualityPreset::defaults(QualityTier::Low),
+            medium: QualityPreset::defaults(QualityTier::Medium),
+            high: QualityPreset::defaults(QualityTier::High),
+            ultra: QualityPreset::defaults(QualityTier::Ultra),
+        }
+    }
+}
+
+impl QualityPresets {
+    pub fn get(&self, tier: QualityTier) -> &QualityPreset {
+        match tier {
+            QualityTier::Low => &self.low,
+            QualityTier::Medium => &self.medium,
+            QualityTier::High => &self.high,
+            QualityTier::Ultra => &self.ultra,
+        }
+    }
+
+    pub fn get_mut(&mut self, tier: QualityTier) -> &mut QualityPreset {
+        match tier {
+            QualityTier::Low => &mut self.low,
+            QualityTier::Medium => &mut self.medium,
+            QualityTier::High => &mut self.high,
+            QualityTier::Ultra => &mut self.ultra,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiers_parse_by_label() {
+        for tier in QualityTier::ALL {
+            assert_eq!(QualityTier::from_name(&tier.label().to_uppercase()), Some(tier));
+        }
+        assert_eq!(QualityTier::from_name("epic"), None);
+    }
+}

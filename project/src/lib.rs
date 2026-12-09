@@ -97,6 +97,17 @@ impl Default for ViewSettings {
     }
 }
 
+pub use engine_core::quality::{QualityPreset, QualityPresets, QualityTier};
+
+/// The tier the project runs at and what each tier sets, tuned per project in the editor and
+/// applied by the editor and the player alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QualitySettings {
+    pub tier: QualityTier,
+    pub presets: QualityPresets,
+}
+
 /// DDGI probe settings, used by the editor and the player alike.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -148,6 +159,8 @@ pub struct Project {
     pub view: ViewSettings,
     #[serde(default)]
     pub gi: GiSettings,
+    #[serde(default)]
+    pub quality: QualitySettings,
 }
 
 impl Project {
@@ -164,6 +177,7 @@ impl Project {
             build: BuildSettings::default(),
             view: ViewSettings::default(),
             gi: GiSettings::default(),
+            quality: QualitySettings::default(),
         };
         project.save(dir)?;
         Ok(project)
@@ -253,6 +267,7 @@ mod tests {
         let project = Project::parse(br#"{"name": "old", "version": "0.1.0", "default_scene": null}"#).unwrap();
         assert_eq!(project.view, ViewSettings::default());
         assert_eq!(project.gi, GiSettings::default());
+        assert_eq!(project.quality, QualitySettings::default());
     }
 
     #[test]
@@ -261,7 +276,10 @@ mod tests {
         project.view.grid = false;
         project.view.gizmos = false;
         project.gi.probe_spacing = 2.5;
+        project.quality.tier = QualityTier::Low;
+        project.quality.presets.low.shadow_page_budget = 8;
         let json = serde_json::to_vec(&project).unwrap();
+        assert!(String::from_utf8_lossy(&json).contains(r#""tier":"low""#));
         assert_eq!(Project::parse(&json).unwrap(), project);
     }
 
@@ -276,5 +294,15 @@ mod tests {
         assert_eq!(Project::load(&dir).unwrap().name, "renamed");
         assert!(!dir.join(MANIFEST_FILE).with_added_extension("tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn partial_presets_fill_in_the_built_in_values() {
+        let json = br#"{"name": "p", "version": "0.1.0", "default_scene": null,
+            "quality": {"tier": "medium", "presets": {"low": {"shadow_page_budget": 4}}}}"#;
+        let quality = Project::parse(json).unwrap().quality;
+        assert_eq!(quality.tier, QualityTier::Medium);
+        assert_eq!(quality.presets.low.shadow_page_budget, 4);
+        assert_eq!(quality.presets.medium, QualityPreset::defaults(QualityTier::Medium));
     }
 }

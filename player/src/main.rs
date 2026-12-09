@@ -117,7 +117,7 @@ fn run(exe_dir: PathBuf, #[cfg(feature = "dev")] log_history: engine::logging::L
     let project = Project::parse(&project_json)?;
     let scene = project.default_scene.clone().context("the project has no default scene")?;
 
-    let render_graph = RenderGraphPBRBuilder::new().with_debug_flags(Arc::new(RwLock::new(gi_flags(&project.gi))));
+    let render_graph = RenderGraphPBRBuilder::new().with_debug_flags(Arc::new(RwLock::new(render_flags(&project))));
 
     #[cfg(feature = "dev")]
     let dev = dev_tools::DevState::shared(&project, source.describe(), manifest.as_ref().map(AssetManifest::len));
@@ -148,9 +148,11 @@ fn run(exe_dir: PathBuf, #[cfg(feature = "dev")] log_history: engine::logging::L
     Ok(())
 }
 
-/// Render flags lighting the scene with the GI settings it was tuned with in the editor.
-fn gi_flags(gi: &project::GiSettings) -> RenderDebugFlags {
-    RenderDebugFlags {
+/// Render flags lighting the scene with the GI settings it was tuned with in the editor, at the
+/// project's quality tier and presets (the tier picks the probe update interval).
+fn render_flags(project: &Project) -> RenderDebugFlags {
+    let gi = &project.gi;
+    let mut flags = RenderDebugFlags {
         ddgi_hysteresis: gi.hysteresis,
         ddgi_normal_bias: gi.normal_bias,
         ddgi_view_bias: gi.view_bias,
@@ -158,7 +160,9 @@ fn gi_flags(gi: &project::GiSettings) -> RenderDebugFlags {
         ddgi_grid_anchor: gi.grid_anchor,
         ddgi_indirect_intensity: gi.indirect_intensity,
         ddgi_bounce: gi.bounce,
-        ddgi_update_interval: gi.update_interval,
         ..RenderDebugFlags::default()
-    }
+    };
+    flags.presets = project.quality.presets.clone();
+    flags.set_quality(project.quality.tier);
+    flags
 }

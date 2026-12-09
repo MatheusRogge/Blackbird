@@ -1,4 +1,5 @@
 use bytemuck::{Pod, Zeroable};
+pub use engine_core::quality::{QualityPreset, QualityPresets, QualityTier};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -82,6 +83,10 @@ impl GBufferView {
 }
 
 pub struct RenderDebugFlags {
+    /// The tier last applied by `set_quality`. The settings it set can be changed afterwards.
+    pub quality: QualityTier,
+    /// What each tier sets (the project's, in the editor and the player).
+    pub presets: QualityPresets,
     pub albedo:   bool,
     pub indirect: bool,
     pub direct:   bool,
@@ -110,6 +115,18 @@ pub struct RenderDebugFlags {
     pub shadow_mask: bool,
     /// Temporal anti-aliasing (`taa`) and the camera jitter it resolves.
     pub taa: bool,
+    /// How many of the most important shadowed lights get the shadow mask's PCSS and contact
+    /// shadows (up to `light::SHADOW_MASK_LAYERS`); the rest get four bilinear taps.
+    pub shadow_mask_lights: usize,
+    /// Local shadow pages rendered per frame beyond the pinned coarse ones (`shadow`, up to its
+    /// `LOCAL_PAGE_BUDGET`). Fewer leaves detail missing longer after a light or mesh moves.
+    pub shadow_page_budget: usize,
+    /// Local lights that cast shadows at all (`light_upload`, up to `light::MAX_SHADOWED_LIGHTS`).
+    pub max_shadowed_lights: usize,
+    /// Flat emissive meshes `light_upload` turns into area lights (up to the free area light slots).
+    pub max_emissive_lights: usize,
+    /// Share of the output the graph renders at, in percent (`Renderer`; `present` upscales).
+    pub render_scale: u32,
     pub view:     GBufferView,
 
     pub show_bvh:        bool,
@@ -132,11 +149,15 @@ pub struct RenderDebugFlags {
     /// up one bounce per update, so fewer frames between them converge faster, at their cost on
     /// every update frame.
     pub ddgi_update_interval: u32,
+    /// Rays each probe traces per update (`probe_trace`, up to `probe_atlas::RAYS_PER_PROBE`).
+    pub ddgi_rays_per_probe: u32,
 }
 
 impl Default for RenderDebugFlags {
     fn default() -> Self {
         Self {
+            quality: QualityTier::Ultra,
+            presets: QualityPresets::default(),
             albedo:   true,
             indirect: true,
             direct:   true,
@@ -152,6 +173,11 @@ impl Default for RenderDebugFlags {
             contact_shadows: true,
             taa: true,
             shadow_mask: true,
+            shadow_mask_lights: 4,
+            shadow_page_budget: 64,
+            max_shadowed_lights: 32,
+            max_emissive_lights: 32,
+            render_scale: 100,
             view:     GBufferView::Lit,
 
             show_bvh:        false,
@@ -168,11 +194,33 @@ impl Default for RenderDebugFlags {
             ddgi_indirect_intensity: 1.0,
             ddgi_bounce: 1.0,
             ddgi_update_interval: 2,
+            ddgi_rays_per_probe: 128,
         }
     }
 }
 
 impl RenderDebugFlags {
+    /// Applies `presets`' values for `tier`; settings no preset holds (debug views, GI tuning but
+    /// its update interval) stay as they are.
+    pub fn set_quality(&mut self, tier: QualityTier) {
+        let p = *self.presets.get(tier);
+        self.quality = tier;
+        self.ssr = p.ssr;
+        self.traced_reflections = p.traced_reflections;
+        self.reflection_probe = p.reflection_probe;
+        self.ambient_occlusion = p.ambient_occlusion;
+        self.contact_shadows = p.contact_shadows;
+        self.shadow_mask = p.shadow_mask;
+        self.taa = p.taa;
+        self.shadow_mask_lights = p.shadow_mask_lights as usize;
+        self.shadow_page_budget = p.shadow_page_budget as usize;
+        self.ddgi_update_interval = p.ddgi_update_interval;
+        self.render_scale = p.render_scale;
+        self.ddgi_rays_per_probe = p.ddgi_rays_per_probe;
+        self.max_shadowed_lights = p.max_shadowed_lights as usize;
+        self.max_emissive_lights = p.max_emissive_lights as usize;
+    }
+
     pub fn to_gpu(&self) -> DebugFlagsGpu {
         DebugFlagsGpu {
             disable_albedo:   !self.albedo as u32,
@@ -188,5 +236,43 @@ impl RenderDebugFlags {
             disable_traced_reflections: !self.traced_reflections as u32,
             _pad: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn knobs(f: &RenderDebugFlags) -> QualityPreset {
+        QualityPreset {
+            ssr: f.ssr,
+            traced_reflections: f.traced_reflections,
+            reflection_probe: f.reflection_probe,
+            ambient_occlusion: f.ambient_occlusion,
+            contact_shadows: f.contact_shadows,
+            shadow_mask: f.shadow_mask,
+            taa: f.taa,
+            shadow_mask_lights: f.shadow_mask_lights as u32,
+            shadow_page_budget: f.shadow_page_budget as u32,
+            ddgi_update_interval: f.ddgi_update_interval,
+            render_scale: f.render_scale,
+            ddgi_rays_per_probe: f.ddgi_rays_per_probe,
+            max_shadowed_lights: f.max_shadowed_lights as u32,
+            max_emissive_lights: f.max_emissive_lights as u32,
+        }
+    }
+
+    #[test]
+    fn default_flags_are_the_ultra_preset() {
+        assert_eq!(knobs(&RenderDebugFlags::default()), QualityPreset::defaults(QualityTier::Ultra));
+    }
+
+    #[test]
+    fn set_quality_applies_the_edited_preset() {
+        let mut flags = RenderDebugFlags::default();
+        flags.presets.low.shadow_page_budget = 7;
+        flags.set_quality(QualityTier::Low);
+        assert_eq!(knobs(&flags), flags.presets.low);
+        assert_eq!(flags.quality, QualityTier::Low);
     }
 }

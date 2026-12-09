@@ -312,12 +312,15 @@ impl Renderer {
                 [x, y, w.min(size.0 - x).max(1), h.min(size.1 - y).max(1)]
             })
             .unwrap_or([0, 0, size.0, size.1]);
-        if self.scene_size != (w, h) {
-            self.scene_size = (w, h);
-            self.graph.on_resize(w, h);
+        let scale = self.graph.debug_flags.read().expect("debug_flags poisoned").render_scale.clamp(25, 100) as f32 / 100.0;
+        let scaled = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+        let render_size = (scaled(w), scaled(h));
+        if self.scene_size != render_size {
+            self.scene_size = render_size;
+            self.graph.on_resize(render_size.0, render_size.1);
         }
 
-        let cmd = self.graph.execute(&self.device, &self.queue, self.surface_id, &view, (w, h), (x, y), world);
+        let cmd = self.graph.execute(&self.device, &self.queue, self.surface_id, &view, render_size, [x, y, w, h], world);
 
         if let Some(overlay) = overlay {
             let linear_fmt = self.config.format.remove_srgb_suffix();

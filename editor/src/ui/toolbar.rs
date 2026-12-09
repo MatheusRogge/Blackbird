@@ -2,7 +2,7 @@ use std::sync::RwLock;
 
 use egui::Ui;
 use engine::rendering::camera::Camera;
-use engine::rendering::debug_flags::{GBufferView, RenderDebugFlags};
+use engine::rendering::debug_flags::{GBufferView, QualityTier, RenderDebugFlags};
 use engine_core::world::World;
 
 use crate::state::{CameraSettings, EditorState};
@@ -173,6 +173,18 @@ fn draw_view_menu(ui: &mut Ui, state: &mut EditorState, debug_flags: &RwLock<Ren
         state.show_gi_panel.toggle();
         ui.close();
     }
+    ui.menu_button(format!("Quality: {}", flags.quality.label()), |ui| {
+        for tier in QualityTier::ALL {
+            if ui.add(egui::Button::selectable(flags.quality == tier, tier.label())).clicked() {
+                flags.set_quality(tier);
+            }
+        }
+        ui.separator();
+        if ui.button("Edit Presets…").clicked() {
+            state.show_quality_panel = true;
+            ui.close();
+        }
+    });
     ui.separator();
     if ui.add(egui::Button::selectable(flags.reflections, "Reflections")).clicked() {
         flags.reflections.toggle();

@@ -256,14 +256,14 @@ impl Pass for LightUploadPass {
             .take(MAX_AREA_LIGHTS)
             .map(|l| AreaLight { ..*l })
             .collect();
-        let (emissive_lights, shadows) = {
+        let (emissive_lights, shadows, mask_lights, max_shadowed, max_emissive) = {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
-            (flags.emissive_lights, flags.shadows)
+            (flags.emissive_lights, flags.shadows, flags.shadow_mask_lights, flags.max_shadowed_lights, flags.max_emissive_lights)
         };
         let scene_areas = areas.len();
         let mut emitters = HashSet::new();
         if emissive_lights {
-            let free = MAX_AREA_LIGHTS - areas.len();
+            let free = (MAX_AREA_LIGHTS - areas.len()).min(max_emissive);
             for (key, light) in self.emissive_lights(world).into_iter().take(free) {
                 emitters.insert(key);
                 areas.push(light);
@@ -361,9 +361,7 @@ impl Pass for LightUploadPass {
             .filter(|c| c.score > 0.0)
             .collect();
         candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-        if !shadows {
-            candidates.clear();
-        }
+        candidates.truncate(if shadows { max_shadowed } else { 0 });
 
         let slots = self.shadow_slots.update(&candidates);
         let mut count = 0;
@@ -381,7 +379,7 @@ impl Pass for LightUploadPass {
             ranked.push((caster.rank, slot_id));
         }
         ranked.sort_unstable();
-        let shadowed = ShadowedLights::new(count, ranked.into_iter().map(|(_, slot)| slot));
+        let shadowed = ShadowedLights::new(count, ranked.into_iter().map(|(_, slot)| slot), mask_lights);
         *self.shadow_casters.lock().expect("shadow_casters poisoned") = slots;
 
         let sky_lights: Vec<GpuSkyLight> = world

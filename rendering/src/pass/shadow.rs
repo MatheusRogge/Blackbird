@@ -1,5 +1,8 @@
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+};
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::{
@@ -12,6 +15,7 @@ use crate::{
     arena::{Batch, GeometryArena, InstanceList, MeshDraw},
     bounds::{Aabb, Frustum},
     camera::Camera,
+    debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     light::{
         MAX_SHADOWED_LIGHTS, ShadowCaster, SharedShadowCasters, SkyLight,
@@ -101,7 +105,8 @@ pub struct LocalShadowFace {
 /// Side of the cells (metres) moved meshes' boxes are merged by before lights test them.
 const MOVED_MERGE_CELL: f32 = 1.0;
 
-/// Pages rendered per frame besides the pinned coarse ones, which always render.
+/// The most pages rendered per frame besides the pinned coarse ones, which always render
+/// (`RenderDebugFlags::shadow_page_budget` picks how many).
 const LOCAL_PAGE_BUDGET: usize = 64;
 /// Page views (`ShadowView`) one frame can render: every pinned page of every slot plus the budget.
 const LOCAL_VIEWS: usize = LOCAL_SHADOW_FACES + LOCAL_PAGE_BUDGET;
@@ -272,6 +277,7 @@ pub struct ShadowPass {
     virtual_shadows: VirtualShadows,
     /// The latest page requests from `pass::shadow_pages`, taken once applied.
     page_requests: SharedPageRequests,
+    debug_flags: Arc<RwLock<RenderDebugFlags>>,
     local_bind_group: Option<wgpu::BindGroup>,
     /// Unculled, depth-biased variants of the two pipelines: cube faces see both sides of walls.
     local_pipeline: Option<wgpu::RenderPipeline>,
@@ -390,6 +396,7 @@ impl ShadowPass {
                 local_pages_id,
                 virtual_shadows: VirtualShadows::default(),
                 page_requests,
+                debug_flags: graph.debug_flags_arc(),
                 local_bind_group: None,
                 local_pipeline: None,
                 local_masked_pipeline: None,
@@ -533,7 +540,8 @@ impl ShadowPass {
         }
         params_buf.write(queue, bytemuck::bytes_of(&self.local_params));
 
-        let mut jobs = self.virtual_shadows.pending(LOCAL_PAGE_BUDGET);
+        let budget = self.debug_flags.read().expect("debug_flags poisoned").shadow_page_budget;
+        let mut jobs = self.virtual_shadows.pending(budget.min(LOCAL_PAGE_BUDGET));
         jobs.truncate(LOCAL_VIEWS);
         // (physical page, view-projection, uniform offset, face) of every page to render this frame.
         let mut pages: Vec<(u16, Mat4, u32, u32)> = Vec::with_capacity(jobs.len());

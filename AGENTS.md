@@ -34,7 +34,7 @@ threading ◄── assets ◄──┐       │            │
                   engine (features pull in assets/gltf/rendering/pbr/ui)
                         ▲
           sandbox, player, build_tool ◄── editor
-                (project is shared by editor, player, build_tool)
+                (project is shared by editor, player, build_tool; it depends on core for the quality presets)
 ```
 
 `player/build.rs` depends on `assets` with `default-features = false` (no zstd) only to parse the manifest and generate code.

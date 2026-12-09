@@ -11,3 +11,7 @@ workspace = true
 downcast-rs = "2.0.2"
 slotmap = { workspace = true }
 ultraviolet = { workspace = true }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+serde = ["dep:serde"]

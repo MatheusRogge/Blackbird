@@ -8,6 +8,7 @@
 //!   --eye x,y,z          camera position (default: the scene's main camera)
 //!   --target x,y,z       point the camera looks at
 //!   --exposure E         linear exposure override
+//!   --quality T          low|medium|high|ultra (default ultra): applies the tier's knobs where it appears, so options after it override them
 //!   --no-specular --no-reflections --no-ssr --no-reflection-probe --no-emissive-lights --no-indirect --no-direct --no-shadows --no-particles
 //!   --no-ao --no-contact-shadows --no-shadow-mask --no-traced-reflections
 //!   --view lit|albedo|normal|material|emissive|ao|indirect|ssr|reflections|reflection-sources|shadows|shadow-detail
@@ -16,6 +17,9 @@
 //!   --gi-spacing X       DDGI probe spacing in metres (default 5)
 //!   --gi-hysteresis X    share of a probe's history kept per update (default 0.97)
 //!   --gi-interval N      frames between probe updates (default 2)
+//!   --gi-rays N          rays per probe per update, up to 128 (default 128)
+//!   --render-scale P     render at P % of --size and upscale (default 100)
+//!   --shadowed-lights N  local lights that cast shadows, up to 32 (default 32)
 //!   --point x,y,z,I[,r]  add a white point light of I candela (range 10), source radius r (default 0)
 //!   --reloads N          unload and reload the scene N times first, like an editor hot reload
 //!   --burst N            every particle emitter bursts N particles on the second frame
@@ -35,7 +39,7 @@ use engine::assets::{AssetManager, DirectorySource};
 use engine::gltf::objects::{self, ObjectKind, PLAYER_EYE_HEIGHT};
 use engine::gltf::{GLTFAsset, GltfScene, lights};
 use engine::rendering::camera::Camera;
-use engine::rendering::debug_flags::{GBufferView, RenderDebugFlags};
+use engine::rendering::debug_flags::{GBufferView, QualityTier, RenderDebugFlags};
 use engine::pbr::RenderGraphPBRBuilder;
 use engine::rendering::renderer::Renderer;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
@@ -135,6 +139,10 @@ fn parse_args() -> Result<Options> {
                 let source_radius = rest.first().map_or(Ok(0.0), |r| r.parse())?;
                 options.points.push((parse_vec3(&format!("{x},{y},{z}"))?, intensity.parse()?, source_radius));
             }
+            "--quality" => {
+                let name = value()?;
+                flags.set_quality(QualityTier::from_name(&name).with_context(|| format!("unknown quality {name}: low, medium, high or ultra"))?);
+            }
             "--no-specular" => flags.specular = false,
             "--no-reflections" => flags.reflections = false,
             "--no-ssr" => flags.ssr = false,
@@ -154,6 +162,9 @@ fn parse_args() -> Result<Options> {
             "--gi-spacing" => flags.ddgi_probe_spacing = value()?.parse()?,
             "--gi-hysteresis" => flags.ddgi_hysteresis = value()?.parse()?,
             "--gi-interval" => flags.ddgi_update_interval = value()?.parse()?,
+            "--gi-rays" => flags.ddgi_rays_per_probe = value()?.parse()?,
+            "--render-scale" => flags.render_scale = value()?.parse()?,
+            "--shadowed-lights" => flags.max_shadowed_lights = value()?.parse()?,
             "--view" => {
                 flags.view = match value()?.as_str() {
                     "lit" => GBufferView::Lit,
