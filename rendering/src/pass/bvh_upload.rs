@@ -17,7 +17,7 @@ use crate::{
     bvh::{self, BvhInfo, BvhInstance, BvhNode, GpuTriangle, LEAF_FLAG, MAX_BVH_INSTANCES, MAX_BVH_NODES, MAX_BVH_TRIS, TLAS_NODES, pack_emissive},
     graph::{NodeId, RenderGraph},
     light::emissive::SharedEmissiveLights,
-    mesh::{Mesh, Vertex},
+    mesh::{Mesh, SkinWeights, Vertex},
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     texture::TextureAsset,
@@ -88,10 +88,30 @@ struct Own {
 
 /// The pose a skinned mesh's BLAS was last refit to.
 struct Pose {
-    /// Each BLAS triangle's vertex indices, in BLAS order.
-    corners: Vec<[u32; 3]>,
+    /// The BLAS's id on the `bvh_skin` thread, new for every build.
+    id: u64,
     joints: Vec<Mat4>,
     refit_frame: u64,
+    /// A refit was sent to the `bvh_skin` thread and hasn't come back.
+    in_flight: bool,
+}
+
+/// Work for the `bvh_skin` thread, which skins and refits skinned meshes' BLASes off the render
+/// thread (by `Pose::id`).
+enum SkinJob {
+    /// A new BLAS: its tree and each triangle's vertex indices, in BLAS order.
+    Register { id: u64, corners: Vec<[u32; 3]>, nodes: Vec<BvhNode> },
+    Forget(u64),
+    Pose { id: u64, key: EntityKey, vertices: Arc<[Vertex]>, weights: Arc<[SkinWeights]>, joints: Vec<Mat4> },
+}
+
+/// A BLAS refit to `joints`: each triangle's corners in BLAS order, and its nodes.
+struct SkinResult {
+    id: u64,
+    key: EntityKey,
+    corners: Vec<[[f32; 3]; 3]>,
+    nodes: Vec<BvhNode>,
+    joints: Vec<Mat4>,
 }
 
 struct Tracked {
@@ -168,6 +188,10 @@ pub struct BvhUploadPass {
     texture_means: TextureMeans,
     emissive_lights: SharedEmissiveLights,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
+    skin_jobs: Sender<SkinJob>,
+    /// In a mutex only because passes must be `Sync`, like `builds`.
+    skin_results: Mutex<Receiver<SkinResult>>,
+    next_skin_id: u64,
 }
 
 fn pack_unorm4x8(v: [f32; 4]) -> u32 {
@@ -197,6 +221,7 @@ impl BvhUploadPass {
         });
 
         let (requests, builds) = spawn_builder();
+        let (skin_jobs, skin_results) = spawn_skinner();
         let node_count = Arc::new(AtomicU32::new(0));
         let ready = Arc::new(AtomicBool::new(false));
         let outputs = BvhOutputs { nodes_id, tris_id, info_id, instances_id, node_count: Arc::clone(&node_count), ready: Arc::clone(&ready) };
@@ -221,6 +246,9 @@ impl BvhUploadPass {
                 texture_means: HashMap::new(),
                 emissive_lights,
                 debug_flags: graph.debug_flags_arc(),
+                skin_jobs,
+                skin_results: Mutex::new(skin_results),
+                next_skin_id: 0,
             },
             outputs,
         )
@@ -302,6 +330,11 @@ impl Pass for BvhUploadPass {
             }
         }
         if self.tracked.len() > handles.len() {
+            for tracked in self.tracked.values().filter(|t| t.seen != frame) {
+                if let Some(pose) = tracked.own.as_ref().and_then(|o| o.pose.as_ref()) {
+                    let _ = self.skin_jobs.send(SkinJob::Forget(pose.id));
+                }
+            }
             self.tracked.retain(|_, t| t.seen == frame);
             self.still_changed = true;
             let textures: HashSet<u64> = handles
@@ -355,20 +388,28 @@ impl Pass for BvhUploadPass {
             if in_static {
                 tracked.own = None;
             } else if !tracked.own.as_ref().is_some_and(|o| same_geometry(&o.geometry, mesh)) {
+                if let Some(pose) = tracked.own.as_ref().and_then(|o| o.pose.as_ref()) {
+                    let _ = self.skin_jobs.send(SkinJob::Forget(pose.id));
+                }
                 let (blas, pose) = match &mesh.skin {
                     Some(skin) => {
-                        let positions = skinned_positions(mesh);
+                        let positions = skinned_positions(&mesh.vertices, Some((&skin.weights, &skin.joint_matrices)));
                         let (triangles, corners) = mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, Space::Posed(&positions));
                         let built = bvh::build(triangles);
                         let corners = built.order.iter().map(|&i| corners[i as usize]).collect();
-                        (Blas::new(built), Some(Pose { corners, joints: skin.joint_matrices.clone(), refit_frame: frame }))
+                        let id = self.next_skin_id;
+                        self.next_skin_id += 1;
+                        if self.skin_jobs.send(SkinJob::Register { id, corners, nodes: built.nodes.clone() }).is_err() {
+                            log::error!("bvh_upload: the bvh_skin thread is gone");
+                        }
+                        (Blas::new(built), Some(Pose { id, joints: skin.joint_matrices.clone(), refit_frame: frame, in_flight: false }))
                     }
                     None => (Blas::new(bvh::build(mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, Space::Local).0)), None),
                 };
                 tracked.own = Some(Own { geometry: geometry_of(mesh), emissive: tracked.emissive, blas, pose });
             }
         }
-        self.refit_skins(queue, nodes_buf, tris_buf, world, &handles);
+        self.refit_skins(queue, nodes_buf, tris_buf, &handles);
 
         self.place(queue, nodes_buf, tris_buf);
         // A new static BLAS carries the emissives of when it was requested.
@@ -397,41 +438,60 @@ impl BvhUploadPass {
         self.static_blas.iter_mut().map(|s| &mut s.blas).chain(self.tracked.values_mut().filter_map(|t| t.own.as_mut().map(|o| &mut o.blas)))
     }
 
-    /// Re-poses skinned meshes whose joints moved, least recently refit first, up to
-    /// `RenderDebugFlags::skin_refit_triangles` (at least one mesh unless it is 0): their triangles
-    /// are skinned on the CPU as `skinning.wgsl` does and the BLAS refit to them, written in place
-    /// if it is placed. GI and traced reflections tolerate a pose a few frames old. Osaka's 248
-    /// skinned meshes at 50 000 triangles a frame: 1.2 ms skinning, 0.55 refit, 1.3 upload (release).
-    fn refit_skins(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>, world: &World, handles: &[engine_core::world::EntityHandle<'_, Mesh>]) {
-        let mut posed: Vec<(u64, EntityKey)> = handles
+    /// Applies the refits the `bvh_skin` thread finished, writing each BLAS in place if it is placed,
+    /// then sends it the skinned meshes whose joints moved, least recently refit first, up to
+    /// `RenderDebugFlags::skin_refit_triangles` (at least one mesh unless it is 0), one refit in
+    /// flight per mesh. The thread skins them as `skinning.wgsl` does and refits their BLAS, so a
+    /// pose reaches traces a frame later; GI and traced reflections tolerate that. Osaka's 248
+    /// skinned meshes at 50 000 triangles a frame (release): skinning and refit (~1.8 ms) run on
+    /// the thread; the render thread keeps applying results to the CPU copies (0.5 ms) and the
+    /// upload (1.3 ms, ~3.7 MB through `write_buffer`), which only the budget reduces.
+    fn refit_skins(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>, handles: &[engine_core::world::EntityHandle<'_, Mesh>]) {
+        let results: Vec<SkinResult> = self.skin_results.lock().expect("bvh skin results poisoned").try_iter().collect();
+        for result in results {
+            let Some(own) = self.tracked.get_mut(&result.key).and_then(|t| t.own.as_mut()) else { continue };
+            let Some(pose) = own.pose.as_mut().filter(|p| p.id == result.id) else { continue };
+            for (triangle, corners) in own.blas.triangles.iter_mut().zip(&result.corners) {
+                [triangle.v0, triangle.v1, triangle.v2] = *corners;
+            }
+            own.blas.nodes = result.nodes;
+            own.blas.bounds = root_bounds(&own.blas.nodes);
+            pose.joints = result.joints;
+            pose.refit_frame = self.frame;
+            pose.in_flight = false;
+            own.blas.write(queue, nodes, tris);
+        }
+
+        let mut posed: Vec<(u64, usize)> = handles
             .iter()
-            .filter_map(|h| {
+            .enumerate()
+            .filter_map(|(index, h)| {
                 let skin = h.entity.skin.as_ref()?;
                 let pose = self.tracked.get(&h.id)?.own.as_ref()?.pose.as_ref()?;
-                (pose.joints != skin.joint_matrices).then_some((pose.refit_frame, h.id))
+                (!pose.in_flight && pose.joints != skin.joint_matrices).then_some((pose.refit_frame, index))
             })
             .collect();
         posed.sort_unstable_by_key(|&(refit_frame, _)| refit_frame);
         let limit = self.debug_flags.read().expect("debug_flags poisoned").skin_refit_triangles;
         let mut budget = limit;
-        for (_, key) in posed {
-            let (Some(mesh), Some(own)) = (world.get_entity::<Mesh>(key), self.tracked.get_mut(&key).and_then(|t| t.own.as_mut())) else {
+        for (_, index) in posed {
+            let handle = &handles[index];
+            let (Some(skin), Some(own)) = (&handle.entity.skin, self.tracked.get_mut(&handle.id).and_then(|t| t.own.as_mut())) else {
                 continue;
             };
-            let (Some(skin), Some(pose)) = (&mesh.skin, own.pose.as_mut()) else { continue };
+            let Some(pose) = own.pose.as_mut() else { continue };
             if own.blas.triangles.len() > budget && (budget < limit || limit == 0) {
                 break;
             }
             budget = budget.saturating_sub(own.blas.triangles.len());
-            let positions = skinned_positions(mesh);
-            for (triangle, corners) in own.blas.triangles.iter_mut().zip(&pose.corners) {
-                [triangle.v0, triangle.v1, triangle.v2] = corners.map(|i| positions[i as usize]);
-            }
-            bvh::refit_blas(&mut own.blas.nodes, &own.blas.triangles);
-            own.blas.bounds = root_bounds(&own.blas.nodes);
-            pose.joints.clone_from(&skin.joint_matrices);
-            pose.refit_frame = self.frame;
-            own.blas.write(queue, nodes, tris);
+            let job = SkinJob::Pose {
+                id: pose.id,
+                key: handle.id,
+                vertices: Arc::clone(&handle.entity.vertices),
+                weights: Arc::clone(&skin.weights),
+                joints: skin.joint_matrices.clone(),
+            };
+            pose.in_flight = self.skin_jobs.send(job).is_ok();
         }
     }
 
@@ -550,6 +610,39 @@ impl BvhUploadPass {
         self.ready.store(!ordered.is_empty(), Ordering::Relaxed);
         self.tlas = Some((tree, state));
     }
+}
+
+/// The `bvh_skin` thread: keeps each skinned BLAS's tree and triangle corners, and refits it to the
+/// poses it is sent.
+fn spawn_skinner() -> (Sender<SkinJob>, Receiver<SkinResult>) {
+    let (job_tx, job_rx) = mpsc::channel::<SkinJob>();
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("bvh_skin".into())
+        .spawn(move || {
+            let mut blases: HashMap<u64, (Vec<[u32; 3]>, Vec<BvhNode>)> = HashMap::new();
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    SkinJob::Register { id, corners, nodes } => {
+                        blases.insert(id, (corners, nodes));
+                    }
+                    SkinJob::Forget(id) => {
+                        blases.remove(&id);
+                    }
+                    SkinJob::Pose { id, key, vertices, weights, joints } => {
+                        let Some((corner_indices, nodes)) = blases.get_mut(&id) else { continue };
+                        let positions = skinned_positions(&vertices, Some((&weights, &joints)));
+                        let corners: Vec<[[f32; 3]; 3]> = corner_indices.iter().map(|c| c.map(|i| positions[i as usize])).collect();
+                        bvh::refit_blas(nodes, &corners);
+                        if result_tx.send(SkinResult { id, key, corners, nodes: nodes.clone(), joints }).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn the bvh_skin thread");
+    (job_tx, result_rx)
 }
 
 /// The `bvh_build` thread: builds the static BLAS of the latest request, skipping older ones.
@@ -673,17 +766,17 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
     (triangles, corners)
 }
 
-/// The mesh's vertex positions as `skinning.wgsl` poses them: each blended from its joints'
-/// matrices by its weights (a joint the skin doesn't supply stays at its bind pose). A skin without
-/// a weight per vertex isn't applied, as in the geometry arena.
-fn skinned_positions(mesh: &Mesh) -> Vec<[f32; 3]> {
-    let Some(skin) = mesh.skin.as_ref().filter(|s| s.weights.len() == mesh.vertices.len()) else {
-        return mesh.vertices.iter().map(|v| v.position).collect();
+/// `vertices` as `skinning.wgsl` poses them with `skin` (weights, joint matrices): each blended
+/// from its joints' matrices by its weights (a joint the skin doesn't supply stays at its bind
+/// pose). A skin without a weight per vertex isn't applied, as in the geometry arena.
+fn skinned_positions(vertices: &[Vertex], skin: Option<(&[SkinWeights], &[Mat4])>) -> Vec<[f32; 3]> {
+    let Some((weights, joints)) = skin.filter(|(w, _)| w.len() == vertices.len()) else {
+        return vertices.iter().map(|v| v.position).collect();
     };
-    let joint = |j: u32| skin.joint_matrices.get(j as usize).copied().unwrap_or_else(Mat4::identity);
-    mesh.vertices
+    let joint = |j: u32| joints.get(j as usize).copied().unwrap_or_else(Mat4::identity);
+    vertices
         .iter()
-        .zip(skin.weights.iter())
+        .zip(weights.iter())
         .map(|(v, w)| {
             let p = Vec4::new(v.position[0], v.position[1], v.position[2], 1.0);
             let blended = (0..4).filter(|&k| w.weights[k] != 0.0).fold(Vec4::zero(), |sum, k| sum + joint(w.joints[k]) * p * w.weights[k]);
@@ -708,7 +801,7 @@ fn emissive_of(key: EntityKey, mesh: &Mesh, emitters: &HashSet<EntityKey>, textu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::{Skin, SkinWeights};
+    use crate::mesh::Skin;
 
     #[test]
     fn skinned_positions_blend_joints_like_the_shader() {
@@ -726,6 +819,7 @@ mod tests {
             }),
             ..Mesh::default()
         };
-        assert_eq!(skinned_positions(&mesh), [[1.0, 1.0, 2.0], [2.0, 0.0, 0.0]]);
+        let skin = mesh.skin.as_ref().unwrap();
+        assert_eq!(skinned_positions(&mesh.vertices, Some((&skin.weights, &skin.joint_matrices))), [[1.0, 1.0, 2.0], [2.0, 0.0, 0.0]]);
     }
 }

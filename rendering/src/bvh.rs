@@ -174,7 +174,8 @@ mod tests {
         for (i, t) in built.triangles.iter_mut().enumerate() {
             *t = tri(i as f32 * 0.3, (i % 7) as f32 * 2.0, (i % 11) as f32);
         }
-        refit_blas(&mut built.nodes, &built.triangles);
+        let corners: Vec<_> = built.triangles.iter().map(|t| [t.v0, t.v1, t.v2]).collect();
+        refit_blas(&mut built.nodes, &corners);
         let prims: Vec<_> = built.triangles.iter().map(|t| (triangle_box(t), t.v0)).collect();
         let slots = Tree { nodes: built.nodes, order: (0..prims.len() as u32).collect() };
         check(&slots, &prims, LEAF_SIZE);
@@ -246,11 +247,14 @@ pub fn refit(tree: &mut Tree, boxes: &[Box3]) {
     refit_nodes(&mut tree.nodes, |first, count| order[first..first + count].iter().map(|&p| boxes[p as usize]).fold(EMPTY, union));
 }
 
-/// Refits a BLAS (`BvhBuild::nodes`) to its `triangles`, moved in place (same order, e.g. a skinned
-/// mesh's new pose). Refits keep the tree built for the old positions, so traversal slows as the
-/// shape drifts from it.
-pub fn refit_blas(nodes: &mut [BvhNode], triangles: &[GpuTriangle]) {
-    refit_nodes(nodes, |first, count| triangles[first..first + count].iter().map(triangle_box).fold(EMPTY, union));
+/// Refits a BLAS (`BvhBuild::nodes`) to its triangles' corners, moved in place (same order, e.g. a
+/// skinned mesh's new pose). Refits keep the tree built for the old positions, so traversal slows
+/// as the shape drifts from it.
+pub fn refit_blas(nodes: &mut [BvhNode], corners: &[[[f32; 3]; 3]]) {
+    let corner_box = |c: &[[f32; 3]; 3]| -> Box3 {
+        (std::array::from_fn(|k| c[0][k].min(c[1][k]).min(c[2][k])), std::array::from_fn(|k| c[0][k].max(c[1][k]).max(c[2][k])))
+    };
+    refit_nodes(nodes, |first, count| corners[first..first + count].iter().map(corner_box).fold(EMPTY, union));
 }
 
 /// Parents come before their children, so one pass from the end reaches each child before its
