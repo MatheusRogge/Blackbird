@@ -1,3 +1,6 @@
+#import camera
+#import local_shadows
+
 // Page requests for local light virtual shadow maps (rendering::pass::shadow_pages): every fourth
 // visible pixel on each axis asks, for each shadowed light in range, for the page of its face at
 // the mip whose texel matches the pixel's footprint, and the two coarser mips above it (the PCSS
@@ -17,27 +20,6 @@ const KERNEL_TEXELS: f32 = 16.0;
 const PIXEL_STEP: u32 = 4u;
 // Requested mips: the footprint's and this many coarser ones.
 const EXTRA_MIPS: u32 = 2u;
-
-// Mirrors the prefix of rendering::pass::camera::CameraUniform.
-struct CameraUniform {
-    view_proj:     mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    inv_view:      mat4x4<f32>,
-    depth_params:  vec4<f32>,
-}
-
-// Mirrors rendering::pass::shadow::LocalShadowFace / LocalShadowParams.
-struct LocalShadowFace {
-    view_proj: mat4x4<f32>,
-    info:      vec4<u32>,
-    light:     vec4<f32>,
-    shape:     vec4<f32>,
-}
-
-struct LocalShadowParams {
-    lod:   vec4<f32>,
-    faces: array<LocalShadowFace, 192>,
-}
 
 @group(0) @binding(0) var t_depth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> camera: CameraUniform;

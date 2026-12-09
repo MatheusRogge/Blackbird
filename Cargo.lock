@@ -2003,6 +2003,7 @@ dependencies = [
 name = "pbr"
 version = "0.1.0"
 dependencies = [
+ "naga",
  "rendering",
 ]
 

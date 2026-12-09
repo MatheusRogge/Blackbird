@@ -1,3 +1,6 @@
+#import camera
+#import particles
+
 // Particle simulation (rendering::pass::particle_sim), entirely on the GPU. Each emitter owns a
 // range of slots and a free list of the expired ones in it. Every frame:
 //   cs_simulate (one thread per slot): moves and ages live particles, settles colliding ones, pushes
@@ -7,54 +10,12 @@
 // The draw list and its count (the `particles` pass's indirect draw arguments) only hold live
 // particles. `lighting.wgsl` draws them (vs_particle / fs_particle).
 
-// Mirrors rendering::pass::particle_sim::MAX_EMITTERS.
-const MAX_EMITTERS: u32 = 16u;
 // Mirrors the FLAG_* constants in rendering::pass::particle_sim.
 const FLAG_PREWARM: u32 = 1u;
 const FLAG_SETTLE: u32 = 8u;
-// Particle::flags.
-const PARTICLE_RESTING: u32 = 1u;
 // How far behind the depth buffer a particle may get in one step and still count as hitting the
 // surface rather than having been hidden behind it.
 const COLLISION_THICKNESS: f32 = 0.1;
-
-struct Particle {
-    pos:   vec3<f32>,
-    age:   f32,
-    // Diameter in meters.
-    size:  f32,
-    life:  f32,
-    // Per-particle random in [0, 1): speed variation.
-    rand:  f32,
-    flags: u32,
-}
-
-// Mirrors rendering::pass::particle_sim::GpuEmitter.
-struct GpuEmitter {
-    transform: mat4x4<f32>,
-    // Box half extents (xyz) or sphere radius (x); w: 0 box, 1 sphere.
-    extent:   vec4<f32>,
-    // Box shear (xz per unit y) in xy; z: spawn rate.
-    shear:    vec4<f32>,
-    // World-space velocity; w: turbulence speed.
-    velocity: vec4<f32>,
-    color:    vec4<f32>,
-    // Size min / max, lifetime min / max.
-    ranges:   vec4<f32>,
-    // First slot, slot count, first spawn thread, spawns this frame.
-    slots:    vec4<u32>,
-    // Step (s), time (s), 0, 0.
-    step:     vec4<f32>,
-    // Seed, flags, spawn generation, 0.
-    info:     vec4<u32>,
-}
-
-struct ParticleParams {
-    // Emitters, slots in use, spawns this frame, 0.
-    counts:   vec4<u32>,
-    screen:   vec4<f32>,
-    emitters: array<GpuEmitter, MAX_EMITTERS>,
-}
 
 // Mirrors rendering::pass::particle_sim::ParticleState. `draw` is a `draw_indirect` argument
 // block: 6 vertices × `instance_count` live particles.
@@ -69,14 +30,6 @@ struct ParticleState {
     draw: DrawArgs,
     // Entries in each emitter's free list (its part of `free_slots`, starting at its first slot).
     free_count: array<atomic<i32>, MAX_EMITTERS>,
-}
-
-struct CameraUniform {
-    view_proj:     mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    inv_view:      mat4x4<f32>,
-    // near, far
-    depth_params:  vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;

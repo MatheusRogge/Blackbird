@@ -1,3 +1,6 @@
+#import debug_flags
+#import math
+
 // Adds reflections to the lit image: SSR where it hit, blurred by roughness, else the probe fallback.
 
 @group(0) @binding(0) var t_lit:               texture_2d<f32>;
@@ -12,21 +15,6 @@
 @group(0) @binding(4) var t_depth:             texture_depth_2d;
 // The `ssr` pass's own output (screen-space hits only), for the debug views.
 @group(0) @binding(5) var t_ssr_raw:           texture_2d<f32>;
-
-// Mirrors rendering::debug_flags::DebugFlagsGpu; only `view` is read here.
-struct DebugFlags {
-    disable_albedo:   u32,
-    disable_indirect: u32,
-    disable_direct:   u32,
-    disable_shadows:  u32,
-    view:             u32,
-    disable_specular: u32,
-    disable_reflections: u32,
-    disable_ssr:      u32,
-    disable_contact_shadows: u32,
-    disable_shadow_mask: u32,
-    disable_traced_reflections: u32,
-}
 
 @group(0) @binding(6) var<uniform> debug: DebugFlags;
 @group(0) @binding(7) var s_linear:            sampler;
@@ -53,10 +41,6 @@ struct VertexOutput {
 fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
     let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
     return VertexOutput(vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0));
-}
-
-fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
 }
 
 fn load_depth(p: vec2<i32>) -> f32 {

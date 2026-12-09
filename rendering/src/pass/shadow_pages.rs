@@ -69,7 +69,7 @@ impl ShadowPagesPass {
     fn create_gpu(device: &wgpu::Device) -> Gpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow_pages"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::expand(SHADER).expect("shadow_pages imports").into()),
         });
         let compute = wgpu::ShaderStages::COMPUTE;
         let uniform = |binding| wgpu::BindGroupLayoutEntry {

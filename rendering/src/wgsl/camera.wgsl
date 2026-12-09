@@ -1,0 +1,17 @@
+// Mirrors rendering::pass::camera::CameraUniform. Every matrix includes this frame's TAA jitter.
+struct CameraUniform {
+    view_proj:      mat4x4<f32>,
+    inv_view_proj:  mat4x4<f32>,
+    inv_view:       mat4x4<f32>,
+    // near, far, frame index (mod 1024), 0
+    depth_params:   vec4<f32>,
+    // Last frame's view_proj, for reprojecting history.
+    prev_view_proj: mat4x4<f32>,
+    // Subpixel jitter in NDC: this frame's in xy, last frame's in zw.
+    jitter:         vec4<f32>,
+}
+
+fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {
+    let ndc = h.xy / h.w;
+    return vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * dims;
+}

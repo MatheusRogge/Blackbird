@@ -9,3 +9,6 @@ workspace = true
 
 [dependencies]
 rendering = { path = "../rendering/" }
+
+[dev-dependencies]
+naga = { version = "30.0.1", features = ["wgsl-in"] }

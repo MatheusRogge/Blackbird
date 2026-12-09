@@ -1,40 +1,11 @@
-struct ClusterParams {
-    tile_w: f32,
-    tile_h: f32,
-    z_near: f32,
-    z_far: f32,
-    log_ratio_recip: f32,
-    num_point_lights: u32,
-    inv_proj_00: f32,
-    inv_proj_11: f32,
-    screen_w: f32,
-    screen_h: f32,
-    debug_mode: u32,
-    num_sky_lights: u32,
-}
-
-// Scalar padding: a trailing vec3 would be 16-aligned and break the 48-byte Rust layout.
-struct GpuPointLight {
-    position_vs: vec3<f32>,
-    radius: f32,
-    color: vec3<f32>,
-    intensity: f32,
-    source_radius: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-}
+#import lights
 
 @group(0) @binding(0) var<uniform> params: ClusterParams;
 @group(0) @binding(1) var<storage, read> point_lights: array<GpuPointLight>;
 @group(0) @binding(2) var<storage, read_write> light_grid: array<u32>;
 @group(0) @binding(3) var<storage, read_write> light_indices: array<u32>;
 
-const CLUSTER_X: u32 = 16u;
-const CLUSTER_Y: u32 = 9u;
-const CLUSTER_Z: u32 = 24u;
 const TOTAL_CLUSTERS: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z; // 3456
-const MAX_LIGHTS_PER_CLUSTER: u32 = 128u;
 
 fn sphere_aabb_intersect(
     center: vec3<f32>,

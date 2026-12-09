@@ -1,3 +1,7 @@
+#import camera
+#import math
+#import ssr
+
 // Temporal accumulation for SSR (rendering::pass::ssr_temporal). The ray start is jittered per frame
 // in ssr.wgsl; this blends each frame into a reprojected history, so the jitter averages out
 // instead of showing as noise. A reflection moves with the reflected point's mirror image, which
@@ -18,20 +22,10 @@
 // World distance from the surface to the SSR hit, 0 without one. Written by ssr.wgsl.
 @group(0) @binding(6) var t_ray_length:      texture_2d<f32>;
 
-struct CameraUniform {
-    view_proj:      mat4x4<f32>,
-    inv_view_proj:  mat4x4<f32>,
-    inv_view:       mat4x4<f32>,
-    depth_params:   vec4<f32>,
-    prev_view_proj: mat4x4<f32>,
-}
-
 // Share of the current frame in the result: about 10 frames of history.
 const CURRENT_WEIGHT: f32 = 0.1;
 // Width of the clip box in standard deviations of the 3×3 neighbourhood.
 const CLIP_SIGMA: f32 = 1.25;
-// Mirrors SSR_MAX_ROUGHNESS (lighting.wgsl): rougher pixels' traces are quarter resolution.
-const SSR_MAX_ROUGHNESS: f32 = 0.4;
 
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
@@ -133,8 +127,4 @@ fn finite_or_zero(v: vec4<f32>) -> vec4<f32> {
 
 fn load_ssr(p: vec2<i32>) -> vec4<f32> {
     return finite_or_zero(textureLoad(t_ssr, p, 0));
-}
-
-fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }

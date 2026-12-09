@@ -1,37 +1,10 @@
-struct BvhNode {
-    aabb_min:             vec3<f32>,
-    left_or_first_prim:   u32,
-    aabb_max:             vec3<f32>,
-    right_or_prim_count:  u32,
-}
-
-struct BvhInfo {
-    node_count: u32,
-    tri_count:  u32,
-    enabled:    u32,
-    // The static BLAS's root: its nodes are in world space, unlike the moving meshes' own.
-    static_root: u32,
-}
+#import bvh
+#import probes
 
 struct CameraUniforms {
     view_proj:     mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     inv_view:      mat4x4<f32>,
-}
-
-struct ProbeGridParams {
-    grid_dim:              vec3<u32>,
-    probe_count:           u32,
-    grid_origin:           vec3<f32>,
-    max_ray_distance:      f32,
-    probe_spacing:         f32,
-    rays_per_probe:        u32,
-    irradiance_texel_size: u32,
-    visibility_texel_size: u32,
-    hysteresis:            f32,
-    normal_bias:           f32,
-    view_bias:             f32,
-    _pad:                  f32,
 }
 
 struct OverlayParams {

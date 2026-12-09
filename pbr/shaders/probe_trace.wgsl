@@ -1,115 +1,13 @@
-const PI: f32 = 3.14159265358979323846;
+#import lights
+#import bvh
+#import probes
+#import math
+
 const GOLDEN_RATIO: f32 = 1.6180339887498948;
 
 // ── BVH structures ─────────────────────────────────────────────────────────────
 
-struct BvhNode {
-    aabb_min:            vec3<f32>,
-    left_or_first_prim:  u32,      // internal→left child; leaf→first tri index
-    aabb_max:            vec3<f32>,
-    right_or_prim_count: u32,      // internal→right child; leaf→(0x80000000 | count)
-}
-
-// Mirrors rendering::bvh::GpuTriangle.
-struct BvhTriangle {
-    v0: vec3<f32>, albedo_metallic: u32,  // linear albedo rgb + metallic, unorm8
-    v1: vec3<f32>, roughness_coverage: u32, // unorm8 x: roughness, y: alpha coverage
-    v2: vec3<f32>, emissive: u32,          // see `unpack_emissive`
-}
-
-// Mirrors rendering::bvh::BvhInstance.
-struct BvhInstance {
-    world_to_local: array<vec4<f32>, 3>,
-    blas_root:      u32,
-    _pad0: u32, _pad1: u32, _pad2: u32,
-}
-
-struct BvhInfo {
-    node_count: u32,
-    tri_count:  u32,
-    enabled:    u32,
-    static_root: u32,
-}
-
 // ── Other structures ──────────────────────────────────────────────────────────
-
-struct ProbeGridParams {
-    grid_dim:              vec3<u32>,
-    probe_count:           u32,
-    grid_origin:           vec3<f32>,
-    max_ray_distance:      f32,
-    probe_spacing:         f32,
-    rays_per_probe:        u32,
-    irradiance_texel_size: u32,
-    visibility_texel_size: u32,
-    hysteresis:            f32,
-    normal_bias:           f32,
-    view_bias:             f32,
-    indirect_intensity:    f32,
-    cell_origin:           vec3<i32>,
-    bounce:                f32,
-}
-
-struct GpuSkyLight {
-    direction_vs: vec3<f32>,
-    intensity:    f32,
-    color:        vec3<f32>,
-    _pad:         f32,
-}
-
-// Scalar padding: a trailing vec3 would be 16-aligned and break the 48-byte Rust layout.
-struct GpuPointLight {
-    position_vs:   vec3<f32>,
-    radius:        f32,
-    color:         vec3<f32>,
-    intensity:     f32,
-    source_radius: f32,
-    shadow_slot:   u32,
-    cull_range:    f32,
-    _pad:          f32,
-}
-
-// Scalar padding: a trailing vec3 would be 16-aligned and break the 64-byte Rust layout.
-struct GpuSpotLight {
-    position_vs:  vec3<f32>,
-    radius:       f32,
-    direction_vs: vec3<f32>,
-    inner_cos:    f32,
-    color:        vec3<f32>,
-    outer_cos:    f32,
-    intensity:     f32,
-    source_radius: f32,
-    shadow_slot:   u32,
-    cull_range:    f32,
-}
-
-// right_vs / up_vs are half-extent vectors of the rectangle. One-sided lights emit toward right × up.
-struct GpuAreaLight {
-    position_vs: vec3<f32>,
-    intensity:   f32,
-    right_vs:    vec3<f32>,
-    flags:       u32,
-    up_vs:       vec3<f32>,
-    _pad1:       f32,
-    color:       vec3<f32>,
-    range:       f32,
-}
-
-struct LightCounts {
-    num_point: u32,
-    num_spot:  u32,
-    num_area:  u32,
-    num_sky:   u32,
-}
-
-struct ProbeTraceFrame {
-    frame_rotation: mat3x3<f32>,
-    inv_view:       mat4x4<f32>,
-    frame_index:    u32,
-    // This frame traces the probes whose index ≡ phase (mod interval).
-    phase:          u32,
-    interval:       u32,
-}
 
 struct TraceResult {
     hit:    bool,
@@ -179,22 +77,6 @@ fn ray_tri_hit(ro: vec3<f32>, rd: vec3<f32>, v0: vec3<f32>, v1: vec3<f32>, v2: v
 }
 
 // ── Iterative BVH traversal ───────────────────────────────────────────────────
-
-// A world-space point or direction in an instance's space.
-fn instance_point(inst: BvhInstance, p: vec3<f32>) -> vec3<f32> {
-    let q = vec4f(p, 1.0);
-    return vec3f(dot(inst.world_to_local[0], q), dot(inst.world_to_local[1], q), dot(inst.world_to_local[2], q));
-}
-
-fn instance_dir(inst: BvhInstance, d: vec3<f32>) -> vec3<f32> {
-    return vec3f(dot(inst.world_to_local[0].xyz, d), dot(inst.world_to_local[1].xyz, d), dot(inst.world_to_local[2].xyz, d));
-}
-
-// A local normal in world space: the transpose of world_to_local (the inverse transpose of the
-// mesh transform), which keeps front faces facing out under mirroring.
-fn instance_normal(inst: BvhInstance, n: vec3<f32>) -> vec3<f32> {
-    return inst.world_to_local[0].xyz * n.x + inst.world_to_local[1].xyz * n.y + inst.world_to_local[2].xyz * n.z;
-}
 
 // Seeded per ray in `main`, advanced by the light sampling.
 var<private> rng_state: u32;
@@ -338,46 +220,13 @@ fn view_to_world(p: vec3<f32>) -> vec3<f32> {
     return (frame.inv_view * vec4<f32>(p, 1.0)).xyz;
 }
 
-// KHR_lights_punctual recommended falloff, as in lighting.wgsl.
-fn range_attenuation(dist: f32, range: f32) -> f32 {
-    let r = dist / range;
-    let window = clamp(1.0 - r * r * r * r, 0.0, 1.0);
-    return window * window / max(dist * dist, 1e-4);
-}
-
 // Fades a light out over the last quarter of its cull range, as in lighting.wgsl.
 fn range_fade(dist: f32, range: f32) -> f32 {
     let w = saturate((range - dist) / (0.25 * range));
     return w * w;
 }
 
-// Karis' analytic fit of the split-sum environment BRDF. Same as in lighting.wgsl.
-fn env_brdf_approx(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
-    let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4f(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    let ab = vec2f(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
-}
-
 // ── Probe lookup (mirrors lighting.wgsl's `sample_probe_irradiance`) ───────────
-
-const PROBES_PER_ROW: u32 = 30u;
-const PROBES_PER_COL: u32 = 29u;
-
-fn octahedral_encode(n: vec3<f32>) -> vec2<f32> {
-    let l1 = abs(n.x) + abs(n.y) + abs(n.z);
-    var p = n.xy / l1;
-    if n.z < 0.0 {
-        let sp = 1.0 - abs(p.yx);
-        p = vec2f(
-            select(-sp.x, sp.x, p.x >= 0.0),
-            select(-sp.y, sp.y, p.y >= 0.0),
-        );
-    }
-    return p * 0.5 + 0.5;
-}
 
 fn atlas_uv(probe_index: u32, oct_uv: vec2<f32>, texel_size: u32) -> vec2<f32> {
     let ts   = f32(texel_size);
@@ -386,23 +235,6 @@ fn atlas_uv(probe_index: u32, oct_uv: vec2<f32>, texel_size: u32) -> vec2<f32> {
     let row  = f32(probe_index / PROBES_PER_ROW);
     let px   = oct_uv * ts + 1.0;
     return vec2f((col * tile + px.x) / (f32(PROBES_PER_ROW) * tile), (row * tile + px.y) / (f32(PROBES_PER_COL) * tile));
-}
-
-fn chebyshev_weight(mean_d: f32, mean_d2: f32, dist: f32) -> f32 {
-    if dist <= mean_d { return 1.0; }
-    let variance = max(mean_d2 - mean_d * mean_d, 1e-6);
-    let d = dist - mean_d;
-    return variance / (variance + d * d);
-}
-
-// Mirrors lighting.wgsl's `probe_weight`.
-fn probe_weight(pos: vec3<f32>, normal: vec3<f32>, probe_ws: vec3<f32>, vis: vec2<f32>, probe_dist: f32) -> f32 {
-    let to_probe = probe_ws - pos;
-    let wrap = (dot(to_probe / max(length(to_probe), 1e-4), normal) + 1.0) * 0.5;
-    var w = (wrap * wrap + 0.2) * max(chebyshev_weight(vis.r, vis.g, probe_dist), 0.05);
-    w = max(w, 1e-6);
-    if w < 0.2 { w *= w * w / 0.04; }
-    return w;
 }
 
 fn probe_slot(ci: vec3<i32>) -> u32 {
@@ -459,10 +291,6 @@ fn probe_irradiance(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>) -> v
 }
 
 const PROBE_LIGHT_SAMPLES: u32 = 2u;
-
-fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
-}
 
 struct LocalLight {
     // Unshadowed light at the hit (× brdf = the radiance it adds); zero when it can't reach it.

@@ -1,3 +1,8 @@
+#import camera
+#import debug_flags
+#import math
+#import ssr
+
 // Screen-space reflections. Traces the reflection ray through a Hi-Z depth pyramid (built by the
 // `ssr` pass, rendering/src/pass/hiz.wgsl) and writes the color it hits, premultiplied by a
 // confidence the composite pass blends with. `ssr_temporal` accumulates it over frames. The color
@@ -23,39 +28,11 @@
 // Last frame's `transparent` output (glass included); `lit` on the first frame.
 @group(0) @binding(9) var t_prev_glass:      texture_2d<f32>;
 
-// Mirrors rendering::debug_flags::DebugFlagsGpu.
-struct DebugFlags {
-    disable_albedo:      u32,
-    disable_indirect:    u32,
-    disable_direct:      u32,
-    disable_shadows:     u32,
-    view:                u32,
-    disable_specular:    u32,
-    disable_reflections: u32,
-    disable_ssr:         u32,
-}
-
-struct CameraUniform {
-    view_proj:      mat4x4<f32>,
-    inv_view_proj:  mat4x4<f32>,
-    inv_view:       mat4x4<f32>,
-    // near, far, frame index
-    depth_params:   vec4<f32>,
-    prev_view_proj: mat4x4<f32>,
-}
-
-// Rougher surfaces get only the probe fallback; SSR fades out from FADE_ROUGHNESS.
-const MAX_ROUGHNESS:  f32 = 0.4;
-const FADE_ROUGHNESS: f32 = 0.25;
 const MAX_DISTANCE:   f32 = 50.0;
 // Hi-Z cell visits per ray: empty space is crossed in large cells, so this covers long rays.
 const MAX_ITERATIONS: u32 = 64u;
 // A ray counts as hitting a surface when it is behind it by less than this fraction of its depth.
 const THICKNESS:      f32 = 0.03;
-// Hit surfaces' own reflections are carried into the hit colour from this roughness, fully at
-// the second (see `hit_color`).
-const BOUNCE_MIN_ROUGHNESS:  f32 = 0.3;
-const BOUNCE_FULL_ROUGHNESS: f32 = 0.6;
 
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
@@ -72,15 +49,6 @@ fn linear_depth(d: f32) -> f32 {
     let n = camera.depth_params.x;
     let f = camera.depth_params.y;
     return n * f / (d * (f - n) + n);
-}
-
-fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
-}
-
-fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {
-    let ndc = h.xy / h.w;
-    return vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * dims;
 }
 
 // Hi-Z traversal in screen space, where NDC depth is linear along the ray. `p0` / `dir` are
@@ -152,7 +120,7 @@ fn hit_color(hit_px: vec2<f32>, hit_uv: vec2<f32>, hit_depth: f32, glass: bool) 
             let hit_roughness = textureLoad(t_specular_weight, vec2<i32>(hit_px), 0).a;
             let lit = textureSampleLevel(t_lit, s_linear, hit_uv, 0.0).rgb;
             let prev_color = textureSampleLevel(t_prev, s_linear, prev_uv, 0.0).rgb;
-            return mix(lit, prev_color, smoothstep(BOUNCE_MIN_ROUGHNESS, BOUNCE_FULL_ROUGHNESS, hit_roughness));
+            return mix(lit, prev_color, smoothstep(SSR_BOUNCE_MIN_ROUGHNESS, SSR_BOUNCE_FULL_ROUGHNESS, hit_roughness));
         }
     }
     return textureSampleLevel(t_lit, s_linear, hit_uv, 0.0).rgb;
@@ -181,7 +149,7 @@ fn trace_reflection(in: VertexOutput) -> vec4<f32> {
     let depth = textureLoad(t_depth, px, 0);
     let weight = textureLoad(t_specular_weight, px, 0);
     let roughness = weight.a;
-    if debug.disable_ssr != 0u || depth == 0.0 || all(weight.rgb == vec3f(0.0)) || roughness > MAX_ROUGHNESS {
+    if debug.disable_ssr != 0u || depth == 0.0 || all(weight.rgb == vec3f(0.0)) || roughness > SSR_MAX_ROUGHNESS {
         return vec4f(0.0);
     }
 
@@ -245,7 +213,7 @@ fn trace_reflection(in: VertexOutput) -> vec4<f32> {
 
     let edge = min(hit_uv, 1.0 - hit_uv);
     let confidence = smoothstep(0.0, 0.08, min(edge.x, edge.y))
-        * (1.0 - smoothstep(FADE_ROUGHNESS, MAX_ROUGHNESS, roughness))
+        * (1.0 - smoothstep(SSR_FADE_ROUGHNESS, SSR_MAX_ROUGHNESS, roughness))
         * (1.0 - smoothstep(0.1, 0.5, R_vs.z))
         * (1.0 - smoothstep(0.7, 1.0, hit.x));
     return vec4f(color * confidence, confidence);

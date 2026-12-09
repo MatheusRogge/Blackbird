@@ -1,3 +1,14 @@
+#import camera
+#import debug_flags
+#import lights
+#import bvh
+#import probes
+#import particles
+#import local_shadows
+#import model
+#import math
+#import ssr
+
 // GBuffer inputs
 @group(0) @binding(0) var t_albedo:   texture_2d<f32>;
 @group(0) @binding(1) var t_normal:   texture_2d<f32>;
@@ -16,35 +27,6 @@
 // Half-resolution shadow mask (`fs_shadow_mask`), a layer per masked light. Only `fs_main` reads
 // it: the mask pass binds a placeholder here.
 @group(0) @binding(19) var t_shadow_mask: texture_2d_array<f32>;
-
-// Probe atlases + params
-const PROBES_PER_ROW: u32 = 30u;
-const PROBES_PER_COL: u32 = 29u;
-
-struct ProbeGridParams {
-    grid_dim:               vec3<u32>,
-    probe_count:            u32,
-    grid_origin:            vec3<f32>,
-    max_ray_distance:       f32,
-    probe_spacing:          f32,
-    rays_per_probe:         u32,
-    irradiance_texel_size:  u32,
-    visibility_texel_size:  u32,
-    hysteresis:             f32,
-    normal_bias:            f32,
-    view_bias:              f32,
-    indirect_intensity:     f32,
-    cell_origin:            vec3<i32>,
-    bounce:                 f32,
-}
-
-struct CameraUniform {
-    view_proj:     mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    inv_view:      mat4x4<f32>,
-    // near, far
-    depth_params:  vec4<f32>,
-}
 
 @group(3) @binding(0) var irradiance_atlas: texture_2d<f32>;
 @group(3) @binding(1) var visibility_atlas:  texture_2d<f32>;
@@ -68,22 +50,6 @@ struct ReflectionProbeParams {
 @group(3) @binding(8) var t_reflection_b: texture_cube<f32>;
 @group(3) @binding(6) var<uniform> reflection: ReflectionProbeParams;
 @group(3) @binding(7) var s_reflection: sampler;
-
-struct DebugFlags {
-    disable_albedo:   u32,
-    disable_indirect: u32,
-    disable_direct:   u32,
-    disable_shadows:  u32,
-    // 0 lit, 1 albedo, 2 normal, 3 material, 4 emissive, 5 local shadows, 6 shadow detail, 7 AO,
-    // 8 indirect diffuse; 9–11 are drawn by composite.wgsl (rendering::debug_flags::GBufferView).
-    view:             u32,
-    disable_specular: u32,
-    disable_reflections: u32,
-    disable_ssr:      u32,
-    disable_contact_shadows: u32,
-    disable_shadow_mask: u32,
-    disable_traced_reflections: u32,
-}
 
 @group(4) @binding(0) var<uniform> debug: DebugFlags;
 
@@ -442,19 +408,6 @@ fn local_visibility(slot: u32, pos_ws: vec3<f32>, shadow_N: vec3<f32>, pixel: ve
     return min(shadow, contact_shadow(geo_N, pos_ws, L_ws, max_length, contact_glass));
 }
 
-fn octahedral_encode(n: vec3<f32>) -> vec2<f32> {
-    let l1 = abs(n.x) + abs(n.y) + abs(n.z);
-    var p = n.xy / l1;
-    if n.z < 0.0 {
-        let sp = 1.0 - abs(p.yx);
-        p = vec2f(
-            select(-sp.x, sp.x, p.x >= 0.0),
-            select(-sp.y, sp.y, p.y >= 0.0),
-        );
-    }
-    return p * 0.5 + 0.5;
-}
-
 fn irradiance_atlas_uv(probe_index: u32, oct_uv: vec2<f32>) -> vec2<f32> {
     let ts    = f32(probe_params.irradiance_texel_size);
     let tile  = ts + 2.0;
@@ -477,13 +430,6 @@ fn visibility_atlas_uv(probe_index: u32, oct_uv: vec2<f32>) -> vec2<f32> {
     return vec2f((col * tile + px.x) / aw, (row * tile + px.y) / ah);
 }
 
-fn chebyshev_weight(mean_d: f32, mean_d2: f32, dist: f32) -> f32 {
-    if dist <= mean_d { return 1.0; }
-    let variance = max(mean_d2 - mean_d * mean_d, 1e-6);
-    let d = dist - mean_d;
-    return variance / (variance + d * d);
-}
-
 // How far `probe_update` relocated the probe in `slot` off its grid point, kept in the alpha of
 // its first three visibility texels.
 fn probe_offset(slot: u32) -> vec3<f32> {
@@ -494,19 +440,6 @@ fn probe_offset(slot: u32) -> vec3<f32> {
         textureLoad(visibility_atlas, o + vec2<i32>(1, 0), 0).a,
         textureLoad(visibility_atlas, o + vec2<i32>(2, 0), 0).a,
     );
-}
-
-// A probe's weight before trilinear, as in RTXGI. `vis` is the probe's distance moments toward
-// the biased point, `probe_dist` the distance to it. Mirrors probe_trace.wgsl.
-fn probe_weight(pos_ws: vec3<f32>, N_ws: vec3<f32>, probe_ws: vec3<f32>, vis: vec2<f32>, probe_dist: f32) -> f32 {
-    let to_probe = probe_ws - pos_ws;
-    // Wrap shading: probes behind the surface fade out without a hard cut-off.
-    let wrap = (dot(to_probe / max(length(to_probe), 1e-4), N_ws) + 1.0) * 0.5;
-    var w = (wrap * wrap + 0.2) * max(chebyshev_weight(vis.r, vis.g, probe_dist), 0.05);
-    w = max(w, 1e-6);
-    // Crush small weights, so light leaking from probes behind walls fades out.
-    if w < 0.2 { w *= w * w / 0.04; }
-    return w;
 }
 
 // `dir` is the direction the irradiance is looked up in: the normal for diffuse, or near the
@@ -566,26 +499,6 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
     return irradiance / max(weight_total, 1e-5) * probe_params.indirect_intensity;
 }
 
-// Cluster + light data
-struct ClusterParams {
-    tile_w: f32,
-    tile_h: f32,
-    z_near: f32,
-    z_far: f32,
-    log_ratio_recip: f32,
-    num_point_lights: u32,
-    inv_proj_00: f32,
-    inv_proj_11: f32,
-    screen_w: f32,
-    screen_h: f32,
-    debug_mode: u32,
-    num_sky_lights: u32,
-    inv_view: mat4x4<f32>,
-    // Pre-exposure: scales the physical radiance written to `lit`.
-    exposure: f32,
-}
-
-const PI: f32 = 3.14159265;
 // Keeps the GGX peak finite so point lights don't turn into single-pixel fireflies.
 const MIN_ROUGHNESS: f32 = 0.045;
 
@@ -668,20 +581,6 @@ fn sphere_light_brdf(s: Surface, to_light: vec3<f32>, dist: f32, source_radius: 
     return diffuse_brdf(s, L) + specular_brdf(s, normalize(closest), spec_alpha);
 }
 
-// Karis' analytic fit of the split-sum environment BRDF (scale, bias applied to F0).
-fn env_brdf_approx(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
-    let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4f(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    let ab = vec2f(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
-}
-
-// Mirror ssr.wgsl's MAX_ROUGHNESS / FADE_ROUGHNESS; `glass_ssr` and `fs_reflection_trace` use them.
-const SSR_MAX_ROUGHNESS:  f32 = 0.4;
-const SSR_FADE_ROUGHNESS: f32 = 0.25;
-
 // Radiance (unexposed) reflected toward `view_dir` at `pos_ws`, for reflections SSR can't resolve:
 // the reflection probe once captured, else DDGI irradiance around the reflection vector. The probe was captured from its
 // center, not from `pos_ws`, so the lookup direction is parallax-corrected with the captured
@@ -717,63 +616,6 @@ fn parallax_probe(cube: texture_cube<f32>, c: vec3<f32>, pos_ws: vec3<f32>, R: v
     return textureSampleLevel(cube, s_reflection, dir, lod).rgb;
 }
 
-// KHR_lights_punctual recommended falloff: inverse-square, smoothly windowed to zero at `range`.
-fn range_attenuation(dist: f32, range: f32) -> f32 {
-    let r = dist / range;
-    let window = clamp(1.0 - r * r * r * r, 0.0, 1.0);
-    return window * window / max(dist * dist, 1e-4);
-}
-
-// Scalar padding: a trailing vec3 would be 16-aligned and break the 48-byte Rust layout.
-struct GpuPointLight {
-    position_vs: vec3<f32>,
-    radius: f32,
-    color: vec3<f32>,
-    intensity: f32,
-    source_radius: f32,
-    // Index into `shadowed`, or SHADOW_SLOT_NONE.
-    shadow_slot: u32,
-    _pad1: f32,
-    _pad2: f32,
-}
-
-struct GpuSkyLight {
-    direction_vs: vec3<f32>,
-    intensity: f32,
-    color: vec3<f32>,
-    _pad: f32,
-}
-
-// Scalar padding: a trailing vec3 would be 16-aligned and break the 64-byte Rust layout.
-struct GpuSpotLight {
-    position_vs: vec3<f32>,
-    radius: f32,
-    direction_vs: vec3<f32>,
-    inner_cos: f32,
-    color: vec3<f32>,
-    outer_cos: f32,
-    intensity: f32,
-    source_radius: f32,
-    // Index into `shadowed`, or SHADOW_SLOT_NONE.
-    shadow_slot: u32,
-    _pad2: f32,
-}
-
-// right_vs / up_vs are half-extent vectors of the rectangle. One-sided lights emit toward right × up.
-struct GpuAreaLight {
-    position_vs: vec3<f32>,
-    intensity: f32,
-    right_vs: vec3<f32>,
-    // AREA_TWO_SIDED | AREA_EMISSIVE.
-    flags: u32,
-    up_vs: vec3<f32>,
-    // Index into `shadowed`, or SHADOW_SLOT_NONE.
-    shadow_slot: u32,
-    color: vec3<f32>,
-    // Ignored beyond this distance from the rectangle (rendering::light::GpuAreaLight::range).
-    range: f32,
-}
-
 const AREA_TWO_SIDED: u32 = 1u;
 // An emissive mesh's light, shaded only within its range.
 const AREA_EMISSIVE: u32 = 2u;
@@ -788,13 +630,6 @@ fn area_range_fade(dist2: f32, range: f32) -> f32 {
 fn area_facing(light: GpuAreaLight, dir: vec3<f32>, normal: vec3<f32>) -> f32 {
     let c = dot(dir, normal);
     return select(max(c, 0.0), abs(c), (light.flags & AREA_TWO_SIDED) != 0u);
-}
-
-struct LightCounts {
-    num_point: u32,
-    num_spot: u32,
-    num_area: u32,
-    num_sky: u32,
 }
 
 @group(1) @binding(0) var<uniform>         cp:            ClusterParams;
@@ -820,24 +655,6 @@ struct ShadowParams {
 @group(2) @binding(2) var          s_shadow: sampler_comparison;
 // Physical pages of the local lights' virtual shadow maps (rendering::light::virtual_shadow).
 @group(2) @binding(3) var          t_local_shadow: texture_depth_2d;
-
-// Mirrors rendering::pass::shadow::LocalShadowFace. info.x: 1 if the face has pages. light:
-// shadow origin (xyz), half size (w). shape: face count (6 cube, 1 spot; 0 = no light), tan of
-// half the field of view, near, far.
-struct LocalShadowFace {
-    view_proj: mat4x4<f32>,
-    info:      vec4<u32>,
-    light:     vec4<f32>,
-    shape:     vec4<f32>,
-}
-
-// Mirrors rendering::pass::shadow::LocalShadowParams: six faces per slot (+X −X +Y −Y +Z −Z; a
-// spot light uses the first).
-struct LocalShadowParams {
-    // x: world size of a screen pixel per metre of view depth.
-    lod:   vec4<f32>,
-    faces: array<LocalShadowFace, 192>,
-}
 
 @group(2) @binding(4) var<uniform> local_shadow: LocalShadowParams;
 // Glass tint maps, one layer per cascade / cube face (rendering::pass::shadow): rgb = transmittance
@@ -915,11 +732,6 @@ fn select_cascade(depth_vs: f32) -> u32 {
     if depth_vs < sp.cascade_splits.z { return 2u; }
     return 3u;
 }
-
-const CLUSTER_X: u32 = 16u;
-const CLUSTER_Y: u32 = 9u;
-const CLUSTER_Z: u32 = 24u;
-const MAX_LIGHTS_PER_CLUSTER: u32 = 128u;
 
 fn cluster_index(pixel: vec2<f32>, depth_vs: f32) -> u32 {
     let cx = u32(pixel.x / cp.tile_w);
@@ -1567,23 +1379,6 @@ fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
 // Forward shading of `Blend` meshes (rendering::pass::transparent). Shares groups 1–4 with the
 // deferred path above; group 0 is replaced by the bindings below and group 5 holds the material.
 
-// Mirrors rendering::arena::GpuModel.
-struct Model {
-    model: mat4x4<f32>,
-    normal: mat4x4<f32>,
-    // x: alpha cutoff, y: 1 if double-sided, z: metallic, w: roughness.
-    material: vec4<f32>,
-    base_color: vec4<f32>,
-    // rgb: emissive factor × strength.
-    emissive: vec4<f32>,
-    // x: transmission, y: IOR, z: volume thickness (mesh-local), w: attenuation distance (0 = none).
-    transmission: vec4<f32>,
-    // rgb: volume attenuation color.
-    attenuation: vec4<f32>,
-    // rgb: diffuse transmission color, a: diffuse transmission factor.
-    diffuse_transmission: vec4<f32>,
-}
-
 // The composited opaque scene (exposed HDR).
 @group(0) @binding(6) var t_scene: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read> models: array<Model>;
@@ -1663,19 +1458,11 @@ const GLASS_SSR_MAX_STEPS:      u32 = 32u;
 const GLASS_SSR_STEP_PIXELS:    f32 = 3.0;
 const GLASS_SSR_REFINE_STEPS:   u32 = 5u;
 const GLASS_SSR_THICKNESS:      f32 = 0.03;
-// Mirrors ssr.wgsl's BOUNCE_*_ROUGHNESS.
-const GLASS_SSR_BOUNCE_MIN_ROUGHNESS:  f32 = 0.3;
-const GLASS_SSR_BOUNCE_FULL_ROUGHNESS: f32 = 0.6;
 
 fn linear_depth(d: f32) -> f32 {
     let n = camera.depth_params.x;
     let f = camera.depth_params.y;
     return n * f / (d * (f - n) + n);
-}
-
-fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {
-    let ndc = h.xy / h.w;
-    return vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * dims;
 }
 
 // Marches the reflection ray `R` from `pos_ws` against the G-buffer depth. Returns the opaque
@@ -1753,7 +1540,7 @@ fn glass_ssr(pos_ws: vec3<f32>, R: vec3<f32>, frag: vec2<f32>, roughness: f32) -
     let hit_roughness = textureLoad(t_scene_specular_weight, vec2<i32>(hit_px), 0).a;
     let color = mix(textureSampleLevel(t_scene_lit, s_linear, hit_uv, 0.0).rgb,
         textureSampleLevel(t_behind, s_linear, hit_uv, lod).rgb,
-        smoothstep(GLASS_SSR_BOUNCE_MIN_ROUGHNESS, GLASS_SSR_BOUNCE_FULL_ROUGHNESS, hit_roughness));
+        smoothstep(SSR_BOUNCE_MIN_ROUGHNESS, SSR_BOUNCE_FULL_ROUGHNESS, hit_roughness));
 
     let edge = min(hit_uv, 1.0 - hit_uv);
     let confidence = smoothstep(0.0, 0.08, min(edge.x, edge.y))
@@ -2042,8 +1829,6 @@ fn fs_probe_sky(in: ProbeSkyVertex) -> @location(0) vec4<f32> {
 // soft fades), the particle slots (12), the emitters (13) and the draw list (14); groups 1–4 are the usual lighting
 // bindings. Particles scatter light with a Henyey–Greenstein phase function.
 
-// Mirrors rendering::pass::particle_sim::MAX_EMITTERS (and particle_sim.wgsl).
-const MAX_EMITTERS: u32 = 16u;
 const PARTICLE_FLAG_LIGHT_ONLY: u32 = 2u;
 const PARTICLE_FLAG_UNLIT: u32 = 4u;
 // Particles smaller than this (radius, pixels) are drawn at this size with their energy scaled
@@ -2053,43 +1838,8 @@ const MIN_PARTICLE_RADIUS_PX: f32 = 1.0;
 const PARTICLE_SOFT_DISTANCE: f32 = 0.05;
 // Forward scattering of dust: brighter looking toward the light.
 const PARTICLE_PHASE_G: f32 = 0.4;
-// Particle::flags bit set by particle_sim.wgsl when a particle settles on a surface.
-const PARTICLE_RESTING: u32 = 1u;
 // A settled particle stays visible until the surface in front of it is this much (m) nearer.
 const PARTICLE_REST_TOLERANCE: f32 = 0.02;
-
-// Mirrors `Particle` in particle_sim.wgsl.
-struct Particle {
-    pos:  vec3<f32>,
-    age:  f32,
-    size: f32,
-    life: f32,
-    rand: f32,
-    // Bit 0: resting on a surface (settled).
-    flags: u32,
-}
-
-// Mirrors rendering::pass::particle_sim::GpuEmitter (and particle_sim.wgsl).
-struct GpuEmitter {
-    transform: mat4x4<f32>,
-    extent:   vec4<f32>,
-    shear:    vec4<f32>,
-    velocity: vec4<f32>,
-    // rgb: scattering albedo (lit) or radiance (unlit); a: opacity.
-    color:    vec4<f32>,
-    ranges:   vec4<f32>,
-    slots:    vec4<u32>,
-    step:     vec4<f32>,
-    info:     vec4<u32>,
-}
-
-struct ParticleParams {
-    // Emitter count, slots in use.
-    counts:   vec4<u32>,
-    // Surface width, height, projection y scale (1 / tan(fovy / 2)).
-    screen:   vec4<f32>,
-    emitters: array<GpuEmitter, MAX_EMITTERS>,
-}
 
 @group(0) @binding(12) var<storage, read> particle_slots: array<Particle>;
 @group(0) @binding(13) var<uniform> particle_params: ParticleParams;
@@ -2378,34 +2128,6 @@ fn fs_particle(in: ParticleVertex) -> @location(0) vec4<f32> {
 // (1), depth (3), `specular_weight` (21), `ssr`'s colour (25), the glossy and rough traces (27,
 // 29) and `ssr`'s ray length (28).
 
-// Mirrors rendering::bvh::BvhNode / GpuTriangle / BvhInfo (and probe_trace.wgsl).
-struct BvhNode {
-    aabb_min:            vec3<f32>,
-    left_or_first_prim:  u32,
-    aabb_max:            vec3<f32>,
-    right_or_prim_count: u32,
-}
-
-struct BvhTriangle {
-    v0: vec3<f32>, albedo_metallic: u32,
-    v1: vec3<f32>, roughness_coverage: u32,
-    v2: vec3<f32>, emissive: u32,
-}
-
-struct BvhInfo {
-    node_count: u32,
-    tri_count:  u32,
-    enabled:    u32,
-    static_root: u32,
-}
-
-// Mirrors rendering::bvh::BvhInstance.
-struct BvhInstance {
-    world_to_local: array<vec4<f32>, 3>,
-    blas_root:      u32,
-    _pad0: u32, _pad1: u32, _pad2: u32,
-}
-
 @group(0) @binding(22) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(0) @binding(23) var<storage, read> bvh_tris:  array<BvhTriangle>;
 @group(0) @binding(24) var<uniform>       bvh_info:  BvhInfo;
@@ -2429,22 +2151,6 @@ struct BvhHit {
     dist:     f32,
     tri:      u32,
     instance: u32,
-}
-
-// A world-space point or direction in an instance's space.
-fn instance_point(inst: BvhInstance, p: vec3<f32>) -> vec3<f32> {
-    let q = vec4f(p, 1.0);
-    return vec3f(dot(inst.world_to_local[0], q), dot(inst.world_to_local[1], q), dot(inst.world_to_local[2], q));
-}
-
-fn instance_dir(inst: BvhInstance, d: vec3<f32>) -> vec3<f32> {
-    return vec3f(dot(inst.world_to_local[0].xyz, d), dot(inst.world_to_local[1].xyz, d), dot(inst.world_to_local[2].xyz, d));
-}
-
-// A local normal in world space: the transpose of world_to_local (the inverse transpose of the
-// mesh transform), which keeps front faces facing out under mirroring.
-fn instance_normal(inst: BvhInstance, n: vec3<f32>) -> vec3<f32> {
-    return inst.world_to_local[0].xyz * n.x + inst.world_to_local[1].xyz * n.y + inst.world_to_local[2].xyz * n.z;
 }
 
 // Entry distance of the ray into `node`'s box, or a negative value if it misses it within t_max.
@@ -2662,10 +2368,6 @@ fn trace_hit_radiance(hit: BvhHit, pos_ws: vec3<f32>, R: vec3<f32>, roughness: f
 fn traced_direction(view_dir: vec3<f32>, N: vec3<f32>, roughness: f32) -> vec3<f32> {
     let lean = roughness * roughness * smoothstep(SSR_FADE_ROUGHNESS, SSR_MAX_ROUGHNESS, roughness);
     return normalize(mix(reflect(-view_dir, N), N, lean));
-}
-
-fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
 }
 
 // Share of the GGX lobe's grazing tail cut off when sampling it: the rare rays out there are

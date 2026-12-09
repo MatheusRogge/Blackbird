@@ -1,3 +1,7 @@
+#import camera
+#import model
+#import math
+
 // Ground-truth ambient occlusion (Jimenez et al. 2016, "Practical Real-Time Strategies for Accurate
 // Indirect Occlusion") over the G-buffer depth and normals, in world space. `fs_ao` integrates the
 // visible hemisphere over a few screen-space slices per pixel, each rotated by a 4×4 interleaved
@@ -20,28 +24,6 @@
 // `fs_glass` fill it before `fs_ao`, which marches both with one load per step when glass is visible.
 @group(0) @binding(7) var t_contact_depth: texture_2d<f32>;
 
-// Mirrors rendering::arena::GpuModel.
-struct Model {
-    model: mat4x4<f32>,
-    normal: mat4x4<f32>,
-    material: vec4<f32>,
-    base_color: vec4<f32>,
-    emissive: vec4<f32>,
-    // x: transmission factor.
-    transmission: vec4<f32>,
-    attenuation: vec4<f32>,
-    diffuse_transmission: vec4<f32>,
-}
-
-// Mirrors the prefix of rendering::pass::camera::CameraUniform.
-struct CameraUniform {
-    view_proj:     mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    inv_view:      mat4x4<f32>,
-    depth_params:  vec4<f32>,
-}
-
-const PI: f32 = 3.14159265;
 // World-space reach of the occlusion.
 const RADIUS: f32 = 0.5;
 // Up close the radius would cover most of the screen; cap it at this fraction of its height.

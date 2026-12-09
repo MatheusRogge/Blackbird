@@ -1,24 +1,8 @@
-const PROBES_PER_ROW: u32 = 30u;
+#import probes
+
 // Sharpness of the lobe each visibility texel averages hit distances over. RTXGI uses 50; with
 // 128 rays per probe that showed the texel pattern as blotches on walls near probes.
 const VISIBILITY_EXPONENT: f32 = 16.0;
-
-struct ProbeGridParams {
-    grid_dim:               vec3<u32>,
-    probe_count:            u32,
-    grid_origin:            vec3<f32>,
-    max_ray_distance:       f32,
-    probe_spacing:          f32,
-    rays_per_probe:         u32,
-    irradiance_texel_size:  u32,
-    visibility_texel_size:  u32,
-    hysteresis:             f32,
-    normal_bias:            f32,
-    view_bias:              f32,
-    indirect_intensity:     f32,
-    cell_origin:            vec3<i32>,
-    bounce:                 f32,
-}
 
 @group(0) @binding(0) var<storage, read> ray_radiance:   array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> ray_direction:  array<vec4<f32>>;
@@ -28,15 +12,6 @@ struct ProbeGridParams {
 @group(0) @binding(5) var vis_prev: texture_2d<f32>;
 @group(0) @binding(6) var vis_next: texture_storage_2d<rgba16float, write>;
 
-// probe_trace.wgsl's frame uniform: this frame updates the probes whose index ≡ phase (mod
-// interval), the ones it traced. The pass copies the others over beforehand.
-struct ProbeTraceFrame {
-    frame_rotation: mat3x3<f32>,
-    inv_view:       mat4x4<f32>,
-    frame_index:    u32,
-    phase:          u32,
-    interval:       u32,
-}
 @group(0) @binding(7) var<uniform> frame: ProbeTraceFrame;
 
 fn octahedral_decode(uv: vec2<f32>) -> vec3<f32> {
