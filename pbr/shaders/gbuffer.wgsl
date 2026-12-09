@@ -1,4 +1,5 @@
 #import camera
+#import gbuffer
 #import model
 
 @group(0) @binding(0)
@@ -53,10 +54,11 @@ struct VertexOutput {
 struct GBufferOutput {
     @location(0) albedo: vec4<f32>,
     @location(1) normal: vec4<f32>,
+    // r: roughness, g: metallic, b: occlusion (`ao` multiplies its own in), a: shading model.
     @location(2) material: vec4<f32>,
     @location(3) emissive: vec4<f32>,
-    // rgb: diffuse transmission color, a: factor.
-    @location(4) transmission: vec4<f32>,
+    // The shading model's parameters (`#import gbuffer`).
+    @location(4) params: vec4<f32>,
     // Offset in UV from this pixel to where its surface was last frame, in the history's
     // (jittered as this frame) coordinates: `taa` reprojects with it.
     @location(5) velocity: vec2<f32>,
@@ -138,9 +140,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
     let roughness = specular_aa_roughness(metallic_roughness.g * in.material.w, normal_variance);
     let metallic = metallic_roughness.b * in.material.z;
-    out.material = vec4<f32>(roughness, metallic, 1.0, 0.0);
+    let shading = select(SHADING_STANDARD, SHADING_TRANSMISSIVE, in.diffuse_transmission.a > 0.0);
+    out.material = vec4<f32>(roughness, metallic, 1.0, encode_shading(shading));
     out.emissive = vec4<f32>(emissive, 1.0);
-    out.transmission = in.diffuse_transmission;
+    out.params = select(vec4f(0.0), in.diffuse_transmission, shading == SHADING_TRANSMISSIVE);
     // Last frame's position, with last frame's jitter undone and this frame's applied, as `taa`'s
     // history needs. Behind last frame's camera: far off-screen, so the history is dropped.
     let current = in.current_clip.xy / in.current_clip.w;

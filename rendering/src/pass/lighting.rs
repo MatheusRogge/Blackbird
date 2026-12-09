@@ -452,7 +452,7 @@ pub struct LightingPass {
     normal_id: ResourceId,
     material_id: ResourceId,
     emissive_id: ResourceId,
-    transmission_id: ResourceId,
+    params_id: ResourceId,
     depth_id: ResourceId,
     contact_depth_id: ResourceId,
     glass_transmittance_id: ResourceId,
@@ -523,7 +523,7 @@ impl LightingPass {
                 normal_id: gbuffer.normal_id,
                 material_id: gbuffer.material_id,
                 emissive_id: gbuffer.emissive_id,
-                transmission_id: gbuffer.transmission_id,
+                params_id: gbuffer.params_id,
                 depth_id: gbuffer.depth_id,
                 contact_depth_id: ao.contact_depth_id,
                 glass_transmittance_id: ao.glass_transmittance_id,
@@ -554,7 +554,7 @@ impl PassDesc for LightingPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        let mut reads = vec![self.albedo_id, self.normal_id, self.material_id, self.emissive_id, self.transmission_id, self.depth_id, self.contact_depth_id, self.glass_transmittance_id];
+        let mut reads = vec![self.albedo_id, self.normal_id, self.material_id, self.emissive_id, self.params_id, self.depth_id, self.contact_depth_id, self.glass_transmittance_id];
         reads.extend(self.bindings.reads());
         reads
     }
@@ -590,7 +590,7 @@ impl Pass for LightingPass {
             self.material_id,
             self.depth_id,
             self.emissive_id,
-            self.transmission_id,
+            self.params_id,
             self.contact_depth_id,
             self.glass_transmittance_id,
         ]
@@ -604,7 +604,7 @@ impl Pass for LightingPass {
             Some(material_view),
             Some(depth_view),
             Some(emissive_view),
-            Some(transmission_view),
+            Some(params_view),
             Some(contact_depth_view),
             Some(glass_transmittance_view),
         ] = views
@@ -763,7 +763,7 @@ impl Pass for LightingPass {
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(emissive_view) },
                     wgpu::BindGroupEntry {
                         binding: 15,
-                        resource: wgpu::BindingResource::TextureView(transmission_view),
+                        resource: wgpu::BindingResource::TextureView(params_view),
                     },
                     wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(contact_depth_view) },
                     wgpu::BindGroupEntry {

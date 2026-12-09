@@ -18,8 +18,9 @@ pub struct GBufferOutputs {
     pub material_id: ResourceId,
     /// Rgba16Float, linear emitted radiance (texture × factor × strength), not yet exposed.
     pub emissive_id: ResourceId,
-    /// Rgba8Unorm, rgb: diffuse transmission color, a: diffuse transmission factor (0 = none).
-    pub transmission_id: ResourceId,
+    /// Rgba8Unorm, the second material channel: the shading model's parameters (the material
+    /// target's alpha holds the model, `wgsl/gbuffer.wgsl`), zero for the standard model.
+    pub params_id: ResourceId,
     /// Rg16Float, the UV offset from each pixel to where its surface was last frame (camera and
     /// object motion, skinned poses included); 0 where nothing is drawn.
     pub velocity_id: ResourceId,
@@ -46,7 +47,7 @@ pub struct GBufferPass {
     normal_id: ResourceId,
     material_id: ResourceId,
     emissive_id: ResourceId,
-    transmission_id: ResourceId,
+    params_id: ResourceId,
     velocity_id: ResourceId,
     depth_id: ResourceId,
 }
@@ -79,7 +80,7 @@ impl GBufferPass {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         });
 
-        let transmission_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
+        let params_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         });
@@ -99,7 +100,7 @@ impl GBufferPass {
             normal_id,
             material_id,
             emissive_id,
-            transmission_id,
+            params_id,
             velocity_id,
             depth_id,
         };
@@ -121,7 +122,7 @@ impl GBufferPass {
                 normal_id,
                 material_id,
                 emissive_id,
-                transmission_id,
+                params_id,
                 velocity_id,
                 depth_id,
             },
@@ -145,7 +146,7 @@ impl PassDesc for GBufferPass {
             self.normal_id,
             self.material_id,
             self.emissive_id,
-            self.transmission_id,
+            self.params_id,
             self.velocity_id,
             self.depth_id,
         ]
@@ -278,7 +279,7 @@ impl Pass for GBufferPass {
         let normal_view = ctx.views[&self.normal_id];
         let material_view = ctx.views[&self.material_id];
         let emissive_view = ctx.views[&self.emissive_id];
-        let transmission_view = ctx.views[&self.transmission_id];
+        let params_view = ctx.views[&self.params_id];
         let velocity_view = ctx.views[&self.velocity_id];
 
         if self.pipeline.is_none() {
@@ -456,7 +457,7 @@ impl Pass for GBufferPass {
                     },
                 }),
                 Some(wgpu::RenderPassColorAttachment {
-                    view: transmission_view,
+                    view: params_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
