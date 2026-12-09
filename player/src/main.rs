@@ -166,6 +166,8 @@ fn render_flags(project: &Project) -> RenderDebugFlags {
     flags.set_quality(project.quality.tier);
     let image = &project.image;
     flags.bloom_intensity = image.bloom_intensity;
+    flags.camera_motion_blur = image.camera_motion_blur;
+    flags.shutter_angle = image.shutter_angle;
     flags.white_balance = image.white_balance;
     flags.tint = image.tint;
     flags.saturation = image.saturation;

@@ -18,7 +18,15 @@ pub struct Camera {
     pub auto_exposure: bool,
     /// Blur by distance from the focus, like a lens (`pass::dof`); `None` keeps everything sharp.
     pub depth_of_field: Option<DepthOfField>,
+    /// Exposure time (s) of a physical camera, which sets how long moving things smear
+    /// (`pass::motion_blur`); `None` uses the shutter angle setting.
+    pub shutter_speed: Option<f32>,
+    /// The world time (s) the last tick advanced, which motion vectors span; set by `tick`.
+    pub frame_time: f32,
 }
+
+/// `Camera::frame_time` until the first tick.
+pub const DEFAULT_FRAME_TIME: f32 = 1.0 / 60.0;
 
 /// 35 mm full frame: 24 mm tall. The sensor size turns the field of view into a focal length.
 pub const FULL_FRAME_SENSOR_HEIGHT: f32 = 0.024;
@@ -86,7 +94,11 @@ impl Camera {
     }
 }
 
-impl Entity for Camera {}
+impl Entity for Camera {
+    fn tick(&mut self, delta: f32) {
+        self.frame_time = delta;
+    }
+}
 
 impl Controllable for Camera {
     fn translate(&mut self, delta: Vec3) {

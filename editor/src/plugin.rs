@@ -193,6 +193,8 @@ impl EditorPlugin {
             exposure: 1.0,
             auto_exposure: false,
             depth_of_field: None,
+            shutter_speed: None,
+            frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
         });
         self.camera_controller = Some(EditorCameraController::new(camera_key));
 
@@ -937,6 +939,7 @@ impl EditorPlugin {
                 cam.exposure = edit.physical.map_or(project_exposure, |p| p.exposure());
                 cam.auto_exposure = auto_exposure && edit.physical.is_none();
                 cam.depth_of_field = edit.physical.and_then(|p| p.depth_of_field());
+                cam.shutter_speed = edit.physical.map(|p| p.shutter_speed);
             }
             None => {
                 cam.fovy = EDITOR_FOV_Y_DEG.to_radians();
@@ -944,6 +947,7 @@ impl EditorPlugin {
                 cam.far = EDITOR_FAR;
                 cam.aspect = None;
                 cam.depth_of_field = None;
+                cam.shutter_speed = None;
             }
         }
     }

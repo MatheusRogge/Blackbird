@@ -19,6 +19,7 @@ use rendering::{
         particles::ParticlesPass,
         bloom::BloomPass,
         dof::DofPass,
+        motion_blur::MotionBlurPass,
         exposure::{ExposurePass, SharedExposure},
         present::PresentPass,
         probe_atlas::{ProbeAtlasPass, ProbeGridConfig},
@@ -283,8 +284,19 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);
 
+        let (motion_blur_pass, motion_blur_id) = MotionBlurPass::new(
+            &mut graph,
+            taa_id,
+            gbuffer_outputs.depth_id,
+            gbuffer_outputs.velocity_id,
+            camera_buffer_id,
+            ShaderAsset::from_raw(include_str!("../shaders/motion_blur.wgsl")),
+            Arc::clone(&debug_flags),
+        );
+        graph.add_pass(device, motion_blur_pass);
+
         let (dof_pass, dof_id) =
-            DofPass::new(&mut graph, taa_id, gbuffer_outputs.depth_id, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/dof.wgsl")));
+            DofPass::new(&mut graph, motion_blur_id, gbuffer_outputs.depth_id, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/dof.wgsl")));
         graph.add_pass(device, dof_pass);
 
         let (bloom_pass, bloom_id) =

@@ -12,6 +12,7 @@ pub mod light_upload;
 pub mod lighting;
 pub mod material;
 pub mod mipmap;
+pub mod motion_blur;
 pub mod particle_sim;
 pub mod particles;
 pub mod present;

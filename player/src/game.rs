@@ -190,6 +190,8 @@ impl Game {
             exposure: self.project.camera.exposure(),
             auto_exposure: self.project.camera.auto_exposure,
             depth_of_field: None,
+            shutter_speed: None,
+            frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
         });
         drop(world);
         self.walker = Some(Walker::new(key, self.project.camera.move_speed, eye.y));
@@ -232,6 +234,8 @@ impl Game {
                 exposure,
                 auto_exposure,
                 depth_of_field: None,
+                shutter_speed: None,
+                frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
             });
         }
         drop(world);

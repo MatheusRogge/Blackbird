@@ -584,6 +584,8 @@ fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> Has
             exposure: physical.map_or(1.0, |p| p.exposure()),
             auto_exposure: false,
             depth_of_field: physical.and_then(|p| p.depth_of_field()),
+            shutter_speed: physical.map(|p| p.shutter_speed),
+            frame_time: rendering::camera::DEFAULT_FRAME_TIME,
             aspect: perspective.aspect_ratio(),
             up,
             eye,

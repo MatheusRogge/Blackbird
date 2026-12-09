@@ -334,6 +334,12 @@ fn post_processing_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     ui.checkbox(&mut flags.bloom, "Bloom");
     ui.add_enabled(flags.bloom, egui::Slider::new(&mut flags.bloom_intensity, 0.0..=0.3).text("Bloom intensity"))
         .on_hover_text("Share of the light scattered into the glow around bright things.");
+    ui.checkbox(&mut flags.motion_blur, "Motion blur");
+    ui.add_enabled_ui(flags.motion_blur, |ui| {
+        ui.checkbox(&mut flags.camera_motion_blur, "Camera motion blur").on_hover_text("Blur from the camera's own movement too, not only moving objects.");
+        ui.add(egui::Slider::new(&mut flags.shutter_angle, 0.0..=360.0).suffix("°").text("Shutter angle"))
+            .on_hover_text("Share of each frame the shutter is open (180° is film's). Physical cameras use their shutter speed.");
+    });
 }
 
 /// An R G B row of drag values.

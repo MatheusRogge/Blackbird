@@ -46,6 +46,7 @@ pub struct QualityPreset {
     pub shadow_mask: bool,
     pub taa: bool,
     pub bloom: bool,
+    pub motion_blur: bool,
     /// Shadowed lights that get the mask's PCSS and contact shadows (0–4).
     pub shadow_mask_lights: u32,
     /// Local shadow pages rendered per frame beyond the pinned coarse ones (0–64).
@@ -95,6 +96,7 @@ impl QualityPreset {
             shadow_mask: true,
             taa: true,
             bloom: true,
+            motion_blur: true,
             shadow_mask_lights,
             shadow_page_budget,
             ddgi_update_interval,

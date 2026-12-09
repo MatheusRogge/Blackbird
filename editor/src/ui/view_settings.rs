@@ -14,6 +14,8 @@ pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
         apply(&state.view_settings, &state.gi_settings, flags);
         let image = &state.image_settings;
         flags.bloom_intensity = image.bloom_intensity;
+        flags.camera_motion_blur = image.camera_motion_blur;
+        flags.shutter_angle = image.shutter_angle;
         flags.white_balance = image.white_balance;
         flags.tint = image.tint;
         flags.saturation = image.saturation;
@@ -29,6 +31,8 @@ pub fn sync(state: &mut EditorState, flags: &mut RenderDebugFlags) {
     }
     state.image_settings = ImageSettings {
         bloom_intensity: flags.bloom_intensity,
+        camera_motion_blur: flags.camera_motion_blur,
+        shutter_angle: flags.shutter_angle,
         white_balance: flags.white_balance,
         tint: flags.tint,
         saturation: flags.saturation,

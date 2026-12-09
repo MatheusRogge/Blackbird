@@ -56,6 +56,8 @@ impl Plugin for MyGame {
             exposure: 1.0,
             auto_exposure: false,
             depth_of_field: None,
+            shutter_speed: None,
+            frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
         });
 
         self.player_controller.attach(camera_key);

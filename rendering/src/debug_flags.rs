@@ -119,6 +119,13 @@ pub struct RenderDebugFlags {
     pub bloom: bool,
     /// Share of the light bloom scatters (0.04 is a lens's few percent).
     pub bloom_intensity: f32,
+    /// Moving things smear over the shutter's open time (`motion_blur`).
+    pub motion_blur: bool,
+    /// Camera motion smears too, not just moving objects.
+    pub camera_motion_blur: bool,
+    /// Share of a frame the shutter is open, in degrees (360 = the whole frame), for cameras
+    /// without a physical shutter speed.
+    pub shutter_angle: f32,
     /// Colour temperature (K) of the light rendered as white (`present`'s LUT): lower values cool
     /// the image to neutralise warm light. 6500 is neutral.
     pub white_balance: f32,
@@ -195,6 +202,9 @@ impl Default for RenderDebugFlags {
             taa: true,
             bloom: true,
             bloom_intensity: 0.04,
+            motion_blur: true,
+            camera_motion_blur: false,
+            shutter_angle: 180.0,
             white_balance: 6500.0,
             tint: 0.0,
             saturation: 1.0,
@@ -288,6 +298,7 @@ impl RenderDebugFlags {
         self.shadow_mask = p.shadow_mask;
         self.taa = p.taa;
         self.bloom = p.bloom;
+        self.motion_blur = p.motion_blur;
         self.shadow_mask_lights = p.shadow_mask_lights as usize;
         self.shadow_page_budget = p.shadow_page_budget as usize;
         self.ddgi_update_interval = p.ddgi_update_interval;
@@ -330,6 +341,7 @@ mod tests {
             shadow_mask: f.shadow_mask,
             taa: f.taa,
             bloom: f.bloom,
+            motion_blur: f.motion_blur,
             shadow_mask_lights: f.shadow_mask_lights as u32,
             shadow_page_budget: f.shadow_page_budget as u32,
             ddgi_update_interval: f.ddgi_update_interval,
