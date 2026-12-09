@@ -3,6 +3,7 @@ pub mod bloom;
 pub mod bvh_upload;
 pub mod camera;
 pub mod debug_overlay;
+pub mod dof;
 pub mod exposure;
 pub mod fullscreen;
 pub mod cluster_assignment;

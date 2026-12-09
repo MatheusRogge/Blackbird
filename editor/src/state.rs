@@ -6,7 +6,7 @@ use engine_core::entity::EntityKey;
 use gltf_api::Document;
 use ultraviolet::{Mat4, Vec3};
 
-pub use engine::gltf::camera::PhysicalCamera;
+pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};

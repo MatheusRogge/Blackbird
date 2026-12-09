@@ -189,6 +189,7 @@ impl Game {
             far: 10000.0,
             exposure: self.project.camera.exposure(),
             auto_exposure: self.project.camera.auto_exposure,
+            depth_of_field: None,
         });
         drop(world);
         self.walker = Some(Walker::new(key, self.project.camera.move_speed, eye.y));
@@ -230,6 +231,7 @@ impl Game {
                 far: 10000.0,
                 exposure,
                 auto_exposure,
+                depth_of_field: None,
             });
         }
         drop(world);

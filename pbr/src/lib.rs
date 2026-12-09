@@ -18,6 +18,7 @@ use rendering::{
         particle_sim::ParticleSimPass,
         particles::ParticlesPass,
         bloom::BloomPass,
+        dof::DofPass,
         exposure::{ExposurePass, SharedExposure},
         present::PresentPass,
         probe_atlas::{ProbeAtlasPass, ProbeGridConfig},
@@ -282,8 +283,12 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);
 
+        let (dof_pass, dof_id) =
+            DofPass::new(&mut graph, taa_id, gbuffer_outputs.depth_id, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/dof.wgsl")));
+        graph.add_pass(device, dof_pass);
+
         let (bloom_pass, bloom_id) =
-            BloomPass::new(&mut graph, taa_id, ShaderAsset::from_raw(include_str!("../shaders/bloom.wgsl")), Arc::clone(&debug_flags));
+            BloomPass::new(&mut graph, dof_id, ShaderAsset::from_raw(include_str!("../shaders/bloom.wgsl")), Arc::clone(&debug_flags));
         graph.add_pass(device, bloom_pass);
 
         let (debug_overlay_pass, debug_overlay_outputs) = DebugOverlayPass::new(

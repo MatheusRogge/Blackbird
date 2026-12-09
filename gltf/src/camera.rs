@@ -17,12 +17,39 @@ pub struct PhysicalCamera {
     pub aperture: f32,
     pub shutter_speed: f32,
     pub iso: f32,
+    /// Depth of field from the aperture; `None` keeps everything sharp (a pinhole), as
+    /// exposure-only cameras want.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_of_field: Option<FocusSettings>,
 }
 
 impl Default for PhysicalCamera {
     /// "Sunny 16": f/16, 1/125 s, ISO 100.
     fn default() -> Self {
-        Self { aperture: 16.0, shutter_speed: 1.0 / 125.0, iso: 100.0 }
+        Self { aperture: 16.0, shutter_speed: 1.0 / 125.0, iso: 100.0, depth_of_field: None }
+    }
+}
+
+/// How a physical camera focuses, and how its blur is shaped (`rendering::camera::DepthOfField`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FocusSettings {
+    /// Distance in focus (m), unless `autofocus`.
+    pub focus_distance: f32,
+    /// Focus on the nearest surface at the centre of the screen, easing toward it.
+    pub autofocus: bool,
+    /// Depth (m) around the focus that stays fully sharp.
+    pub focus_range: f32,
+    /// Multipliers on the foreground's and the background's blur.
+    pub near_blur: f32,
+    pub far_blur: f32,
+    /// Widest blur, in pixels of a 1080p-tall image (scaled with the output).
+    pub max_blur: f32,
+}
+
+impl Default for FocusSettings {
+    fn default() -> Self {
+        Self { focus_distance: 5.0, autofocus: false, focus_range: 0.0, near_blur: 1.0, far_blur: 1.0, max_blur: 32.0 }
     }
 }
 
@@ -35,6 +62,20 @@ impl PhysicalCamera {
     /// sensor's maximum luminance (Lagarde & de Rousiers, "Moving Frostbite to PBR").
     pub fn exposure(&self) -> f32 {
         1.0 / (1.2 * self.ev100().exp2())
+    }
+
+    /// The renderer's depth of field for this camera, if it has one.
+    pub fn depth_of_field(&self) -> Option<rendering::camera::DepthOfField> {
+        self.depth_of_field.map(|f| rendering::camera::DepthOfField {
+            f_stop: self.aperture,
+            focus_distance: f.focus_distance,
+            autofocus: f.autofocus,
+            focus_range: f.focus_range,
+            near_blur: f.near_blur,
+            far_blur: f.far_blur,
+            max_blur: f.max_blur,
+            sensor_height: rendering::camera::FULL_FRAME_SENSOR_HEIGHT,
+        })
     }
 
     pub fn read(camera: &gltf::Camera<'_>) -> Option<Self> {
@@ -84,7 +125,20 @@ mod tests {
 
         let cameras: Vec<_> = document.cameras().map(|c| PhysicalCamera::read(&c)).collect();
         assert_eq!(cameras[0], None);
-        assert_eq!(cameras[1], Some(PhysicalCamera { aperture: 2.8, shutter_speed: 0.01, iso: 400.0 }));
+        assert_eq!(cameras[1], Some(PhysicalCamera { aperture: 2.8, shutter_speed: 0.01, iso: 400.0, depth_of_field: None }));
         assert_eq!(main_camera(&document.default_scene().unwrap()), Some(1));
+    }
+
+    #[test]
+    fn focus_settings_fill_in_defaults() {
+        let camera: PhysicalCamera = serde_json::from_str(
+            r#"{ "aperture": 1.4, "shutter_speed": 0.01, "iso": 800.0, "depth_of_field": { "focus_distance": 3.0, "autofocus": true } }"#,
+        )
+        .unwrap();
+        let focus = camera.depth_of_field.unwrap();
+        assert_eq!((focus.focus_distance, focus.autofocus), (3.0, true));
+        assert_eq!((focus.focus_range, focus.near_blur, focus.far_blur, focus.max_blur), (0.0, 1.0, 1.0, 32.0));
+        let dof = camera.depth_of_field().unwrap();
+        assert_eq!((dof.f_stop, dof.autofocus), (1.4, true));
     }
 }

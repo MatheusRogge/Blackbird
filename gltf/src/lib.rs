@@ -576,12 +576,14 @@ fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> Has
         let eye = transform.cols[3].xyz();
         let forward = (transform * Vec4::new(0.0, 0.0, -1.0, 0.0)).xyz().normalized();
         let up = (transform * Vec4::new(0.0, 1.0, 0.0, 0.0)).xyz().normalized();
+        let physical = crate::camera::PhysicalCamera::read(&camera);
         let key = world.add_entity(Camera {
             fovy: perspective.yfov(),
             near: perspective.znear(),
             far: perspective.zfar().unwrap_or(crate::camera::INFINITE_FAR),
-            exposure: crate::camera::PhysicalCamera::read(&camera).map_or(1.0, |p| p.exposure()),
+            exposure: physical.map_or(1.0, |p| p.exposure()),
             auto_exposure: false,
+            depth_of_field: physical.and_then(|p| p.depth_of_field()),
             aspect: perspective.aspect_ratio(),
             up,
             eye,

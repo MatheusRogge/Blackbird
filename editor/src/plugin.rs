@@ -192,6 +192,7 @@ impl EditorPlugin {
             far: EDITOR_FAR,
             exposure: 1.0,
             auto_exposure: false,
+            depth_of_field: None,
         });
         self.camera_controller = Some(EditorCameraController::new(camera_key));
 
@@ -935,12 +936,14 @@ impl EditorPlugin {
                 cam.aspect = edit.aspect;
                 cam.exposure = edit.physical.map_or(project_exposure, |p| p.exposure());
                 cam.auto_exposure = auto_exposure && edit.physical.is_none();
+                cam.depth_of_field = edit.physical.and_then(|p| p.depth_of_field());
             }
             None => {
                 cam.fovy = EDITOR_FOV_Y_DEG.to_radians();
                 cam.near = EDITOR_NEAR;
                 cam.far = EDITOR_FAR;
                 cam.aspect = None;
+                cam.depth_of_field = None;
             }
         }
     }

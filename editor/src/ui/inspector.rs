@@ -12,7 +12,7 @@ use super::animation::KeyButtons;
 use crate::animation::{self, EditorTarget};
 use crate::math::{euler_to_quat, quat_to_euler};
 use crate::state::{
-    CameraEdit, EditorObject, EditorState, LightData, LightDataExt, NodeEdit, NodeKind, ObjectKind, PhysicalCamera,
+    CameraEdit, EditorObject, EditorState, LightData, LightDataExt, NodeEdit, NodeKind, ObjectKind, FocusSettings, PhysicalCamera,
     SceneNode, Selection, Shape, ShapeMaterial,
 };
 
@@ -630,6 +630,37 @@ fn draw_camera(
                         ui.label("ISO");
                         ui.add(egui::DragValue::new(&mut p.iso).speed(10.0).range(25.0..=102_400.0));
                         ui.end_row();
+
+                        let mut dof = p.depth_of_field.is_some();
+                        if ui.checkbox(&mut dof, "Depth of field").on_hover_text("Blur by distance from the focus, from the aperture (wider = shallower).").changed() {
+                            p.depth_of_field = dof.then(FocusSettings::default);
+                        }
+                        ui.end_row();
+
+                        if let Some(focus) = &mut p.depth_of_field {
+                            ui.label("Focus");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(!focus.autofocus, egui::DragValue::new(&mut focus.focus_distance).speed(0.05).range(0.1..=1000.0).suffix(" m"));
+                                ui.checkbox(&mut focus.autofocus, "Auto").on_hover_text("Focus on the nearest surface at the centre of the view, easing toward it.");
+                            });
+                            ui.end_row();
+
+                            ui.label("In-focus range").on_hover_text("Depth around the focus that stays fully sharp; blur grows from its edges.");
+                            ui.add(egui::DragValue::new(&mut focus.focus_range).speed(0.05).range(0.0..=1000.0).suffix(" m"));
+                            ui.end_row();
+
+                            ui.label("Near blur").on_hover_text("Strength of the blur in front of the focus (1 = the lens's).");
+                            ui.add(egui::Slider::new(&mut focus.near_blur, 0.0..=2.0));
+                            ui.end_row();
+
+                            ui.label("Far blur").on_hover_text("Strength of the blur behind the focus (1 = the lens's).");
+                            ui.add(egui::Slider::new(&mut focus.far_blur, 0.0..=2.0));
+                            ui.end_row();
+
+                            ui.label("Max blur").on_hover_text("Widest blur, in pixels of a 1080p image. Lower is also cheaper.");
+                            ui.add(egui::Slider::new(&mut focus.max_blur, 2.0..=64.0).suffix(" px"));
+                            ui.end_row();
+                        }
                     });
                 ui.label(egui::RichText::new(format!("EV₁₀₀ {:.1}", p.ev100())).weak());
                 ui.label(egui::RichText::new("Visible through Assume Camera View and in the player.").small().weak());

@@ -9,6 +9,8 @@
 //!   --target x,y,z       point the camera looks at
 //!   --exposure E         linear exposure override (the compensation with --auto-exposure)
 //!   --auto-exposure      adapt the exposure to the frame (`Camera::auto_exposure`)
+//!   --focus D --f-stop N depth of field: focus distance in metres (default 5), f-number (default 2.8)
+//!   --focus-range M --near-blur X --far-blur X --max-blur PX --autofocus   its shaping (defaults 0, 1, 1, 32)
 //!   --quality T          low|medium|high|ultra (default ultra): applies the tier's knobs where it appears, so options after it override them
 //!   --no-specular --no-reflections --no-ssr --no-reflection-probe --no-emissive-lights --no-indirect --no-direct --no-shadows --no-particles
 //!   --no-ao --no-contact-shadows --no-shadow-mask --no-traced-reflections --no-taa --no-bloom
@@ -42,7 +44,7 @@ use anyhow::{Context, Result, bail};
 use engine::assets::{AssetManager, DirectorySource};
 use engine::gltf::objects::{self, ObjectKind, PLAYER_EYE_HEIGHT};
 use engine::gltf::{GLTFAsset, GltfScene, lights};
-use engine::rendering::camera::Camera;
+use engine::rendering::camera::{Camera, DepthOfField};
 use engine::rendering::debug_flags::{GBufferView, Look, QualityTier, RenderDebugFlags};
 use engine::pbr::RenderGraphPBRBuilder;
 use engine::rendering::renderer::Renderer;
@@ -66,6 +68,7 @@ struct Options {
     target: Option<Vec3>,
     exposure: Option<f32>,
     auto_exposure: bool,
+    depth_of_field: Option<DepthOfField>,
     reloads: u32,
     burst: u32,
     points: Vec<(Vec3, f32, f32)>,
@@ -101,6 +104,7 @@ fn parse_args() -> Result<Options> {
         target: None,
         exposure: None,
         auto_exposure: false,
+        depth_of_field: None,
         reloads: 0,
         burst: 0,
         points: Vec::new(),
@@ -129,6 +133,18 @@ fn parse_args() -> Result<Options> {
             "--target" => options.target = Some(parse_vec3(&value()?)?),
             "--exposure" => options.exposure = Some(value()?.parse()?),
             "--auto-exposure" => options.auto_exposure = true,
+            "--focus" | "--f-stop" | "--focus-range" | "--near-blur" | "--far-blur" | "--max-blur" | "--autofocus" => {
+                let dof = options.depth_of_field.get_or_insert(DepthOfField::new(2.8, 5.0));
+                match arg.as_str() {
+                    "--focus" => dof.focus_distance = value()?.parse()?,
+                    "--f-stop" => dof.f_stop = value()?.parse()?,
+                    "--focus-range" => dof.focus_range = value()?.parse()?,
+                    "--near-blur" => dof.near_blur = value()?.parse()?,
+                    "--far-blur" => dof.far_blur = value()?.parse()?,
+                    "--max-blur" => dof.max_blur = value()?.parse()?,
+                    _ => dof.autofocus = true,
+                }
+            }
             "--reloads" => options.reloads = value()?.parse()?,
             "--burst" => options.burst = value()?.parse()?,
             "--move" => options.step = parse_vec3(&value()?)?,
@@ -268,6 +284,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             far: 10_000.0,
             exposure: 1.0,
             auto_exposure: false,
+            depth_of_field: None,
         });
     }
 
@@ -282,6 +299,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             far: 10_000.0,
             exposure: 1.0,
             auto_exposure: false,
+            depth_of_field: None,
         });
     }
     let key = world.get_entity_handles::<Camera>()[0].id;
@@ -298,6 +316,9 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
         camera.exposure = exposure;
     }
     camera.auto_exposure = options.auto_exposure;
+    if options.depth_of_field.is_some() {
+        camera.depth_of_field = options.depth_of_field;
+    }
     log::info!("camera eye {:?} target {:?} exposure {}", camera.eye, camera.target, camera.exposure);
     Ok(scenes)
 }
