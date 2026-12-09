@@ -171,7 +171,7 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("Half-resolution shadows", |p| &mut p.shadow_mask),
         ("Temporal AA", |p| &mut p.taa),
     ];
-    const COUNTS: [(&str, Count, u32, u32); 7] = [
+    const COUNTS: [(&str, Count, u32, u32); 8] = [
         ("Render scale (%)", |p| &mut p.render_scale, 50, 100),
         ("Shadowed lights", |p| &mut p.max_shadowed_lights, 0, 32),
         ("Lights with soft shadows", |p| &mut p.shadow_mask_lights, 0, 4),
@@ -179,6 +179,7 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("Emissive mesh lights", |p| &mut p.max_emissive_lights, 0, 32),
         ("GI rays per probe", |p| &mut p.ddgi_rays_per_probe, 32, 128),
         ("GI update interval (frames)", |p| &mut p.ddgi_update_interval, 1, 8),
+        ("Skinned BVH triangles per frame", |p| &mut p.skin_refit_triangles, 0, 100_000),
     ];
 
     let mut open = state.show_quality_panel;

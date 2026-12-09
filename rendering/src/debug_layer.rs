@@ -217,6 +217,8 @@ pub fn performance_controls(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
         .on_hover_text("Local shadow map pages rendered per frame. Fewer leave detail missing longer after things move.");
     ui.add(egui::Slider::new(&mut flags.max_emissive_lights, 0..=MAX_AREA_LIGHTS).text("Emissive lights"))
         .on_hover_text("Flat emissive meshes (signs, screens) that light the scene as area lights, brightest first.");
+    ui.add(egui::Slider::new(&mut flags.skin_refit_triangles, 0..=100_000).step_by(1000.0).text("Skinned BVH triangles / frame"))
+        .on_hover_text("Triangles of animated characters re-posed per frame for GI and traced reflections. 0 keeps their first pose.");
 }
 
 /// Picks a `QualityTier`, applying its knobs; the toggles below can still change them after.

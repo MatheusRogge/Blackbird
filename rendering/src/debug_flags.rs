@@ -127,6 +127,8 @@ pub struct RenderDebugFlags {
     pub max_emissive_lights: usize,
     /// Share of the output the graph renders at, in percent (`Renderer`; `present` upscales).
     pub render_scale: u32,
+    /// Skinned mesh triangles `bvh_upload` re-poses per frame; 0 keeps their first pose.
+    pub skin_refit_triangles: usize,
     pub view:     GBufferView,
 
     pub show_bvh:        bool,
@@ -178,6 +180,7 @@ impl Default for RenderDebugFlags {
             max_shadowed_lights: 32,
             max_emissive_lights: 32,
             render_scale: 100,
+            skin_refit_triangles: 50_000,
             view:     GBufferView::Lit,
 
             show_bvh:        false,
@@ -219,6 +222,7 @@ impl RenderDebugFlags {
         self.ddgi_rays_per_probe = p.ddgi_rays_per_probe;
         self.max_shadowed_lights = p.max_shadowed_lights as usize;
         self.max_emissive_lights = p.max_emissive_lights as usize;
+        self.skin_refit_triangles = p.skin_refit_triangles as usize;
     }
 
     pub fn to_gpu(&self) -> DebugFlagsGpu {
@@ -259,6 +263,7 @@ mod tests {
             ddgi_rays_per_probe: f.ddgi_rays_per_probe,
             max_shadowed_lights: f.max_shadowed_lights as u32,
             max_emissive_lights: f.max_emissive_lights as u32,
+            skin_refit_triangles: f.skin_refit_triangles as u32,
         }
     }
 

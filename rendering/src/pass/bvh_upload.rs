@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use bytemuck::bytes_of;
 use engine_core::world::World;
-use ultraviolet::{Mat4, Vec3};
+use ultraviolet::{Mat4, Vec3, Vec4};
 
 use engine_core::entity::EntityKey;
 
 use crate::{
     arena::BufferRange,
     bounds::Aabb,
+    debug_flags::RenderDebugFlags,
     bvh::{self, BvhInfo, BvhInstance, BvhNode, GpuTriangle, LEAF_FLAG, MAX_BVH_INSTANCES, MAX_BVH_NODES, MAX_BVH_TRIS, TLAS_NODES, pack_emissive},
     graph::{NodeId, RenderGraph},
     light::emissive::SharedEmissiveLights,
@@ -51,8 +52,24 @@ struct Blas {
 
 impl Blas {
     fn new(built: bvh::BvhBuild) -> Self {
-        let bounds = built.nodes.first().map_or(Aabb::empty(), |root| Aabb { min: Vec3::from(root.aabb_min), max: Vec3::from(root.aabb_max) });
+        let bounds = root_bounds(&built.nodes);
         Self { nodes: built.nodes, triangles: built.triangles, bounds, placed: None }
+    }
+
+    /// Writes it at its place in the buffers, its child and triangle indices moved there.
+    fn write(&self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>) {
+        let Some((first_node, first_tri)) = self.placed else { return };
+        let node_base = TLAS_NODES as u32 + first_node;
+        let moved: Vec<BvhNode> = self
+            .nodes
+            .iter()
+            .map(|n| match n.right_or_prim_count & LEAF_FLAG {
+                0 => BvhNode { left_or_first_prim: n.left_or_first_prim + node_base, right_or_prim_count: n.right_or_prim_count + node_base, ..*n },
+                _ => BvhNode { left_or_first_prim: n.left_or_first_prim + first_tri, ..*n },
+            })
+            .collect();
+        nodes.write_at(queue, u64::from(node_base) * NODE_SIZE, bytemuck::cast_slice(&moved));
+        tris.write_at(queue, u64::from(first_tri) * TRI_SIZE, bytemuck::cast_slice(&self.triangles));
     }
 
     fn root(&self) -> Option<u32> {
@@ -61,11 +78,20 @@ impl Blas {
 }
 
 /// A mesh that moved, traced through its own BLAS (local space) while the static one doesn't
-/// hold it where it is.
+/// hold it where it is. Skinned meshes always are, refit to each new pose.
 struct Own {
     geometry: Geometry,
     emissive: u32,
     blas: Blas,
+    pose: Option<Pose>,
+}
+
+/// The pose a skinned mesh's BLAS was last refit to.
+struct Pose {
+    /// Each BLAS triangle's vertex indices, in BLAS order.
+    corners: Vec<[u32; 3]>,
+    joints: Vec<Mat4>,
+    refit_frame: u64,
 }
 
 struct Tracked {
@@ -141,6 +167,7 @@ pub struct BvhUploadPass {
     /// `TextureAsset::mean` per (`TextureAsset::id`, sRGB) for emissives and own BLASes.
     texture_means: TextureMeans,
     emissive_lights: SharedEmissiveLights,
+    debug_flags: Arc<RwLock<RenderDebugFlags>>,
 }
 
 fn pack_unorm4x8(v: [f32; 4]) -> u32 {
@@ -193,6 +220,7 @@ impl BvhUploadPass {
                 ready,
                 texture_means: HashMap::new(),
                 emissive_lights,
+                debug_flags: graph.debug_flags_arc(),
             },
             outputs,
         )
@@ -234,10 +262,8 @@ impl Pass for BvhUploadPass {
         self.frame += 1;
         let frame = self.frame;
         let emitters = self.emissive_lights.read().expect("emissive lights poisoned").clone();
-        // Blended surfaces would block GI rays as if they were solid. Skinned meshes would be
-        // traced in their bind pose: they wait for BLAS refits.
-        let handles: Vec<_> =
-            world.get_entity_handles::<Mesh>().into_iter().filter(|h| !h.entity.is_blended() && h.entity.skin.is_none()).collect();
+        // Blended surfaces would block GI rays as if they were solid.
+        let handles: Vec<_> = world.get_entity_handles::<Mesh>().into_iter().filter(|h| !h.entity.is_blended()).collect();
 
         // New meshes count as still: they wait for the static build, as the flat BVH's did.
         let mut emissive_changed = Vec::new();
@@ -249,7 +275,8 @@ impl Pass for BvhUploadPass {
                 Tracked {
                     transform: mesh.transform,
                     geometry: geometry_of(mesh),
-                    still_frames: SETTLE_FRAMES,
+                    // Skinned meshes never go into the static BLAS: their pose changes it.
+                    still_frames: if mesh.skin.is_some() { 0 } else { SETTLE_FRAMES },
                     emissive,
                     seen: frame,
                     own: None,
@@ -257,7 +284,7 @@ impl Pass for BvhUploadPass {
             });
             tracked.seen = frame;
             let was_still = tracked.still_frames >= SETTLE_FRAMES;
-            if tracked.transform == mesh.transform {
+            if tracked.transform == mesh.transform && mesh.skin.is_none() {
                 tracked.still_frames = tracked.still_frames.saturating_add(1);
             } else {
                 tracked.transform = mesh.transform;
@@ -328,10 +355,20 @@ impl Pass for BvhUploadPass {
             if in_static {
                 tracked.own = None;
             } else if !tracked.own.as_ref().is_some_and(|o| same_geometry(&o.geometry, mesh)) {
-                let blas = Blas::new(bvh::build(mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, false)));
-                tracked.own = Some(Own { geometry: geometry_of(mesh), emissive: tracked.emissive, blas });
+                let (blas, pose) = match &mesh.skin {
+                    Some(skin) => {
+                        let positions = skinned_positions(mesh);
+                        let (triangles, corners) = mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, Space::Posed(&positions));
+                        let built = bvh::build(triangles);
+                        let corners = built.order.iter().map(|&i| corners[i as usize]).collect();
+                        (Blas::new(built), Some(Pose { corners, joints: skin.joint_matrices.clone(), refit_frame: frame }))
+                    }
+                    None => (Blas::new(bvh::build(mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, Space::Local).0)), None),
+                };
+                tracked.own = Some(Own { geometry: geometry_of(mesh), emissive: tracked.emissive, blas, pose });
             }
         }
+        self.refit_skins(queue, nodes_buf, tris_buf, world, &handles);
 
         self.place(queue, nodes_buf, tris_buf);
         // A new static BLAS carries the emissives of when it was requested.
@@ -360,6 +397,44 @@ impl BvhUploadPass {
         self.static_blas.iter_mut().map(|s| &mut s.blas).chain(self.tracked.values_mut().filter_map(|t| t.own.as_mut().map(|o| &mut o.blas)))
     }
 
+    /// Re-poses skinned meshes whose joints moved, least recently refit first, up to
+    /// `RenderDebugFlags::skin_refit_triangles` (at least one mesh unless it is 0): their triangles
+    /// are skinned on the CPU as `skinning.wgsl` does and the BLAS refit to them, written in place
+    /// if it is placed. GI and traced reflections tolerate a pose a few frames old. Osaka's 248
+    /// skinned meshes at 50 000 triangles a frame: 1.2 ms skinning, 0.55 refit, 1.3 upload (release).
+    fn refit_skins(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>, world: &World, handles: &[engine_core::world::EntityHandle<'_, Mesh>]) {
+        let mut posed: Vec<(u64, EntityKey)> = handles
+            .iter()
+            .filter_map(|h| {
+                let skin = h.entity.skin.as_ref()?;
+                let pose = self.tracked.get(&h.id)?.own.as_ref()?.pose.as_ref()?;
+                (pose.joints != skin.joint_matrices).then_some((pose.refit_frame, h.id))
+            })
+            .collect();
+        posed.sort_unstable_by_key(|&(refit_frame, _)| refit_frame);
+        let limit = self.debug_flags.read().expect("debug_flags poisoned").skin_refit_triangles;
+        let mut budget = limit;
+        for (_, key) in posed {
+            let (Some(mesh), Some(own)) = (world.get_entity::<Mesh>(key), self.tracked.get_mut(&key).and_then(|t| t.own.as_mut())) else {
+                continue;
+            };
+            let (Some(skin), Some(pose)) = (&mesh.skin, own.pose.as_mut()) else { continue };
+            if own.blas.triangles.len() > budget && (budget < limit || limit == 0) {
+                break;
+            }
+            budget = budget.saturating_sub(own.blas.triangles.len());
+            let positions = skinned_positions(mesh);
+            for (triangle, corners) in own.blas.triangles.iter_mut().zip(&pose.corners) {
+                [triangle.v0, triangle.v1, triangle.v2] = corners.map(|i| positions[i as usize]);
+            }
+            bvh::refit_blas(&mut own.blas.nodes, &own.blas.triangles);
+            own.blas.bounds = root_bounds(&own.blas.nodes);
+            pose.joints.clone_from(&skin.joint_matrices);
+            pose.refit_frame = self.frame;
+            own.blas.write(queue, nodes, tris);
+        }
+    }
+
     /// Uploads each unplaced BLAS after the last placed one, compacting every BLAS from the start
     /// when they don't fit. A BLAS that can't fit at all stays unplaced, out of the TLAS.
     fn place(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>) {
@@ -382,18 +457,8 @@ impl BvhUploadPass {
                 continue;
             }
             let (first_node, first_tri) = cursor;
-            let node_base = TLAS_NODES as u32 + first_node;
-            let moved: Vec<BvhNode> = blas
-                .nodes
-                .iter()
-                .map(|n| match n.right_or_prim_count & LEAF_FLAG {
-                    0 => BvhNode { left_or_first_prim: n.left_or_first_prim + node_base, right_or_prim_count: n.right_or_prim_count + node_base, ..*n },
-                    _ => BvhNode { left_or_first_prim: n.left_or_first_prim + first_tri, ..*n },
-                })
-                .collect();
-            nodes.write_at(queue, u64::from(node_base) * NODE_SIZE, bytemuck::cast_slice(&moved));
-            tris.write_at(queue, u64::from(first_tri) * TRI_SIZE, bytemuck::cast_slice(&blas.triangles));
             blas.placed = Some((first_node, first_tri));
+            blas.write(queue, nodes, tris);
             cursor = (first_node + node_count, first_tri + tri_count);
         }
         self.cursor = cursor;
@@ -523,7 +588,7 @@ fn build_static(StaticRequest(meshes): StaticRequest, means: &mut TextureMeans) 
     let mut members = Vec::with_capacity(meshes.len());
     for (key, mesh, emissive) in meshes {
         let first = triangles.len();
-        triangles.extend(mesh_triangles(&mesh, means, emissive, true));
+        triangles.extend(mesh_triangles(&mesh, means, emissive, Space::World).0);
         owner.resize(triangles.len(), members.len());
         members.push((key, StaticMember { transform: mesh.transform, geometry: geometry_of(&mesh), emissive, triangles: Vec::with_capacity(triangles.len() - first) }));
     }
@@ -544,11 +609,19 @@ fn texture_mean(texture: &Option<Arc<TextureAsset>>, srgb: bool, means: &mut Tex
     texture.as_ref().map_or([1.0; 4], |t| *means.entry((t.id(), srgb)).or_insert_with(|| t.mean(srgb)))
 }
 
-/// The mesh's triangles, in world space or its own. Probe rays can't sample textures, so each
-/// carries its material factors times the average of its textures. Front faces wind
-/// counter-clockwise: world-space triangles of mirrored meshes swap two vertices, local ones keep
+/// Where `mesh_triangles` puts the vertices.
+enum Space<'a> {
+    World,
+    Local,
+    /// These positions, one per vertex (a skinned pose).
+    Posed(&'a [[f32; 3]]),
+}
+
+/// The mesh's triangles, in `space`, and each one's vertex indices. Probe rays can't sample
+/// textures, so each carries its material factors times the average of its textures. Front faces
+/// wind counter-clockwise: world-space triangles of mirrored meshes swap two vertices, others keep
 /// the authored winding (the traversal's inverse-transpose normal keeps them facing out).
-fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, world_space: bool) -> Vec<GpuTriangle> {
+fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: Space<'_>) -> (Vec<GpuTriangle>, Vec<[u32; 3]>) {
     let albedo_mean = texture_mean(&mesh.albedo_texture, true, means);
     let mr_mean = texture_mean(&mesh.metallic_roughness_texture, false, means);
     let factors = &mesh.material;
@@ -558,12 +631,17 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, world_sp
     // Cut-out texels pass `alpha × base color alpha >= cutoff`.
     let cutout = mesh.alpha_cutoff().map(|cutoff| (cutoff, factors.base_color[3]));
     let double_sided = if mesh.double_sided { 1.0 } else { 0.0 };
-    let mirrored = world_space && mesh.transform.determinant() < 0.0;
-    let position = |v: &Vertex| -> [f32; 3] {
-        if world_space { mesh.transform.transform_point3(Vec3::from(v.position)).into() } else { v.position }
-    };
+    let mirrored = matches!(space, Space::World) && mesh.transform.determinant() < 0.0;
     let verts = &mesh.vertices;
+    let position = |i: usize| -> [f32; 3] {
+        match space {
+            Space::World => mesh.transform.transform_point3(Vec3::from(verts[i].position)).into(),
+            Space::Local => verts[i].position,
+            Space::Posed(positions) => positions[i],
+        }
+    };
     let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
+    let mut corners = Vec::with_capacity(mesh.indices.len() / 3);
     for &[i0, i1, i2] in mesh.indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
         let (i1, i2) = if mirrored { (i2, i1) } else { (i1, i2) };
@@ -583,15 +661,40 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, world_sp
         }
         let color = |c: usize| (verts[i0].color[c] + verts[i1].color[c] + verts[i2].color[c]) / 3.0;
         triangles.push(GpuTriangle {
-            v0: position(&verts[i0]),
+            v0: position(i0),
             albedo_metallic: pack_unorm4x8([albedo[0] * color(0), albedo[1] * color(1), albedo[2] * color(2), metallic]),
-            v1: position(&verts[i1]),
+            v1: position(i1),
             roughness_coverage: pack_unorm4x8([roughness, coverage, double_sided, 0.0]),
-            v2: position(&verts[i2]),
+            v2: position(i2),
             emissive,
         });
+        corners.push([i0, i1, i2].map(|i| i as u32));
     }
-    triangles
+    (triangles, corners)
+}
+
+/// The mesh's vertex positions as `skinning.wgsl` poses them: each blended from its joints'
+/// matrices by its weights (a joint the skin doesn't supply stays at its bind pose). A skin without
+/// a weight per vertex isn't applied, as in the geometry arena.
+fn skinned_positions(mesh: &Mesh) -> Vec<[f32; 3]> {
+    let Some(skin) = mesh.skin.as_ref().filter(|s| s.weights.len() == mesh.vertices.len()) else {
+        return mesh.vertices.iter().map(|v| v.position).collect();
+    };
+    let joint = |j: u32| skin.joint_matrices.get(j as usize).copied().unwrap_or_else(Mat4::identity);
+    mesh.vertices
+        .iter()
+        .zip(skin.weights.iter())
+        .map(|(v, w)| {
+            let p = Vec4::new(v.position[0], v.position[1], v.position[2], 1.0);
+            let blended = (0..4).filter(|&k| w.weights[k] != 0.0).fold(Vec4::zero(), |sum, k| sum + joint(w.joints[k]) * p * w.weights[k]);
+            blended.truncated().into()
+        })
+        .collect()
+}
+
+/// The box of a BLAS's root, empty for an empty BLAS.
+fn root_bounds(nodes: &[BvhNode]) -> Aabb {
+    nodes.first().map_or(Aabb::empty(), |root| Aabb { min: Vec3::from(root.aabb_min), max: Vec3::from(root.aabb_max) })
 }
 
 /// The mesh's packed emitted radiance: factor × strength × its emissive texture's mean, flagged
@@ -600,4 +703,29 @@ fn emissive_of(key: EntityKey, mesh: &Mesh, emitters: &HashSet<EntityKey>, textu
     let mean = texture_mean(&mesh.emissive_texture, true, texture_means);
     let factors = &mesh.material;
     pack_emissive(std::array::from_fn(|c| factors.emissive[c] * factors.emissive_strength * mean[c]), emitters.contains(&key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{Skin, SkinWeights};
+
+    #[test]
+    fn skinned_positions_blend_joints_like_the_shader() {
+        let vertex = |x: f32| Vertex { position: [x, 0.0, 0.0], normal: [0.0; 3], color: [1.0; 3], uv: [0.0; 2], tangent: [0.0; 4] };
+        let weights = [
+            SkinWeights { joints: [0, 1, 0, 0], weights: [0.5, 0.5, 0.0, 0.0] },
+            // Joint 7 isn't supplied: it stays at its bind pose.
+            SkinWeights { joints: [7, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+        ];
+        let mesh = Mesh {
+            vertices: Arc::new([vertex(1.0), vertex(2.0)]),
+            skin: Some(Skin {
+                weights: Arc::new(weights),
+                joint_matrices: vec![Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)), Mat4::from_translation(Vec3::new(0.0, 0.0, 4.0))],
+            }),
+            ..Mesh::default()
+        };
+        assert_eq!(skinned_positions(&mesh), [[1.0, 1.0, 2.0], [2.0, 0.0, 0.0]]);
+    }
 }

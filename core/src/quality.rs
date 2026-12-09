@@ -60,6 +60,8 @@ pub struct QualityPreset {
     pub max_shadowed_lights: u32,
     /// Flat emissive meshes turned into area lights, brightest first (0–32).
     pub max_emissive_lights: u32,
+    /// Skinned mesh triangles re-posed in the GI BVH per frame; 0 keeps their first pose.
+    pub skin_refit_triangles: u32,
 }
 
 impl QualityPreset {
@@ -77,6 +79,12 @@ impl QualityPreset {
             QualityTier::Medium => (90, 96, 20, 24),
             QualityTier::High | QualityTier::Ultra => (100, 128, 32, 32),
         };
+        let skin_refit_triangles = match tier {
+            QualityTier::Low => 10_000,
+            QualityTier::Medium => 20_000,
+            QualityTier::High => 35_000,
+            QualityTier::Ultra => 50_000,
+        };
         Self {
             ssr: true,
             traced_reflections: detail,
@@ -92,6 +100,7 @@ impl QualityPreset {
             ddgi_rays_per_probe,
             max_shadowed_lights,
             max_emissive_lights,
+            skin_refit_triangles,
         }
     }
 }

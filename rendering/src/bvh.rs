@@ -161,6 +161,26 @@ mod tests {
     }
 
     #[test]
+    fn a_refit_blas_holds_its_moved_triangles() {
+        let tri = |x: f32, y: f32, z: f32| GpuTriangle {
+            v0: [x, y, z],
+            albedo_metallic: 0,
+            v1: [x + 0.5, y, z],
+            roughness_coverage: 0,
+            v2: [x, y + 0.5, z],
+            emissive: 0,
+        };
+        let mut built = build((0..400).map(|i| tri((i % 20) as f32, (i / 20) as f32, 0.0)).collect());
+        for (i, t) in built.triangles.iter_mut().enumerate() {
+            *t = tri(i as f32 * 0.3, (i % 7) as f32 * 2.0, (i % 11) as f32);
+        }
+        refit_blas(&mut built.nodes, &built.triangles);
+        let prims: Vec<_> = built.triangles.iter().map(|t| (triangle_box(t), t.v0)).collect();
+        let slots = Tree { nodes: built.nodes, order: (0..prims.len() as u32).collect() };
+        check(&slots, &prims, LEAF_SIZE);
+    }
+
+    #[test]
     fn a_full_tlas_fits_its_depth() {
         let instances: Vec<_> = (0..MAX_BVH_INSTANCES as u32).map(|i| triangle([i as f32, (i % 7) as f32, 0.0], 0.5)).collect();
         assert!(check(&tree(&instances, 1, MAX_TLAS_DEPTH), &instances, 1) <= MAX_TLAS_DEPTH);
@@ -206,10 +226,7 @@ type Box3 = ([f32; 3], [f32; 3]);
 
 /// A BLAS over `triangles`, reordered to match its leaves.
 pub fn build(triangles: Vec<GpuTriangle>) -> BvhBuild {
-    let boxes: Vec<Box3> = triangles
-        .iter()
-        .map(|t| (std::array::from_fn(|k| t.v0[k].min(t.v1[k]).min(t.v2[k])), std::array::from_fn(|k| t.v0[k].max(t.v1[k]).max(t.v2[k]))))
-        .collect();
+    let boxes: Vec<Box3> = triangles.iter().map(triangle_box).collect();
     let centroids: Vec<[f32; 3]> =
         triangles.iter().map(|t| std::array::from_fn(|k| (t.v0[k] + t.v1[k] + t.v2[k]) / 3.0)).collect();
     let tree = build_tree(&boxes, &centroids, LEAF_SIZE, MAX_BVH_DEPTH);
@@ -223,22 +240,39 @@ pub fn build_tlas(boxes: &[Box3]) -> Tree {
 }
 
 /// Moves `tree`'s boxes to `boxes` (the same primitives, moved) without changing its shape: the
-/// leaves take their primitive's box and every parent the union of its children's. Parents come
-/// before their children, so one pass from the end reaches each child before its parent.
+/// leaves take their primitive's box and every parent the union of its children's.
 pub fn refit(tree: &mut Tree, boxes: &[Box3]) {
-    for index in (0..tree.nodes.len()).rev() {
-        let node = tree.nodes[index];
+    let order = &tree.order;
+    refit_nodes(&mut tree.nodes, |first, count| order[first..first + count].iter().map(|&p| boxes[p as usize]).fold(EMPTY, union));
+}
+
+/// Refits a BLAS (`BvhBuild::nodes`) to its `triangles`, moved in place (same order, e.g. a skinned
+/// mesh's new pose). Refits keep the tree built for the old positions, so traversal slows as the
+/// shape drifts from it.
+pub fn refit_blas(nodes: &mut [BvhNode], triangles: &[GpuTriangle]) {
+    refit_nodes(nodes, |first, count| triangles[first..first + count].iter().map(triangle_box).fold(EMPTY, union));
+}
+
+/// Parents come before their children, so one pass from the end reaches each child before its
+/// parent. `leaf` gives the box of a leaf's primitives (first slot, count).
+fn refit_nodes(nodes: &mut [BvhNode], leaf: impl Fn(usize, usize) -> Box3) {
+    for index in (0..nodes.len()).rev() {
+        let node = nodes[index];
         let (lo, hi) = if node.right_or_prim_count & LEAF_FLAG != 0 {
-            let first = node.left_or_first_prim as usize;
-            let count = (node.right_or_prim_count & !LEAF_FLAG) as usize;
-            tree.order[first..first + count].iter().map(|&p| boxes[p as usize]).fold(([f32::MAX; 3], [f32::MIN; 3]), union)
+            leaf(node.left_or_first_prim as usize, (node.right_or_prim_count & !LEAF_FLAG) as usize)
         } else {
-            let [l, r] = [node.left_or_first_prim, node.right_or_prim_count].map(|c| tree.nodes[c as usize]);
+            let [l, r] = [node.left_or_first_prim, node.right_or_prim_count].map(|c| nodes[c as usize]);
             union((l.aabb_min, l.aabb_max), (r.aabb_min, r.aabb_max))
         };
-        tree.nodes[index].aabb_min = lo;
-        tree.nodes[index].aabb_max = hi;
+        nodes[index].aabb_min = lo;
+        nodes[index].aabb_max = hi;
     }
+}
+
+const EMPTY: Box3 = ([f32::MAX; 3], [f32::MIN; 3]);
+
+fn triangle_box(t: &GpuTriangle) -> Box3 {
+    (std::array::from_fn(|k| t.v0[k].min(t.v1[k]).min(t.v2[k])), std::array::from_fn(|k| t.v0[k].max(t.v1[k]).max(t.v2[k])))
 }
 
 fn union((a_lo, a_hi): Box3, (b_lo, b_hi): Box3) -> Box3 {
