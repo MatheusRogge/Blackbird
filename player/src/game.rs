@@ -188,6 +188,7 @@ impl Game {
             near: 0.01,
             far: 10000.0,
             exposure: self.project.camera.exposure(),
+            auto_exposure: self.project.camera.auto_exposure,
         });
         drop(world);
         self.walker = Some(Walker::new(key, self.project.camera.move_speed, eye.y));
@@ -198,6 +199,7 @@ impl Game {
     /// settings the project's exposure, and falls back to a default camera.
     fn ensure_camera(&mut self, engine: &mut Engine) {
         let exposure = self.project.camera.exposure();
+        let auto_exposure = self.project.camera.auto_exposure;
         let mut world = engine.world();
         if let Some(scene) = &self.scene {
             let document = scene.document();
@@ -212,6 +214,7 @@ impl Game {
                     && let Some(camera) = world.get_entity_mut::<Camera>(key)
                 {
                     camera.exposure = exposure;
+                    camera.auto_exposure = auto_exposure;
                 }
             }
         }
@@ -226,6 +229,7 @@ impl Game {
                 near: 0.01,
                 far: 10000.0,
                 exposure,
+                auto_exposure,
             });
         }
         drop(world);

@@ -581,6 +581,7 @@ fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> Has
             near: perspective.znear(),
             far: perspective.zfar().unwrap_or(crate::camera::INFINITE_FAR),
             exposure: crate::camera::PhysicalCamera::read(&camera).map_or(1.0, |p| p.exposure()),
+            auto_exposure: false,
             aspect: perspective.aspect_ratio(),
             up,
             eye,

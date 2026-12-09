@@ -18,7 +18,7 @@ use crate::{
         shadow_slots::{ShadowCandidate, ShadowSlots},
     },
     mesh::Mesh,
-    pass::{PassContext, Pass, PassDesc},
+    pass::{PassContext, Pass, PassDesc, exposure::{SharedExposure, camera_exposure}},
     resource::{ResourceDescriptor, ResourceId},
 };
 
@@ -79,6 +79,7 @@ pub struct LightUploadPass {
     /// The slots picked this frame, for `ShadowPass` to render.
     shadow_casters: SharedShadowCasters,
     shadow_slots: ShadowSlots,
+    exposure: SharedExposure,
 }
 
 impl LightUploadPass {
@@ -87,6 +88,7 @@ impl LightUploadPass {
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
         shadow_casters: SharedShadowCasters,
         emissive_lights: SharedEmissiveLights,
+        exposure: SharedExposure,
     ) -> (Self, LightBuffers) {
         let point_buffer_id = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
             size: (MAX_POINT_LIGHTS * size_of::<GpuPointLight>()) as u64,
@@ -135,6 +137,7 @@ impl LightUploadPass {
             debug_flags,
             shadow_casters,
             shadow_slots: ShadowSlots::default(),
+            exposure,
             buffers: LightBuffers {
                 point_buffer_id,
                 spot_buffer_id,
@@ -237,6 +240,7 @@ impl Pass for LightUploadPass {
             return;
         };
         let view = camera.view_matrix();
+        let exposure = camera_exposure(camera, &self.exposure);
 
         let to_vs = |p: ultraviolet::Vec3| -> [f32; 3] {
             let v = view * Vec4::new(p.x, p.y, p.z, 1.0);
@@ -281,7 +285,7 @@ impl Pass for LightUploadPass {
                 intensity: l.intensity,
                 source_radius: l.source_radius,
                 shadow_slot: SHADOW_SLOT_NONE,
-                cull_range: cull_range(l.intensity, l.radius, camera.exposure),
+                cull_range: cull_range(l.intensity, l.radius, exposure),
                 _pad: 0.0,
             })
             .collect();
@@ -299,7 +303,7 @@ impl Pass for LightUploadPass {
                 intensity: l.intensity,
                 source_radius: l.source_radius,
                 shadow_slot: SHADOW_SLOT_NONE,
-                cull_range: cull_range(l.intensity, l.radius, camera.exposure),
+                cull_range: cull_range(l.intensity, l.radius, exposure),
             })
             .collect();
 

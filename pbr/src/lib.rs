@@ -17,6 +17,7 @@ use rendering::{
         lighting::LightingPass,
         particle_sim::ParticleSimPass,
         particles::ParticlesPass,
+        exposure::{ExposurePass, SharedExposure},
         present::PresentPass,
         probe_atlas::{ProbeAtlasPass, ProbeGridConfig},
         probe_trace::ProbeTracePass,
@@ -73,8 +74,9 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let shadow_casters: SharedShadowCasters = Arc::default();
         let emissive_lights: SharedEmissiveLights = Arc::default();
         let page_requests: SharedPageRequests = Arc::default();
+        let exposure: SharedExposure = Arc::default();
         let (light_upload_pass, light_buffers) =
-            LightUploadPass::new(&mut graph, Arc::clone(&debug_flags), Arc::clone(&shadow_casters), Arc::clone(&emissive_lights));
+            LightUploadPass::new(&mut graph, Arc::clone(&debug_flags), Arc::clone(&shadow_casters), Arc::clone(&emissive_lights), Arc::clone(&exposure));
         graph.add_pass(device, light_upload_pass);
 
         let (bvh_pass, bvh_outputs) = BvhUploadPass::new(&mut graph, emissive_lights);
@@ -130,7 +132,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         graph.add_pass(device, ao_pass);
 
         let (cluster_pass, cluster_outputs) =
-            ClusterAssignmentPass::new(&mut graph, &light_buffers, ShaderAsset::from_raw(include_str!("../shaders/cluster_assignment.wgsl")));
+            ClusterAssignmentPass::new(&mut graph, &light_buffers, ShaderAsset::from_raw(include_str!("../shaders/cluster_assignment.wgsl")), Arc::clone(&exposure));
         graph.add_pass(device, cluster_pass);
 
         let (reflection_probe_pass, reflection_outputs) = ReflectionProbePass::new(
@@ -274,6 +276,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, particles_pass);
+        graph.add_pass(device, ExposurePass::new(particles_id, exposure));
 
         let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);

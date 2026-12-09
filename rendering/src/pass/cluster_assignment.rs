@@ -5,6 +5,7 @@ use crate::{
     camera::Camera,
     graph::{NodeId, RenderGraph},
     light::{MAX_POINT_LIGHTS, MAX_SKY_LIGHTS, PointLight, SkyLight},
+    pass::exposure::{SharedExposure, camera_exposure},
     pass::light_upload::LightBuffers,
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
@@ -60,6 +61,7 @@ pub struct ClusterAssignmentPass {
     bind_group_layout: Option<wgpu::BindGroupLayout>,
     // Cached once — all bound resources are buffers that never move.
     bind_group: Option<wgpu::BindGroup>,
+    exposure: SharedExposure,
 }
 
 impl ClusterAssignmentPass {
@@ -67,6 +69,7 @@ impl ClusterAssignmentPass {
         graph: &mut RenderGraph,
         light_buffers: &LightBuffers,
         shader: ShaderAsset,
+        exposure: SharedExposure,
     ) -> (Self, ClusterOutputs) {
         let cluster_params_id = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
             size: std::mem::size_of::<ClusterParams>() as u64,
@@ -91,6 +94,7 @@ impl ClusterAssignmentPass {
 
         (
             Self {
+                exposure,
                 node_id: None,
                 point_buffer_id: light_buffers.point_buffer_id,
                 cluster_params_id,
@@ -180,7 +184,7 @@ impl Pass for ClusterAssignmentPass {
             debug_mode: 0,
             num_sky_lights,
             inv_view: inv_view_arr,
-            exposure: camera.exposure,
+            exposure: camera_exposure(camera, &self.exposure),
             _pad: [0.0; 3],
         };
 

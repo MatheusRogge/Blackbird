@@ -7,7 +7,8 @@
 //!   --stats              print per-pass CPU/GPU timings after every frame
 //!   --eye x,y,z          camera position (default: the scene's main camera)
 //!   --target x,y,z       point the camera looks at
-//!   --exposure E         linear exposure override
+//!   --exposure E         linear exposure override (the compensation with --auto-exposure)
+//!   --auto-exposure      adapt the exposure to the frame (`Camera::auto_exposure`)
 //!   --quality T          low|medium|high|ultra (default ultra): applies the tier's knobs where it appears, so options after it override them
 //!   --no-specular --no-reflections --no-ssr --no-reflection-probe --no-emissive-lights --no-indirect --no-direct --no-shadows --no-particles
 //!   --no-ao --no-contact-shadows --no-shadow-mask --no-traced-reflections
@@ -61,6 +62,7 @@ struct Options {
     eye: Option<Vec3>,
     target: Option<Vec3>,
     exposure: Option<f32>,
+    auto_exposure: bool,
     reloads: u32,
     burst: u32,
     points: Vec<(Vec3, f32, f32)>,
@@ -95,6 +97,7 @@ fn parse_args() -> Result<Options> {
         eye: None,
         target: None,
         exposure: None,
+        auto_exposure: false,
         reloads: 0,
         burst: 0,
         points: Vec::new(),
@@ -122,6 +125,7 @@ fn parse_args() -> Result<Options> {
             "--eye" => options.eye = Some(parse_vec3(&value()?)?),
             "--target" => options.target = Some(parse_vec3(&value()?)?),
             "--exposure" => options.exposure = Some(value()?.parse()?),
+            "--auto-exposure" => options.auto_exposure = true,
             "--reloads" => options.reloads = value()?.parse()?,
             "--burst" => options.burst = value()?.parse()?,
             "--move" => options.step = parse_vec3(&value()?)?,
@@ -250,6 +254,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             near: 0.01,
             far: 10_000.0,
             exposure: 1.0,
+            auto_exposure: false,
         });
     }
 
@@ -263,6 +268,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             near: 0.01,
             far: 10_000.0,
             exposure: 1.0,
+            auto_exposure: false,
         });
     }
     let key = world.get_entity_handles::<Camera>()[0].id;
@@ -278,6 +284,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
     if let Some(exposure) = options.exposure {
         camera.exposure = exposure;
     }
+    camera.auto_exposure = options.auto_exposure;
     log::info!("camera eye {:?} target {:?} exposure {}", camera.eye, camera.target, camera.exposure);
     Ok(scenes)
 }

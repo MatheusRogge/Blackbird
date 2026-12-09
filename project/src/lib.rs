@@ -37,8 +37,11 @@ pub struct CameraSettings {
     pub move_speed: f32,
     /// Speed multiplier while Shift is held.
     pub fast_multiplier: f32,
-    /// Exposure compensation in stops; the camera exposure is `2^exposure_stops`.
+    /// Exposure in stops: the camera exposure is `2^exposure_stops`, or with `auto_exposure` the
+    /// compensation on top of the adapted exposure.
     pub exposure_stops: f32,
+    /// Adapt the exposure to the frame's brightness, except for cameras with physical settings.
+    pub auto_exposure: bool,
 }
 
 impl CameraSettings {
@@ -52,7 +55,7 @@ impl CameraSettings {
 
 impl Default for CameraSettings {
     fn default() -> Self {
-        Self { move_speed: 10.0, fast_multiplier: 4.0, exposure_stops: 0.0 }
+        Self { move_speed: 10.0, fast_multiplier: 4.0, exposure_stops: 0.0, auto_exposure: false }
     }
 }
 

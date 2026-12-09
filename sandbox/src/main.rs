@@ -54,6 +54,7 @@ impl Plugin for MyGame {
             near: 0.01,
             far: 100.0,
             exposure: 1.0,
+            auto_exposure: false,
         });
 
         self.player_controller.attach(camera_key);

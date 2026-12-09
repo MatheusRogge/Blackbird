@@ -191,6 +191,7 @@ impl EditorPlugin {
             near: EDITOR_NEAR,
             far: EDITOR_FAR,
             exposure: 1.0,
+            auto_exposure: false,
         });
         self.camera_controller = Some(EditorCameraController::new(camera_key));
 
@@ -915,6 +916,7 @@ impl EditorPlugin {
             Some((world, camera))
         });
         let project_exposure = s.camera_settings.exposure();
+        let auto_exposure = s.camera_settings.auto_exposure;
         drop(s);
 
         let mut world = engine.world();
@@ -929,6 +931,7 @@ impl EditorPlugin {
                 cam.far = edit.far.unwrap_or(INFINITE_FAR);
                 cam.aspect = edit.aspect;
                 cam.exposure = edit.physical.map_or(project_exposure, |p| p.exposure());
+                cam.auto_exposure = auto_exposure && edit.physical.is_none();
             }
             None => {
                 cam.fovy = EDITOR_FOV_Y_DEG.to_radians();

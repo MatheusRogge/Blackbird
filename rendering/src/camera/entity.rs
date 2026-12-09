@@ -11,8 +11,11 @@ pub struct Camera {
     pub near: f32,
     pub far: f32,
     /// Linear multiplier from physical radiance to display values. Light intensities are in
-    /// glTF units (candela, lux, nits), so a bright daylight scene wants a small exposure.
+    /// glTF units (candela, lux, nits), so a bright daylight scene wants a small exposure. With
+    /// `auto_exposure`, a compensation multiplied into the adapted exposure instead.
     pub exposure: f32,
+    /// Adapt the exposure to the frame's brightness (`pass::exposure`).
+    pub auto_exposure: bool,
 }
 
 impl Camera {
