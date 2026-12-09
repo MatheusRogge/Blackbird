@@ -1,6 +1,8 @@
 //! Temporal anti-aliasing (`taa.wgsl`, embedded): blends the jittered frame (`particles`' output)
-//! into a pass-owned history reprojected through the G-buffer's velocity (the sky through depth). Off with the `taa` debug flag, which
-//! also stops the camera's jitter: the frame is copied through.
+//! into a pass-owned history reprojected through the G-buffer's velocity (the sky through depth).
+//! Its output and history are at the output resolution: below 100 % render scale it upscales too
+//! (TAAU). Off with the `taa` debug flag, which also stops the camera's jitter: the frame is
+//! copied through, or below 100 % only reconstructed at the output resolution.
 
 use std::sync::{Arc, RwLock};
 
@@ -15,6 +17,17 @@ use crate::{
 
 const SHADER: &str = include_str!("taa.wgsl");
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+struct Pipelines {
+    /// Input and output at the same size.
+    taa: wgpu::RenderPipeline,
+    /// `UPSCALE`: the input is smaller (TAAU).
+    taau: wgpu::RenderPipeline,
+    /// `UPSCALE` without history, for TAA off below 100 % render scale.
+    upscale: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
 
 /// Last frame's output. Pass-owned, since graph screen textures may be aliased between frames.
 struct History {
@@ -31,7 +44,7 @@ pub struct TaaPass {
     camera_buffer_id: ResourceId,
     output_id: ResourceId,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
-    pipeline: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler)>,
+    pipeline: Option<Pipelines>,
     history: Option<History>,
     /// Keyed by the input view addresses (screen textures move on resize).
     bind_group: Option<([usize; 3], wgpu::BindGroup)>,
@@ -47,7 +60,7 @@ impl TaaPass {
         camera_buffer_id: ResourceId,
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, ResourceId) {
-        let output_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
+        let output_id = graph.alloc_resource_id(ResourceDescriptor::OutputTexture {
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
@@ -69,8 +82,11 @@ impl TaaPass {
         (pass, output_id)
     }
 
-    fn create_pipeline(device: &wgpu::Device) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("taa"), source: wgpu::ShaderSource::Wgsl(crate::shader::expand(SHADER).expect("taa imports").into()) });
+    fn create_pipeline(device: &wgpu::Device) -> Pipelines {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("taa"),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::expand(SHADER).expect("taa imports").into()),
+        });
         let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -99,33 +115,42 @@ impl TaaPass {
                 texture(5, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("taa"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("taa"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                targets: &[Some(FORMAT.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
+        let pipeline = |label, constants: &[(&str, f64)]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(FORMAT.into())],
+                    compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("taa"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        (pipeline, layout, sampler)
+        Pipelines {
+            taa: pipeline("taa", &[]),
+            taau: pipeline("taau", &[("UPSCALE", 1.0)]),
+            upscale: pipeline("taa_upscale", &[("UPSCALE", 1.0), ("USE_HISTORY", 0.0)]),
+            layout,
+            sampler,
+        }
     }
 }
 
@@ -177,16 +202,21 @@ impl Pass for TaaPass {
         }
         let (width, height) = ctx.surface_size;
         let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        if !self.debug_flags.read().expect("debug_flags RwLock poisoned").taa {
+        let out_size = (ctx.output[2].max(1), ctx.output[3].max(1));
+        let out_extent = wgpu::Extent3d { width: out_size.0, height: out_size.1, depth_or_array_layers: 1 };
+        let scaled = out_size != ctx.surface_size;
+        let taa = self.debug_flags.read().expect("debug_flags RwLock poisoned").taa;
+        if !taa && !scaled {
             encoder.copy_texture_to_texture(color.as_image_copy(), output.as_image_copy(), extent);
             self.history = None;
             return;
         }
-        // A new history starts as this frame, rather than fading in from black.
-        if self.history.as_ref().is_none_or(|h| h.size != ctx.surface_size) {
+        // A new history starts as this frame, rather than fading in from black (when upscaling,
+        // the neighbourhood clip pulls it in over the first frames).
+        if self.history.as_ref().is_none_or(|h| h.size != out_size) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("taa_history"),
-                size: extent,
+                size: out_extent,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -194,12 +224,20 @@ impl Pass for TaaPass {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
-            encoder.copy_texture_to_texture(color.as_image_copy(), texture.as_image_copy(), extent);
+            if !scaled {
+                encoder.copy_texture_to_texture(color.as_image_copy(), texture.as_image_copy(), extent);
+            }
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.history = Some(History { size: ctx.surface_size, texture, view });
+            self.history = Some(History { size: out_size, texture, view });
             self.bind_group = None;
         }
-        let (Some((pipeline, layout, sampler)), Some(history)) = (&self.pipeline, &self.history) else { return };
+        let (Some(pipelines), Some(history)) = (&self.pipeline, &self.history) else { return };
+        let (layout, sampler) = (&pipelines.layout, &pipelines.sampler);
+        let pipeline = match (taa, scaled) {
+            (true, false) => &pipelines.taa,
+            (true, true) => &pipelines.taau,
+            (false, _) => &pipelines.upscale,
+        };
 
         let key = [color_view, depth, velocity].map(|v| std::ptr::from_ref(v) as usize);
         if self.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -233,6 +271,8 @@ impl Pass for TaaPass {
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
-        encoder.copy_texture_to_texture(output.as_image_copy(), history.texture.as_image_copy(), extent);
+        if taa {
+            encoder.copy_texture_to_texture(output.as_image_copy(), history.texture.as_image_copy(), out_extent);
+        }
     }
 }

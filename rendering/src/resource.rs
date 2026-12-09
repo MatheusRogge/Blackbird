@@ -22,6 +22,12 @@ pub enum ResourceDescriptor {
         usage: wgpu::TextureUsages,
         format: wgpu::TextureFormat,
     },
+    /// Sized to the output region (`PassContext::output`) rather than the render size: what
+    /// passes after an upscale write. Reallocated when that size changes, never aliased.
+    OutputTexture {
+        usage: wgpu::TextureUsages,
+        format: wgpu::TextureFormat,
+    },
     /// Fixed-size texture that is never resized with the screen.
     FixedTexture {
         size: wgpu::Extent3d,

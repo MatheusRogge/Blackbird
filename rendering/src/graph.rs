@@ -194,7 +194,7 @@ impl GraphContext {
         let mut allocated = Vec::with_capacity(ids.len());
         for (lifetime, &slot) in lifetimes.iter().zip(&slots) {
             let texture = physical[slot].get_or_insert_with(|| {
-                RenderGraph::allocate_resource(device, lifetime.key, width, height)
+                RenderGraph::allocate_resource(device, lifetime.key, (width, height), (width, height))
             });
             let AllocatedResource::Texture(tex, view) = texture else {
                 unreachable!("screen textures allocate as textures")
@@ -297,6 +297,8 @@ pub struct RenderGraph {
     gpu_profiler: Option<GpuProfiler>,
     gpu_resolved: bool,
     surface_size: (u32, u32),
+    /// Size of the output region, which `ResourceDescriptor::OutputTexture`s take.
+    output_size: (u32, u32),
     compiled: Option<CompiledGraph>,
     pub debug_flags: Arc<RwLock<RenderDebugFlags>>,
 }
@@ -316,6 +318,7 @@ impl Default for RenderGraph {
             gpu_profiler: None,
             gpu_resolved: false,
             surface_size: (0, 0),
+            output_size: (0, 0),
             compiled: None,
             debug_flags: Arc::new(RwLock::new(RenderDebugFlags::default())),
         }
@@ -528,7 +531,13 @@ impl RenderGraph {
         let frame = self.ctx.frame.as_ref().expect("frame arena");
 
         let (sw, sh) = surface_size;
+        let output_size = (output_rect[2], output_rect[3]);
+        let resize_outputs = std::mem::replace(&mut self.output_size, output_size) != output_size;
         for res in self.ctx.resources.values_mut() {
+            if resize_outputs && matches!(res.desc, ResourceDescriptor::OutputTexture { .. }) {
+                res.resource = None;
+                res.version += 1;
+            }
             let skip = matches!(
                 res.desc,
                 ResourceDescriptor::ExternalView | ResourceDescriptor::UploadBuffer { .. }
@@ -539,7 +548,7 @@ impl RenderGraph {
                 "UploadBuffer registered after the upload arena was sealed"
             );
             if res.resource.is_none() && !skip {
-                res.resource = Some(Self::allocate_resource(device, &res.desc, sw, sh));
+                res.resource = Some(Self::allocate_resource(device, &res.desc, (sw, sh), output_size));
             }
         }
 
@@ -716,8 +725,8 @@ impl RenderGraph {
     fn allocate_resource(
         device: &wgpu::Device,
         desc: &ResourceDescriptor,
-        sw: u32,
-        sh: u32,
+        (sw, sh): (u32, u32),
+        (ow, oh): (u32, u32),
     ) -> AllocatedResource {
         let make_texture =
             |size: wgpu::Extent3d, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
@@ -776,6 +785,9 @@ impl RenderGraph {
                     depth_or_array_layers: 1,
                 };
                 make_texture(size, *format, *usage)
+            }
+            ResourceDescriptor::OutputTexture { format, usage } => {
+                make_texture(wgpu::Extent3d { width: ow.max(1), height: oh.max(1), depth_or_array_layers: 1 }, *format, *usage)
             }
             ResourceDescriptor::Buffer { size, usage } => AllocatedResource::Buffer {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {

@@ -2,7 +2,15 @@
 
 // Temporal anti-aliasing: the jittered frame blended into a history reprojected through the
 // G-buffer's velocity (camera and object motion; the sky by the camera's rotation through depth),
-// clipped to the current 3×3 neighbourhood so uncovered surfaces don't ghost.
+// clipped to the current 3×3 neighbourhood so uncovered surfaces don't ghost. With `UPSCALE` (the
+// render scale below 100 %) it also upscales (TAAU): each output pixel reconstructs this frame
+// from the input samples around where its point landed in the smaller jittered frame, and the
+// history, at the output resolution, gathers the different sample positions over frames.
+
+// The input is smaller than the output: reconstruct at the output resolution.
+override UPSCALE: bool = false;
+// Off: only the upscale, no history (TAA off with the render scale below 100 %).
+override USE_HISTORY: bool = true;
 
 @group(0) @binding(0) var t_color: texture_2d<f32>;
 @group(0) @binding(1) var t_history: texture_2d<f32>;
@@ -73,8 +81,65 @@ fn clip_to_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     return select(c, center + v / m, m > 1.0);
 }
 
+// Where last frame saw the point under output `uv` (unjittered), in history UV: through the
+// velocity at input pixel `px`, or for the sky (depth 0) through the camera's rotation, with the
+// input frame's jitter put back to find the point and last frame's taken out.
+fn upscaled_history_uv(uv: vec2<f32>, px: vec2<i32>) -> vec2<f32> {
+    if textureLoad(t_depth, px, 0) != 0.0 {
+        return uv + textureLoad(t_velocity, px, 0).xy;
+    }
+    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0) + camera.jitter.xy;
+    let prev = camera.prev_view_proj * (camera.inv_view_proj * vec4f(ndc, 0.0, 1.0));
+    let history_ndc = prev.xy / prev.w - camera.jitter.zw;
+    return select(vec2f(-1.0), vec2f(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5), prev.w > 0.0);
+}
+
+fn upscale(pos: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(t_color));
+    let out_dims = vec2f(textureDimensions(t_history));
+    let uv = pos / out_dims;
+    // The output pixel's point in input pixels: the input was rendered with this frame's jitter.
+    let p = (uv + camera.jitter.xy * vec2f(0.5, -0.5)) * vec2f(size);
+    let nearest = clamp(vec2<i32>(floor(p)), vec2<i32>(0), size - 1);
+
+    // This frame at the point: its 3×3 input samples weighted by distance (Karis' Gaussian fit of
+    // Blackman-Harris), and their spread for clipping the history.
+    var sum = vec3f(0.0);
+    var weight_sum = 0.0;
+    var m1 = vec3f(0.0);
+    var m2 = vec3f(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = clamp(nearest + vec2i(x, y), vec2i(0), size - 1);
+            let c = textureLoad(t_color, q, 0).rgb;
+            let d = vec2f(q) + 0.5 - p;
+            let w = exp(-2.29 * dot(d, d));
+            sum += c * w;
+            weight_sum += w;
+            let k = compress(c);
+            m1 += k;
+            m2 += k * k;
+        }
+    }
+    let current = sum / weight_sum;
+    if !USE_HISTORY {
+        return vec4f(current, 1.0);
+    }
+    let mean = m1 / 9.0;
+    let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
+    let history_uv = upscaled_history_uv(uv, nearest);
+    if any(history_uv < vec2f(0.0)) || any(history_uv > vec2f(1.0)) {
+        return vec4f(current, 1.0);
+    }
+    let history = clip_to_box(compress(sample_history(history_uv, out_dims)), mean - CLIP_SIGMAS * sigma, mean + CLIP_SIGMAS * sigma);
+    return vec4f(max(expand(mix(history, compress(current), CURRENT_WEIGHT)), vec3f(0.0)), 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    if UPSCALE {
+        return upscale(in.pos.xy);
+    }
     let size = vec2<i32>(textureDimensions(t_color));
     let dims = vec2f(size);
     let px = vec2<i32>(in.pos.xy);

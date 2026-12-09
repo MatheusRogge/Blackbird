@@ -3,7 +3,7 @@ struct CameraUniform {
     view_proj:      mat4x4<f32>,
     inv_view_proj:  mat4x4<f32>,
     inv_view:       mat4x4<f32>,
-    // near, far, frame index (mod 1024), 0
+    // near, far, frame index (mod 1024), texture mip bias (negative while TAA upscales)
     depth_params:   vec4<f32>,
     // Last frame's view_proj, for reprojecting history.
     prev_view_proj: mat4x4<f32>,

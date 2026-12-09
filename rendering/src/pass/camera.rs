@@ -16,8 +16,8 @@ struct CameraUniform {
     pub view_proj: [[f32; 4]; 4],
     pub inv_view_proj: [[f32; 4]; 4],
     pub inv_view: [[f32; 4]; 4],
-    /// near, far, frame index (mod `FRAME_PERIOD`, for temporal jitter), 0. Near and far are for
-    /// linearizing reversed-Z depth.
+    /// near, far, frame index (mod `FRAME_PERIOD`, for temporal jitter), texture mip bias (negative
+    /// while TAA upscales, else 0). Near and far are for linearizing reversed-Z depth.
     pub depth_params: [f32; 4],
     /// Last frame's `view_proj`, for reprojecting history (`ssr_temporal`).
     pub prev_view_proj: [[f32; 4]; 4],
@@ -151,7 +151,11 @@ impl Pass for CameraPass {
         };
 
         let jittered = self.debug_flags.read().expect("debug_flags RwLock poisoned").taa;
-        let uniform = CameraUniform::from_camera(main_camera, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);
+        let mut uniform = CameraUniform::from_camera(main_camera, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);
+        // Upscaling (TAAU), textures are sampled as sharp as the output needs: TAA gathers the
+        // detail over frames, which mips picked for the smaller frame would already have lost.
+        let scale = ctx.surface_size.0 as f32 / ctx.output[2].max(1) as f32;
+        uniform.depth_params[3] = if jittered && scale < 1.0 { scale.log2() } else { 0.0 };
         self.prev = Some(uniform);
         self.frame = self.frame.wrapping_add(1);
         let data = bytemuck::bytes_of(&uniform);

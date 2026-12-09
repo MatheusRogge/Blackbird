@@ -112,10 +112,12 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     var out: GBufferOutput;
 
     // Sample before discarding: implicit-derivative sampling must stay in uniform control flow.
-    let albedo = textureSample(albedo_tex, tex_sampler, in.uv) * in.base_color * vec4<f32>(in.color, 1.0);
-    let normal_sample = textureSample(normal_tex, tex_sampler, in.uv).rgb;
-    let metallic_roughness = textureSample(metallic_roughness_tex, tex_sampler, in.uv);
-    let emissive = textureSample(emissive_tex, tex_sampler, in.uv).rgb * in.emissive.rgb;
+    // Biased sharper while TAA upscales (`depth_params.w`).
+    let bias = camera.depth_params.w;
+    let albedo = textureSampleBias(albedo_tex, tex_sampler, in.uv, bias) * in.base_color * vec4<f32>(in.color, 1.0);
+    let normal_sample = textureSampleBias(normal_tex, tex_sampler, in.uv, bias).rgb;
+    let metallic_roughness = textureSampleBias(metallic_roughness_tex, tex_sampler, in.uv, bias);
+    let emissive = textureSampleBias(emissive_tex, tex_sampler, in.uv, bias).rgb * in.emissive.rgb;
 
     var N = normalize(in.world_normal);
     if !front_facing && in.material.y > 0.5 {
