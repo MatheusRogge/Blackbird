@@ -57,6 +57,17 @@ pub struct MaterialFactors {
     pub diffuse_transmission_color: [f32; 3],
     /// Rain on the surface (`gbuffer`).
     pub wet: Wet,
+    /// `KHR_materials_clearcoat`: a glossy dielectric layer (factor 0 … 1) over the base, with its
+    /// own perceptual roughness.
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    /// `KHR_materials_sheen`: a retroreflective fabric lobe (black = none).
+    pub sheen_color: [f32; 3],
+    pub sheen_roughness: f32,
+    /// `KHR_materials_anisotropy`: how far highlights stretch along the direction `rotation`
+    /// radians from the tangent toward the bitangent (0 = isotropic).
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
 }
 
 /// Rain on a surface, applied where `gbuffer` writes it: `wetness` (0 … 1) darkens a dielectric's
@@ -95,6 +106,12 @@ impl Default for MaterialFactors {
             diffuse_transmission: 0.0,
             diffuse_transmission_color: [1.0; 3],
             wet: Wet::default(),
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            sheen_color: [0.0; 3],
+            sheen_roughness: 0.0,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
         }
     }
 }

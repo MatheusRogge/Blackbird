@@ -291,7 +291,7 @@ fn build_mesh_primitives(
             attenuation_color: volume.as_ref().map_or([1.0; 3], |v| v.attenuation_color()),
             attenuation_distance: volume.as_ref().map_or(f32::INFINITY, |v| v.attenuation_distance()),
             wet: wet::read(&material),
-            ..diffuse_transmission(&material)
+            ..layers(&material)
         };
 
         let alpha_mode = match material.alpha_mode() {
@@ -316,21 +316,36 @@ fn skin_weights(joints: [u16; 4], weights: [f32; 4]) -> SkinWeights {
     SkinWeights { joints: joints.map(u32::from), weights: if sum > 0.0 { weights.map(|w| w / sum) } else { [1.0, 0.0, 0.0, 0.0] } }
 }
 
-/// `KHR_materials_diffuse_transmission`'s factors, which the `gltf` crate doesn't parse. Its
-/// textures are ignored.
-fn diffuse_transmission(material: &gltf::Material<'_>) -> MaterialFactors {
-    let ext = material.extension_value("KHR_materials_diffuse_transmission");
-    let factor = ext.and_then(|e| e.get("diffuseTransmissionFactor")?.as_f64()).unwrap_or(0.0);
-    let color = ext
-        .and_then(|e| e.get("diffuseTransmissionColorFactor")?.as_array())
-        .and_then(|c| match c.as_slice() {
-            [r, g, b] => Some([r.as_f64()?, g.as_f64()?, b.as_f64()?].map(|v| v as f32)),
-            _ => None,
-        })
-        .unwrap_or([1.0; 3]);
+/// The factors of the material extensions the `gltf` crate doesn't parse:
+/// `KHR_materials_diffuse_transmission`, `_clearcoat`, `_sheen` and `_anisotropy`. Their textures
+/// are ignored.
+fn layers(material: &gltf::Material<'_>) -> MaterialFactors {
+    let number = |ext: &str, key: &str, default: f32| {
+        material.extension_value(ext).and_then(|e| e.get(key)?.as_f64()).map_or(default, |v| v as f32)
+    };
+    let color = |ext: &str, key: &str, default: [f32; 3]| {
+        material
+            .extension_value(ext)
+            .and_then(|e| e.get(key)?.as_array())
+            .and_then(|c| match c.as_slice() {
+                [r, g, b] => Some([r.as_f64()?, g.as_f64()?, b.as_f64()?].map(|v| v as f32)),
+                _ => None,
+            })
+            .unwrap_or(default)
+    };
+    const DIFFUSE: &str = "KHR_materials_diffuse_transmission";
+    const CLEARCOAT: &str = "KHR_materials_clearcoat";
+    const SHEEN: &str = "KHR_materials_sheen";
+    const ANISOTROPY: &str = "KHR_materials_anisotropy";
     MaterialFactors {
-        diffuse_transmission: (factor as f32).clamp(0.0, 1.0),
-        diffuse_transmission_color: color,
+        diffuse_transmission: number(DIFFUSE, "diffuseTransmissionFactor", 0.0).clamp(0.0, 1.0),
+        diffuse_transmission_color: color(DIFFUSE, "diffuseTransmissionColorFactor", [1.0; 3]),
+        clearcoat: number(CLEARCOAT, "clearcoatFactor", 0.0).clamp(0.0, 1.0),
+        clearcoat_roughness: number(CLEARCOAT, "clearcoatRoughnessFactor", 0.0).clamp(0.0, 1.0),
+        sheen_color: color(SHEEN, "sheenColorFactor", [0.0; 3]).map(|c| c.clamp(0.0, 1.0)),
+        sheen_roughness: number(SHEEN, "sheenRoughnessFactor", 0.0).clamp(0.0, 1.0),
+        anisotropy: number(ANISOTROPY, "anisotropyStrength", 0.0).clamp(0.0, 1.0),
+        anisotropy_rotation: number(ANISOTROPY, "anisotropyRotation", 0.0),
         ..MaterialFactors::default()
     }
 }

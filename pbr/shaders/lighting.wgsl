@@ -513,6 +513,15 @@ struct Surface {
     // Diffuse transmission (KHR_materials_diffuse_transmission, color × factor): Lambertian light
     // arriving from behind the surface, for thin foliage.
     transmission: vec3<f32>,
+    // The shading model (`#import gbuffer`) and its lobe, in this surface's space: clear coat
+    // (layer.x factor, layer.y GGX alpha), sheen (layer.rgb color, layer.w alpha), anisotropic
+    // (layer.x strength, layer.yzw the direction highlights stretch along, ⟂ N).
+    model: u32,
+    layer: vec4<f32>,
+}
+
+fn standard_surface(N: vec3<f32>, V: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, alpha: f32, transmission: vec3<f32>) -> Surface {
+    return Surface(N, V, diffuse_color, f0, alpha, transmission, SHADING_STANDARD, vec4f(0.0));
 }
 
 // `v_dot_h` can round to just above 1 when L is tiny (a point on an area light's rectangle), and
@@ -535,23 +544,84 @@ fn v_smith_ggx(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
     return 0.5 / max(gv + gl, 1e-5);
 }
 
-// Cook-Torrance specular times N.L, for light arriving from `L`.
+// Anisotropic GGX (Burley 2012, as Filament writes it): `at` along the tangent, `ab` across.
+fn d_ggx_aniso(at: f32, ab: f32, t_dot_h: f32, b_dot_h: f32, n_dot_h: f32) -> f32 {
+    let a2 = at * ab;
+    let v = vec3f(ab * t_dot_h, at * b_dot_h, a2 * n_dot_h);
+    let w2 = a2 / dot(v, v);
+    return a2 * w2 * w2 / PI;
+}
+
+// Height-correlated anisotropic Smith (Heitz 2014), with the 1 / (4 N.L N.V) folded in.
+fn v_smith_ggx_aniso(at: f32, ab: f32, t_dot_v: f32, b_dot_v: f32, t_dot_l: f32, b_dot_l: f32, n_dot_v: f32, n_dot_l: f32) -> f32 {
+    let lv = n_dot_l * length(vec3f(at * t_dot_v, ab * b_dot_v, n_dot_v));
+    let ll = n_dot_v * length(vec3f(at * t_dot_l, ab * b_dot_l, n_dot_l));
+    return 0.5 / max(lv + ll, 1e-5);
+}
+
+// The "Charlie" sheen distribution (Estevez & Kulla 2017).
+fn d_charlie(n_dot_h: f32, alpha: f32) -> f32 {
+    let inv = 1.0 / alpha;
+    let sin2 = max(1.0 - n_dot_h * n_dot_h, 0.0078125);
+    return (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * PI);
+}
+
+// Neubelt & Pettineo's sheen visibility, with the 1 / (4 N.L N.V) folded in.
+fn v_neubelt(n_dot_v: f32, n_dot_l: f32) -> f32 {
+    return 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v));
+}
+
+// What a clear coat reflects at `v_dot_h` (a dielectric, F0 0.04, times its factor); the base gets
+// the rest. 0 for other models.
+fn coat_fresnel(s: Surface, v_dot_h: f32) -> f32 {
+    return select(0.0, fresnel_schlick(vec3f(0.04), v_dot_h).x * s.layer.x, s.model == SHADING_CLEARCOAT);
+}
+
+// Cook-Torrance specular times N.L, for light arriving from `L`, with the shading model's lobe:
+// glTF's anisotropic GGX (the lobe stretched along T toward rough by strength²), a clear coat's
+// GGX over the base, or sheen on top. `alpha` is `s.alpha` widened for a large light, and the
+// coat's widens by as much.
 fn specular_brdf(s: Surface, L: vec3<f32>, alpha: f32) -> vec3<f32> {
     let n_dot_l = max(dot(s.N, L), 0.0);
     if n_dot_l <= 0.0 { return vec3f(0.0); }
     let H = normalize(s.V + L);
     let n_dot_v = max(dot(s.N, s.V), 1e-4);
-    let F = fresnel_schlick(s.f0, max(dot(s.V, H), 0.0));
-    let spec = d_ggx(max(dot(s.N, H), 0.0), alpha) * v_smith_ggx(n_dot_v, n_dot_l, alpha) * F;
+    let n_dot_h = max(dot(s.N, H), 0.0);
+    let v_dot_h = max(dot(s.V, H), 0.0);
+    let F = fresnel_schlick(s.f0, v_dot_h);
+    if s.model == SHADING_STANDARD || s.model == SHADING_TRANSMISSIVE {
+        let spec = d_ggx(n_dot_h, alpha) * v_smith_ggx(n_dot_v, n_dot_l, alpha) * F;
+        return select(spec, vec3f(0.0), debug.disable_specular != 0u) * n_dot_l;
+    }
+    var spec: vec3<f32>;
+    if s.model == SHADING_ANISOTROPIC {
+        let T = s.layer.yzw;
+        let B = cross(s.N, T);
+        let at = mix(alpha, 1.0, s.layer.x * s.layer.x);
+        let d = d_ggx_aniso(at, alpha, dot(T, H), dot(B, H), n_dot_h);
+        let v = v_smith_ggx_aniso(at, alpha, dot(T, s.V), dot(B, s.V), dot(T, L), dot(B, L), n_dot_v, n_dot_l);
+        spec = d * v * F;
+    } else {
+        spec = d_ggx(n_dot_h, alpha) * v_smith_ggx(n_dot_v, n_dot_l, alpha) * F;
+    }
+    if s.model == SHADING_CLEARCOAT {
+        let coat_alpha = saturate(s.layer.y + alpha - s.alpha);
+        let fc = coat_fresnel(s, v_dot_h);
+        spec = spec * (1.0 - fc) + vec3f(d_ggx(n_dot_h, coat_alpha) * v_smith_ggx(n_dot_v, n_dot_l, coat_alpha) * fc);
+    } else if s.model == SHADING_SHEEN {
+        spec += s.layer.rgb * d_charlie(n_dot_h, s.layer.w) * v_neubelt(n_dot_v, n_dot_l);
+    }
     return select(spec, vec3f(0.0), debug.disable_specular != 0u) * n_dot_l;
 }
 
-// Lambert, minus the energy Fresnel sent to specular, times N.L.
+// Lambert, minus the energy Fresnel sent to specular (and to a clear coat), times N.L.
 fn diffuse_brdf(s: Surface, L: vec3<f32>) -> vec3<f32> {
     let n_dot_l = max(dot(s.N, L), 0.0);
     let H = normalize(s.V + L);
-    let F = select(fresnel_schlick(s.f0, max(dot(s.V, H), 0.0)), vec3f(0.0), debug.disable_specular != 0u);
-    return (1.0 - F) * s.diffuse_color / PI * n_dot_l + s.transmission / PI * max(-dot(s.N, L), 0.0);
+    let v_dot_h = max(dot(s.V, H), 0.0);
+    let F = select(fresnel_schlick(s.f0, v_dot_h), vec3f(0.0), debug.disable_specular != 0u);
+    let through = 1.0 - coat_fresnel(s, v_dot_h);
+    return ((1.0 - F) * s.diffuse_color / PI * n_dot_l + s.transmission / PI * max(-dot(s.N, L), 0.0)) * through;
 }
 
 // The normal to offset shadow lookups along: toward the light, which is behind transmissive surfaces.
@@ -1236,24 +1306,56 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
     let transmission = diffuse_transmission(transmission_raw, metallic);
     let f0 = mix(vec3f(0.04), albedo, metallic);
     let alpha = roughness * roughness;
+    // The shading model's lobe: GGX alphas from perceptual roughness, the anisotropic direction
+    // in world space.
+    var layer = vec4f(0.0);
+    var T = vec3f(0.0);
+    if shading == SHADING_CLEARCOAT {
+        let coat_roughness = max(params.g, MIN_ROUGHNESS);
+        layer = vec4f(params.r, coat_roughness * coat_roughness, 0.0, 0.0);
+    } else if shading == SHADING_SHEEN {
+        let sheen_roughness = max(params.a, MIN_ROUGHNESS);
+        layer = vec4f(params.rgb, sheen_roughness * sheen_roughness);
+    } else if shading == SHADING_ANISOTROPIC {
+        layer = vec4f(params.r, 0.0, 0.0, 0.0);
+        T = decode_tangent(N, params.g);
+    }
+    let view_rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
     // Local lights are shaded in view space, sky lights and probes in world space.
-    let surf_vs = Surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, transmission);
-    let surf_ws = Surface(N, view_dir, diffuse_color, f0, alpha, transmission);
+    let layer_vs = select(layer, vec4f(layer.x, T * view_rot), shading == SHADING_ANISOTROPIC);
+    let surf_vs = Surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, transmission, shading, layer_vs);
+    let surf_ws = Surface(N, view_dir, diffuse_color, f0, alpha, transmission, shading, select(layer, vec4f(layer.x, T), shading == SHADING_ANISOTROPIC));
+    let n_dot_v = max(dot(N, view_dir), 1e-4);
+    let coat_v = coat_fresnel(surf_ws, n_dot_v);
 
     var color = vec3f(0.0);
     var out: LightingOutput;
     if debug.disable_indirect == 0u {
-        color = diffuse_color * multi_bounce_ao(ao, albedo) * sample_probe_irradiance(pos_ws, N, N, view_dir);
+        color = diffuse_color * (1.0 - coat_v) * multi_bounce_ao(ao, albedo) * sample_probe_irradiance(pos_ws, N, N, view_dir);
         if any(transmission > vec3f(0.0)) {
             color += transmission * sample_probe_irradiance(pos_ws, -N, -N, view_dir);
         }
 
-        // Reflections are added by the composite pass: SSR where it hits, else the probe.
+        // Reflections are added by the composite pass: SSR where it hits, else the probe. A clear
+        // coat adds its own reflection over what reaches the base, at its roughness (one lookup:
+        // the coat's dominates); anisotropy bends the lookup normal across the stretch (as the glTF
+        // sample viewer does).
         if debug.disable_specular == 0u && debug.disable_reflections == 0u {
-            let n_dot_v = max(dot(N, view_dir), 1e-4);
-            let weight = env_brdf_approx(f0, roughness, n_dot_v) * specular_occlusion(n_dot_v, ao, roughness);
-            let env = reflected_radiance(pos_ws, N, view_dir, roughness);
-            out.specular_weight = vec4f(weight, roughness);
+            var weight = env_brdf_approx(f0, roughness, n_dot_v);
+            var reflect_roughness = roughness;
+            var reflect_N = N;
+            if shading == SHADING_CLEARCOAT {
+                weight = weight * (1.0 - coat_v) + vec3f(coat_v);
+                reflect_roughness = mix(roughness, sqrt(layer.y), layer.x);
+            } else if shading == SHADING_ANISOTROPIC {
+                let across = cross(N, T);
+                let bent = normalize(cross(cross(across, view_dir), across));
+                let a = pow(1.0 - layer.x * (1.0 - roughness), 4.0);
+                reflect_N = normalize(mix(bent, N, a));
+            }
+            weight *= specular_occlusion(n_dot_v, ao, reflect_roughness);
+            let env = reflected_radiance(pos_ws, reflect_N, view_dir, reflect_roughness);
+            out.specular_weight = vec4f(weight, reflect_roughness);
             out.specular_fallback = vec4f(env * weight * cp.exposure, 1.0);
         }
     }
@@ -1629,8 +1731,8 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
 
     let diffuse_color = albedo * (1.0 - metallic) * (1.0 - transmission) * (1.0 - m.diffuse_transmission.a) * coverage;
     let back_lit = diffuse_transmission(m.diffuse_transmission, metallic) * (1.0 - transmission) * coverage;
-    let surf_vs = Surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, back_lit);
-    let surf_ws = Surface(N, view_dir, diffuse_color, f0, alpha, back_lit);
+    let surf_vs = standard_surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, back_lit);
+    let surf_ws = standard_surface(N, view_dir, diffuse_color, f0, alpha, back_lit);
 
     let n_dot_v = max(dot(N, view_dir), 1e-4);
     let reflectance = select(env_brdf_approx(f0, roughness, n_dot_v), vec3f(0.0), debug.disable_specular != 0u);
@@ -1787,8 +1889,8 @@ fn shade_probe(in: ForwardVertex, front_facing: bool, m: Model, base: vec4<f32>)
     let pos_vs = (pos_ws - cam_pos) * rot;
     let center = probe_capture.center.xyz;
     let view_dir = normalize(center - pos_ws);
-    let surf_vs = Surface(normalize(N * rot), normalize(view_dir * rot), diffuse_color, f0, alpha, transmission);
-    let surf_ws = Surface(N, view_dir, diffuse_color, f0, alpha, transmission);
+    let surf_vs = standard_surface(normalize(N * rot), normalize(view_dir * rot), diffuse_color, f0, alpha, transmission);
+    let surf_ws = standard_surface(N, view_dir, diffuse_color, f0, alpha, transmission);
 
     probe_shading = true;
     var color = emissive;

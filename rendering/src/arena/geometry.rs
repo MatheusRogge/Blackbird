@@ -53,6 +53,10 @@ pub struct GpuModel {
     pub wet: [f32; 4],
     /// Rain ripples: density, speed, radius, strength (0 = none).
     pub ripples: [f32; 4],
+    /// Clear coat factor and roughness, anisotropy strength and rotation.
+    pub layers: [f32; 4],
+    /// rgb: sheen color, w: sheen roughness.
+    pub sheen: [f32; 4],
 }
 
 /// Where a mesh lives inside the shared geometry buffers. `instance` indexes
@@ -616,6 +620,8 @@ fn gpu_model(mesh: &Mesh) -> GpuModel {
         motion: [0; 4],
         wet: [m.wet.wetness, if m.wet.streaks { 1.0 } else { 0.0 }, 0.0, 0.0],
         ripples: m.wet.ripples.map_or([0.0; 4], |r| [r.density, r.speed, r.radius, r.strength]),
+        layers: [m.clearcoat, m.clearcoat_roughness, m.anisotropy, m.anisotropy_rotation],
+        sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],
     }
 }
 

@@ -21,4 +21,8 @@ struct Model {
     wet: vec4<f32>,
     // Rain ripples: density (rings / m² / s), speed (m/s), radius (m), strength (0 = none).
     ripples: vec4<f32>,
+    // Clear coat factor and roughness, anisotropy strength and rotation (radians).
+    layers: vec4<f32>,
+    // rgb: sheen color, w: sheen roughness.
+    sheen: vec4<f32>,
 };

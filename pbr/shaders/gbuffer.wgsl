@@ -51,6 +51,8 @@ struct VertexOutput {
     @location(9) previous_clip: vec4<f32>,
     @location(10) @interpolate(flat) wet: vec4<f32>,
     @location(11) @interpolate(flat) ripples: vec4<f32>,
+    @location(12) @interpolate(flat) layers: vec4<f32>,
+    @location(13) @interpolate(flat) sheen: vec4<f32>,
 };
 
 struct GBufferOutput {
@@ -89,6 +91,8 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.diffuse_transmission = m.diffuse_transmission;
     out.wet = m.wet;
     out.ripples = m.ripples;
+    out.layers = m.layers;
+    out.sheen = m.sheen;
 
     return out;
 }
@@ -224,10 +228,28 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     out.albedo = vec4f(albedo.rgb * mix(1.0, WET_DARKENING, wet), albedo.a);
     out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
     roughness = specular_aa_roughness(roughness, normal_variance);
-    let shading = select(SHADING_STANDARD, SHADING_TRANSMISSIVE, in.diffuse_transmission.a > 0.0);
+    // One model per pixel; a material with several layers keeps the first of these.
+    var shading = SHADING_STANDARD;
+    var params = vec4f(0.0);
+    if in.layers.x > 0.0 {
+        shading = SHADING_CLEARCOAT;
+        params = vec4f(in.layers.x, in.layers.y, 0.0, 0.0);
+    } else if in.layers.z > 0.0 {
+        shading = SHADING_ANISOTROPIC;
+        // glTF: the direction `rotation` from the tangent toward the bitangent, kept ⟂ the normal.
+        let direction = T * cos(in.layers.w) + B * sin(in.layers.w);
+        let along = normalize(direction - world_normal * dot(direction, world_normal));
+        params = vec4f(in.layers.z, encode_tangent(world_normal, along), 0.0, 0.0);
+    } else if any(in.sheen.rgb > vec3f(0.0)) {
+        shading = SHADING_SHEEN;
+        params = in.sheen;
+    } else if in.diffuse_transmission.a > 0.0 {
+        shading = SHADING_TRANSMISSIVE;
+        params = in.diffuse_transmission;
+    }
     out.material = vec4<f32>(roughness, metallic, 1.0, encode_shading(shading));
     out.emissive = vec4<f32>(emissive, 1.0);
-    out.params = select(vec4f(0.0), in.diffuse_transmission, shading == SHADING_TRANSMISSIVE);
+    out.params = params;
     // Last frame's position, with last frame's jitter undone and this frame's applied, as `taa`'s
     // history needs. Behind last frame's camera: far off-screen, so the history is dropped.
     let current = in.current_clip.xy / in.current_clip.w;
