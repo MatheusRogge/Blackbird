@@ -3,6 +3,7 @@ pub mod camera;
 pub mod lights;
 pub mod objects;
 pub mod particles;
+pub mod wet;
 
 use assets::{Asset, AssetError, AssetResolver, LoadContext};
 use engine_core::{entity::EntityKey, world::World};
@@ -289,6 +290,7 @@ fn build_mesh_primitives(
             thickness: volume.as_ref().map_or(0.0, |v| v.thickness_factor()),
             attenuation_color: volume.as_ref().map_or([1.0; 3], |v| v.attenuation_color()),
             attenuation_distance: volume.as_ref().map_or(f32::INFINITY, |v| v.attenuation_distance()),
+            wet: wet::read(&material),
             ..diffuse_transmission(&material)
         };
 

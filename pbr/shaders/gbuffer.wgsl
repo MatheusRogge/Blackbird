@@ -49,6 +49,8 @@ struct VertexOutput {
     // This frame's and last frame's clip position, for the velocity target.
     @location(8) current_clip: vec4<f32>,
     @location(9) previous_clip: vec4<f32>,
+    @location(10) @interpolate(flat) wet: vec4<f32>,
+    @location(11) @interpolate(flat) ripples: vec4<f32>,
 };
 
 struct GBufferOutput {
@@ -85,8 +87,77 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.base_color = m.base_color;
     out.emissive = m.emissive;
     out.diffuse_transmission = m.diffuse_transmission;
+    out.wet = m.wet;
+    out.ripples = m.ripples;
 
     return out;
+}
+
+// ── Rain ──────────────────────────────────────────────────────────────────────
+
+// A water film: wet dielectrics darken (light scatters longer inside the wet pores) and go glossy.
+const WET_DARKENING: f32 = 0.6;
+const WET_ROUGHNESS: f32 = 0.1;
+// Streaks: noise cells across the wall (m) and down it, and how fast they run down (m/s).
+const STREAK_WIDTH: f32 = 0.12;
+const STREAK_LENGTH: f32 = 2.5;
+const STREAK_SPEED: f32 = 0.05;
+// Offset grids of ripple cells, each starting one ring per ring lifetime.
+const RIPPLE_LAYERS: i32 = 4;
+// Ring wavefront thickness, as a share of the ring's full radius.
+const RIPPLE_WIDTH: f32 = 0.15;
+
+fn hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2f(123.34, 456.21));
+    return fract(dot(q, q + 45.32) * (q.x + 45.32));
+}
+
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    return vec2f(hash21(p), hash21(p + 17.17));
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2f(1.0, 0.0)), u.x), mix(hash21(i + vec2f(0.0, 1.0)), hash21(i + 1.0), u.x), u.y);
+}
+
+// How wet the surface is at `pos`: `wet.x`, in vertical streaks running slowly down with `wet.y`.
+fn wetness(pos: vec3<f32>, wet: vec4<f32>, time: f32) -> f32 {
+    if wet.y < 0.5 {
+        return wet.x;
+    }
+    let across = (pos.x + pos.z) / STREAK_WIDTH;
+    let down = (pos.y + time * STREAK_SPEED) / STREAK_LENGTH;
+    let n = value_noise(vec2f(across, down)) * 0.7 + value_noise(vec2f(across * 2.3, down * 1.7)) * 0.3;
+    return wet.x * mix(0.35, 1.0, smoothstep(0.35, 0.7, n));
+}
+
+// The tilt (world XZ) raindrop rings give the normal at `p` (world XZ): `RIPPLE_LAYERS` offset
+// grids, every cell starting one ring at a random point and phase each lifetime (the time a ring
+// takes to reach its radius), sized so all layers together make `density` rings per m² per second.
+// A ring is the slope of a Gaussian-windowed wave on its wavefront, fading as it spreads.
+fn ripple_tilt(p: vec2<f32>, r: vec4<f32>, time: f32) -> vec2<f32> {
+    let radius = r.z;
+    let life = radius / r.y;
+    let cell = sqrt(f32(RIPPLE_LAYERS) / (r.x * life));
+    let margin = min(radius / cell, 0.5);
+    var tilt = vec2f(0.0);
+    for (var layer = 0; layer < RIPPLE_LAYERS; layer++) {
+        let shift = vec2f(0.37, 0.61) * f32(layer) * cell;
+        let id = floor((p + shift) / cell);
+        let seed = id + f32(layer) * 31.7;
+        let cycles = time / life + hash21(seed);
+        let t = fract(cycles);
+        let center = (id + mix(vec2f(margin), vec2f(1.0 - margin), hash22(seed + floor(cycles) * 7.13))) * cell - shift;
+        let d = p - center;
+        let dist = length(d);
+        let x = (dist - t * radius) / (RIPPLE_WIDTH * radius);
+        let slope = sin(x * 3.0) * exp(-x * x) * (1.0 - t);
+        tilt += d / max(dist, 1e-4) * slope;
+    }
+    return tilt * r.w;
 }
 
 // Geometric specular antialiasing (Tokuyoshi & Kaplanyan 2019): where the shading normal changes
@@ -129,17 +200,30 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     let B = cross(N, T) * in.world_tangent.w;
 
     let tangent_normal = normalize(normal_sample * 2.0 - 1.0);
-    let world_normal = normalize(T * tangent_normal.x + B * tangent_normal.y + N * tangent_normal.z);
+    var world_normal = normalize(T * tangent_normal.x + B * tangent_normal.y + N * tangent_normal.z);
+
+    let ndc = in.current_clip / in.current_clip.w;
+    let world_pos4 = camera.inv_view_proj * vec4f(ndc.xyz, 1.0);
+    let world_pos = world_pos4.xyz / world_pos4.w;
+    let time = camera.time.x;
+    let metallic = metallic_roughness.b * in.material.z;
+    let wet = wetness(world_pos, in.wet, time) * (1.0 - metallic);
+    var roughness = mix(metallic_roughness.g * in.material.w, WET_ROUGHNESS, wet);
+    // Rings on standing water: upward-facing and smooth (wet or not), where reflections show them.
+    if in.ripples.w > 0.0 {
+        let tilt = ripple_tilt(world_pos.xz, in.ripples, time);
+        let fade = smoothstep(0.5, 0.9, world_normal.y) * (1.0 - smoothstep(0.3, 0.7, roughness));
+        world_normal = normalize(world_normal + vec3f(tilt.x, 0.0, tilt.y) * fade);
+    }
     // Derivatives also need uniform control flow, so before the discard.
     let normal_variance = specular_aa_variance(world_normal);
     if albedo.a < in.material.x {
         discard;
     }
 
-    out.albedo = albedo;
+    out.albedo = vec4f(albedo.rgb * mix(1.0, WET_DARKENING, wet), albedo.a);
     out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
-    let roughness = specular_aa_roughness(metallic_roughness.g * in.material.w, normal_variance);
-    let metallic = metallic_roughness.b * in.material.z;
+    roughness = specular_aa_roughness(roughness, normal_variance);
     let shading = select(SHADING_STANDARD, SHADING_TRANSMISSIVE, in.diffuse_transmission.a > 0.0);
     out.material = vec4<f32>(roughness, metallic, 1.0, encode_shading(shading));
     out.emissive = vec4<f32>(emissive, 1.0);

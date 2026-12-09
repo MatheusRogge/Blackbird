@@ -24,6 +24,9 @@ struct CameraUniform {
     /// The subpixel offset in `view_proj` (and so in every matrix above), this frame's in xy and
     /// last frame's in zw, in NDC; zero with `taa` off. `taa` undoes it to reproject.
     pub jitter: [f32; 4],
+    /// x: world seconds the camera has ticked (wrapping at `TIME_PERIOD`), for animated surfaces
+    /// (`gbuffer`'s rain ripples); yzw: unused.
+    pub time: [f32; 4],
 }
 
 /// Halton(2, 3) offset `index` (from 1), in pixels within ±0.5.
@@ -46,6 +49,9 @@ const JITTER_PERIOD: u32 = 8;
 /// The frame index in `depth_params.z` wraps here, keeping it exact in f32.
 const FRAME_PERIOD: u32 = 1024;
 
+/// `CameraUniform::time` wraps here (s), keeping millisecond precision in f32.
+const TIME_PERIOD: f32 = 3600.0;
+
 impl CameraUniform {
     fn from_camera(camera: &Camera, (width, height): (u32, u32), prev: Option<&Self>, frame: u32, jittered: bool) -> Self {
         let [x, y] = if jittered { halton_jitter(frame % JITTER_PERIOD + 1) } else { [0.0; 2] };
@@ -62,6 +68,7 @@ impl CameraUniform {
             depth_params: [camera.near, camera.far, (frame % FRAME_PERIOD) as f32, 0.0],
             prev_view_proj: prev.map_or(view_proj.into(), |p| p.view_proj),
             jitter: [jitter[0], jitter[1], prev.map_or(jitter[0], |p| p.jitter[0]), prev.map_or(jitter[1], |p| p.jitter[1])],
+            time: [0.0; 4],
         }
     }
 }
@@ -73,6 +80,7 @@ pub struct CameraPass {
     /// The camera `prev` came from: a cut to another one starts without motion.
     prev_camera: Option<EntityKey>,
     frame: u32,
+    time: f32,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
 }
 
@@ -90,6 +98,7 @@ impl CameraPass {
                 prev: None,
                 prev_camera: None,
                 frame: 0,
+                time: 0.0,
                 debug_flags,
             },
             camera_buffer_id,
@@ -161,6 +170,8 @@ impl Pass for CameraPass {
         // detail over frames, which mips picked for the smaller frame would already have lost.
         let scale = ctx.surface_size.0 as f32 / ctx.output[2].max(1) as f32;
         uniform.depth_params[3] = if jittered && scale < 1.0 { scale.log2() } else { 0.0 };
+        self.time = (self.time + main_camera.frame_time) % TIME_PERIOD;
+        uniform.time[0] = self.time;
         self.prev = Some(uniform);
         self.frame = self.frame.wrapping_add(1);
         let data = bytemuck::bytes_of(&uniform);

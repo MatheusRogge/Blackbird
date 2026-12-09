@@ -9,6 +9,8 @@ struct CameraUniform {
     prev_view_proj: mat4x4<f32>,
     // Subpixel jitter in NDC: this frame's in xy, last frame's in zw.
     jitter:         vec4<f32>,
+    // x: world seconds (wrapping hourly), for animated surfaces.
+    time:           vec4<f32>,
 }
 
 fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {

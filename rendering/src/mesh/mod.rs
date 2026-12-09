@@ -55,6 +55,28 @@ pub struct MaterialFactors {
     /// the surface (thin foliage) instead of being reflected, tinted by `diffuse_transmission_color`.
     pub diffuse_transmission: f32,
     pub diffuse_transmission_color: [f32; 3],
+    /// Rain on the surface (`gbuffer`).
+    pub wet: Wet,
+}
+
+/// Rain on a surface, applied where `gbuffer` writes it: `wetness` (0 … 1) darkens a dielectric's
+/// albedo and smooths it toward a water film, in vertical `streaks` that run slowly downward if set,
+/// and `ripples` ring standing water on upward-facing surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Wet {
+    pub wetness: f32,
+    pub streaks: bool,
+    pub ripples: Option<Ripples>,
+}
+
+/// Raindrop rings: `density` per m² per second, expanding at `speed` (m/s) up to `radius` (m),
+/// tilting the normal by up to `strength`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ripples {
+    pub density: f32,
+    pub speed: f32,
+    pub radius: f32,
+    pub strength: f32,
 }
 
 impl Default for MaterialFactors {
@@ -72,6 +94,7 @@ impl Default for MaterialFactors {
             attenuation_distance: f32::INFINITY,
             diffuse_transmission: 0.0,
             diffuse_transmission_color: [1.0; 3],
+            wet: Wet::default(),
         }
     }
 }
