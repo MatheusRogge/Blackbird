@@ -53,6 +53,7 @@ struct VertexOutput {
     @location(11) @interpolate(flat) ripples: vec4<f32>,
     @location(12) @interpolate(flat) layers: vec4<f32>,
     @location(13) @interpolate(flat) sheen: vec4<f32>,
+    @location(14) @interpolate(flat) subsurface: vec4<f32>,
 };
 
 struct GBufferOutput {
@@ -93,6 +94,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.ripples = m.ripples;
     out.layers = m.layers;
     out.sheen = m.sheen;
+    out.subsurface = m.subsurface;
 
     return out;
 }
@@ -243,12 +245,16 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     } else if any(in.sheen.rgb > vec3f(0.0)) {
         shading = SHADING_SHEEN;
         params = in.sheen;
+    } else if in.subsurface.w > 0.0 {
+        shading = SHADING_SUBSURFACE;
+        params = vec4f(in.subsurface.rgb, saturate(in.subsurface.w / MAX_SUBSURFACE_RADIUS));
     } else if in.diffuse_transmission.a > 0.0 {
         shading = SHADING_TRANSMISSIVE;
         params = in.diffuse_transmission;
     }
     out.material = vec4<f32>(roughness, metallic, 1.0, encode_shading(shading));
-    out.emissive = vec4<f32>(emissive, 1.0);
+    // Alpha: a subsurface material's thickness (m), where its params have no room.
+    out.emissive = vec4<f32>(emissive, select(0.0, in.emissive.w, shading == SHADING_SUBSURFACE));
     out.params = params;
     // Last frame's position, with last frame's jitter undone and this frame's applied, as `taa`'s
     // history needs. Behind last frame's camera: far off-screen, so the history is dropped.

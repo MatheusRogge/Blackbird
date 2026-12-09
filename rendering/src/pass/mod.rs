@@ -27,6 +27,7 @@ pub mod ssr_temporal;
 pub mod shadow;
 mod shadow_cull;
 pub mod shadow_pages;
+pub mod sss;
 pub mod taa;
 pub mod transparent;
 

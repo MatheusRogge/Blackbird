@@ -520,6 +520,10 @@ struct Surface {
     layer: vec4<f32>,
 }
 
+// Internal model for `fs_subsurface`: specular off, so `direct_lighting` returns the diffuse light
+// `sss` blurs.
+const SHADING_DIFFUSE_ONLY: u32 = 255u;
+
 fn standard_surface(N: vec3<f32>, V: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, alpha: f32, transmission: vec3<f32>) -> Surface {
     return Surface(N, V, diffuse_color, f0, alpha, transmission, SHADING_STANDARD, vec4f(0.0));
 }
@@ -589,7 +593,10 @@ fn specular_brdf(s: Surface, L: vec3<f32>, alpha: f32) -> vec3<f32> {
     let n_dot_h = max(dot(s.N, H), 0.0);
     let v_dot_h = max(dot(s.V, H), 0.0);
     let F = fresnel_schlick(s.f0, v_dot_h);
-    if s.model == SHADING_STANDARD || s.model == SHADING_TRANSMISSIVE {
+    if s.model == SHADING_DIFFUSE_ONLY {
+        return vec3f(0.0);
+    }
+    if s.model == SHADING_STANDARD || s.model == SHADING_TRANSMISSIVE || s.model == SHADING_SUBSURFACE {
         let spec = d_ggx(n_dot_h, alpha) * v_smith_ggx(n_dot_v, n_dot_l, alpha) * F;
         return select(spec, vec3f(0.0), debug.disable_specular != 0u) * n_dot_l;
     }
@@ -631,6 +638,17 @@ fn shadow_normal(N: vec3<f32>, N_vs: vec3<f32>, to_light_vs: vec3<f32>) -> vec3<
 
 fn diffuse_transmission(t: vec4<f32>, metallic: f32) -> vec3<f32> {
     return t.rgb * t.a * (1.0 - metallic);
+}
+
+// Light through thin subsurface parts lit from behind (ears, nostrils; Jimenez et al. 2010's
+// transmittance, from an authored `thickness` rather than shadow-map depth): each channel fades
+// over the same Gaussian width `sss` blurs it by (radius × color / 3), so red gets through.
+fn subsurface_transmission(albedo: vec3<f32>, metallic: f32, params: vec4<f32>, thickness: f32) -> vec3<f32> {
+    if thickness <= 0.0 {
+        return vec3f(0.0);
+    }
+    let sigma = max(params.a * MAX_SUBSURFACE_RADIUS * params.rgb / 3.0, vec3f(1e-5));
+    return albedo * (1.0 - metallic) * exp(-thickness / sigma);
 }
 
 fn brdf(s: Surface, L: vec3<f32>) -> vec3<f32> {
@@ -966,7 +984,11 @@ fn view_to_world_dir(v: vec3<f32>) -> vec3<f32> {
 // were 6 of `lighting`'s 35 ms; skipping them darkened 0.14 % of pixels by more than a level.
 const FAINT_LIGHT_RADIANCE: f32 = 3.5e-4;
 
-fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws: vec3<f32>, pixel: vec2<f32>, depth_vs: f32, probe_capture: bool, geo_N: vec3<f32>, contact_glass: bool, deferred: bool) -> vec3<f32> {
+// `through`: the thickness (m) of a thin subsurface part light from behind passes through, so
+// those lights' shadow lookups start that far further toward them, past the part's own far side,
+// without contact shadows or the shadow mask (both see the part itself). Callers other than
+// `fs_subsurface` pass a literal 0, which compiles that away.
+fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws: vec3<f32>, pixel: vec2<f32>, depth_vs: f32, probe_capture: bool, geo_N: vec3<f32>, contact_glass: bool, deferred: bool, through: f32) -> vec3<f32> {
     let N = surf_ws.N;
     let N_vs = surf_vs.N;
     let alpha = surf_vs.alpha;
@@ -1002,8 +1024,9 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
         }
-        color += lit * local_visibility(light.shadow_slot, pos_ws, shadow_normal(N, N_vs, to_light), pixel, geo_N,
-            view_to_world_dir(to_light / dist), dist, contact_glass, deferred);
+        let shift = select(0.0, through, dot(N_vs, to_light) < 0.0);
+        color += lit * local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
+            select(geo_N, vec3f(0.0), shift > 0.0), view_to_world_dir(to_light / dist), dist, contact_glass, deferred && shift == 0.0);
     }
 
     for (var i = 0u; i < light_counts.num_spot; i++) {
@@ -1027,8 +1050,9 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
         }
-        color += lit * local_visibility(light.shadow_slot, pos_ws, shadow_normal(N, N_vs, to_light), pixel, geo_N,
-            view_to_world_dir(L), dist, contact_glass, deferred);
+        let shift = select(0.0, through, dot(N_vs, to_light) < 0.0);
+        color += lit * local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
+            select(geo_N, vec3f(0.0), shift > 0.0), view_to_world_dir(L), dist, contact_glass, deferred && shift == 0.0);
     }
 
     // Area lights, representative-point approximation. Diffuse takes light from the closest point
@@ -1083,8 +1107,9 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
         }
-        color += lit * local_visibility(light.shadow_slot, pos_ws, shadow_normal(N, N_vs, to_light), pixel, geo_N,
-            view_to_world_dir(L), sqrt(dist2), contact_glass, deferred);
+        let shift = select(0.0, through, dot(N_vs, to_light) < 0.0);
+        color += lit * local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
+            select(geo_N, vec3f(0.0), shift > 0.0), view_to_world_dir(L), sqrt(dist2), contact_glass, deferred && shift == 0.0);
     }
 
     for (var i = 0u; i < cp.num_sky_lights; i++) {
@@ -1110,7 +1135,8 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
                 }
             }
         }
-        let shadow_clip = sp.view_to_shadow[cascade] * vec4<f32>(pos_vs, 1.0);
+        let sky_shift = select(0.0, through, dot(N, L) < 0.0);
+        let shadow_clip = sp.view_to_shadow[cascade] * vec4<f32>(pos_vs - N_vs * sky_shift, 1.0);
         let shadow_ndc  = shadow_clip.xyz / shadow_clip.w;
         let shadow_uv   = shadow_ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
         let ref_depth   = shadow_ndc.z - sp.bias;
@@ -1126,9 +1152,9 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         }
 
         let sky_layer = sky_mask_layer();
-        if deferred && i == 0u && sky_layer < SHADOW_MASK_LAYERS {
+        if deferred && i == 0u && sky_layer < SHADOW_MASK_LAYERS && sky_shift == 0.0 {
             lit = min(lit, mask_vis[sky_layer]);
-        } else {
+        } else if sky_shift == 0.0 {
             lit = min(lit, contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, contact_glass));
         }
         color += brdf(surf_ws, L) * sky.color * (sky.intensity * lit);
@@ -1303,6 +1329,7 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
     let view_dir = normalize(cam_pos - pos_ws);
 
     let diffuse_color = albedo * (1.0 - metallic) * (1.0 - transmission_raw.a);
+    // A thin subsurface part's light from behind is `fs_subsurface`'s.
     let transmission = diffuse_transmission(transmission_raw, metallic);
     let f0 = mix(vec3f(0.04), albedo, metallic);
     let alpha = roughness * roughness;
@@ -1367,11 +1394,83 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         if SHADOW_MASK && (shadowed.mask_slots.x != SHADOW_SLOT_NONE || sky_mask_layer() == 0u) {
             upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
         }
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0);
     }
 
     color += emissive;
     out.lit = vec4<f32>(color * cp.exposure, 1.0);
+    return out;
+}
+
+struct SubsurfaceOutput {
+    // `sss`'s input: the pixel's diffuse light, front and through (exposed).
+    @location(0) diffuse: vec4<f32>,
+    // Added onto `lit` (which `fs_main` lit from the front only): the light through.
+    @location(1) through: vec4<f32>,
+}
+
+// Subsurface pixels' diffuse light, for `sss` to blur: what `fs_main` put in `lit` from the front
+// (indirect and direct), plus what passes through a thin part from behind, which it also adds to
+// `lit`; 0 elsewhere. A draw of its own, made only while a mesh scatters, so `fs_main` (whose
+// register count every pixel pays for) carries neither a second light loop nor the shifted shadows.
+@fragment
+fn fs_subsurface(in: VertexOutput) -> SubsurfaceOutput {
+    let frag_xy = vec2<i32>(in.pos.xy);
+    let depth_v = textureLoad(t_depth, frag_xy, 0);
+    let material = textureLoad(t_material, frag_xy, 0);
+    var out: SubsurfaceOutput;
+    if depth_v == 0.0 || decode_shading(material.a) != SHADING_SUBSURFACE || debug.view != 0u || cp.debug_mode != 0u {
+        return out;
+    }
+    let albedo = select(textureLoad(t_albedo, frag_xy, 0).rgb, vec3f(1.0), debug.disable_albedo != 0u);
+    let roughness = max(material.r, MIN_ROUGHNESS);
+    let metallic = material.g;
+    let ndc_x = in.pos.x / cp.screen_w * 2.0 - 1.0;
+    let ndc_y = 1.0 - in.pos.y / cp.screen_h * 2.0;
+    let depth_vs = cp.z_near * cp.z_far / (depth_v * (cp.z_far - cp.z_near) + cp.z_near);
+    let pos_vs = vec3<f32>(ndc_x * depth_vs * cp.inv_proj_00, ndc_y * depth_vs * cp.inv_proj_11, -depth_vs);
+    let N = normalize(textureLoad(t_normal, frag_xy, 0).rgb * 2.0 - 1.0);
+    let N_vs = normalize(N * mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz));
+    let pos_ws4 = camera.inv_view_proj * vec4f(ndc_x, ndc_y, depth_v, 1.0);
+    let pos_ws = pos_ws4.xyz / pos_ws4.w;
+    let view_dir = normalize(camera.inv_view[3].xyz - pos_ws);
+    let diffuse_color = albedo * (1.0 - metallic);
+    let f0 = mix(vec3f(0.04), albedo, metallic);
+    let thickness = textureLoad(t_emissive, frag_xy, 0).a;
+    let transmission = subsurface_transmission(albedo, metallic, textureLoad(t_params, frag_xy, 0), thickness);
+    let alpha = roughness * roughness;
+    // The front (diffuse only), then the back (transmission only, shadows past the part).
+    var front_vs = standard_surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, vec3f(0.0));
+    var front_ws = standard_surface(N, view_dir, diffuse_color, f0, alpha, vec3f(0.0));
+    front_vs.model = SHADING_DIFFUSE_ONLY;
+    front_ws.model = SHADING_DIFFUSE_ONLY;
+    var back_vs = front_vs;
+    var back_ws = front_ws;
+    back_vs.diffuse_color = vec3f(0.0);
+    back_ws.diffuse_color = vec3f(0.0);
+    back_vs.transmission = transmission;
+    back_ws.transmission = transmission;
+
+    var front = vec3f(0.0);
+    var through = vec3f(0.0);
+    if debug.disable_indirect == 0u {
+        front = diffuse_color * multi_bounce_ao(material.b, albedo) * sample_probe_irradiance(pos_ws, N, N, view_dir);
+        if any(transmission > vec3f(0.0)) {
+            through = transmission * sample_probe_irradiance(pos_ws, -N, -N, view_dir);
+        }
+    }
+    if debug.disable_direct == 0u {
+        if SHADOW_MASK && (shadowed.mask_slots.x != SHADOW_SLOT_NONE || sky_mask_layer() == 0u) {
+            upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
+        }
+        let geo_N = geometric_normal(frag_xy, pos_ws, view_dir);
+        front += direct_lighting(front_vs, front_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geo_N, true, SHADOW_MASK, 0.0);
+        if any(transmission > vec3f(0.0)) {
+            through += direct_lighting(back_vs, back_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geo_N, true, SHADOW_MASK, thickness);
+        }
+    }
+    out.diffuse = vec4f((front + through) * cp.exposure, 1.0);
+    out.through = vec4f(through * cp.exposure, 0.0);
     return out;
 }
 
@@ -1739,7 +1838,7 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
 
     var color = emissive * coverage;
     if debug.disable_direct == 0u {
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, Ng, false, false);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, Ng, false, false, 0.0);
     }
     // Exposed, unlike `color`: screen-space hits are exposed.
     var reflected = vec3f(0.0);
@@ -1895,7 +1994,7 @@ fn shade_probe(in: ForwardVertex, front_facing: bool, m: Model, base: vec4<f32>)
     probe_shading = true;
     var color = emissive;
     if debug.disable_direct == 0u {
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, true, vec3f(0.0), false, false);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, true, vec3f(0.0), false, false, 0.0);
     }
     if debug.disable_indirect == 0u {
         color += diffuse_color * sample_probe_irradiance(pos_ws, N, N, view_dir);

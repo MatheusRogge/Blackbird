@@ -5,7 +5,7 @@ struct Model {
     // x: alpha cutoff (0 = never discard), y: 1 if double-sided, z: metallic, w: roughness.
     material: vec4<f32>,
     base_color: vec4<f32>,
-    // rgb: emissive factor × strength.
+    // rgb: emissive factor × strength, w: subsurface thickness (m).
     emissive: vec4<f32>,
     // x: transmission, y: IOR, z: volume thickness (mesh-local), w: attenuation distance (0 = none).
     transmission: vec4<f32>,
@@ -25,4 +25,6 @@ struct Model {
     layers: vec4<f32>,
     // rgb: sheen color, w: sheen roughness.
     sheen: vec4<f32>,
+    // rgb: subsurface scatter color, w: subsurface radius (m, 0 = none).
+    subsurface: vec4<f32>,
 };

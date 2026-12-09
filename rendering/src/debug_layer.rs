@@ -301,6 +301,7 @@ fn lighting_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     ui.add_enabled(flags.emissive_lights, egui::Slider::new(&mut flags.max_emissive_lights, 0..=MAX_AREA_LIGHTS).text("Max emissive lights"))
         .on_hover_text("Flat emissive meshes (signs, screens) that light the scene as area lights, brightest first.");
     ui.checkbox(&mut flags.particles, "Particles");
+    ui.checkbox(&mut flags.subsurface, "Subsurface scattering").on_hover_text("Light spreading under skin and wax (materials with blackbird_subsurface).");
 }
 
 fn shadow_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {

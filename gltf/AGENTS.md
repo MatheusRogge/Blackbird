@@ -44,6 +44,9 @@ Keyframe animation (plan item 10). Two sources, both turned into `engine_core::a
 ### `wet.rs`
 Rain on materials: a material's `extras.blackbird_wetness { wetness, streaks }` (`WETNESS_KEY`) and `extras.blackbird_rain_ripples { density, speed, radius, strength }` (`RIPPLES_KEY`) become `MaterialFactors::wet` (`rendering::mesh::Wet`, rendered by `gbuffer`); invalid ones are logged and left dry. The scene-level `extras.blackbird_weather` isn't read yet.
 
+### `subsurface.rs`
+A material's `extras.blackbird_subsurface { radius (m), color (default skin's (1, 0.37, 0.3)), thickness (m, default 0: no light through from behind) }` (`EXTRAS_KEY`; no ratified glTF extension covers it) becomes `MaterialFactors::subsurface_radius` / `subsurface_color` / `subsurface_thickness` (radius capped at `rendering::pass::sss::MAX_RADIUS`), scattered by the `sss` pass. Invalid ones are logged and ignored.
+
 ### `particles.rs`
 `ParticleData` (serde): a node's `extras.blackbird_particles` (`EXTRAS_KEY`): `shape` (`box` with `half_extents` and optional `shear_along` direction, or `sphere` with `radius`), `count`, `spawn_rate`, `lifetime` / `size` ranges, `velocity`, `turbulence`, `color`, `opacity`, `blend` (only `additive`), `lighting` (`lit` / `unlit`), `visible_in_light_only`, `collision` (`none` / `settle`); unknown keys (`notes`) are ignored, an invalid object is logged and skipped. `ParticleData::read(node)`, `emitter(transform, seed)` → `rendering::particles::ParticleEmitter` (shear becomes XZ per unit Y, ranges are sorted). The editor keeps these extras on save because it never rewrites node `extras`.
 

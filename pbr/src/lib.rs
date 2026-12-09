@@ -30,6 +30,7 @@ use rendering::{
         prev_frame::{FrameHistory, PrevFramePass},
         ssr::{SsrInputs, SsrPass},
         ssr_temporal::SsrTemporalPass,
+        sss::SssPass,
         taa::TaaPass,
         shadow::ShadowPass,
         transparent::TransparentPass,
@@ -165,6 +166,16 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             std::sync::Arc::clone(&debug_flags),
         );
         graph.add_pass(device, lighting_pass);
+
+        let sss_pass = SssPass::new(
+            &mut graph,
+            &lighting_outputs,
+            &gbuffer_outputs,
+            camera_buffer_id,
+            ShaderAsset::from_raw(include_str!("../shaders/sss.wgsl")),
+            Arc::clone(&debug_flags),
+        );
+        graph.add_pass(device, sss_pass);
 
         let prev_frame = FrameHistory::default();
         let prev_glass_frame = FrameHistory::default();

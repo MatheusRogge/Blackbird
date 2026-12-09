@@ -68,6 +68,13 @@ pub struct MaterialFactors {
     /// radians from the tangent toward the bitangent (0 = isotropic).
     pub anisotropy: f32,
     pub anisotropy_rotation: f32,
+    /// Subsurface scattering (`pass::sss`): how far (m, 0 = none, at most `pass::sss::MAX_RADIUS`)
+    /// light spreads under the surface, and each channel's share of that (skin: red furthest).
+    pub subsurface_radius: f32,
+    pub subsurface_color: [f32; 3],
+    /// How thick (m) a subsurface material is where light passes through it from behind (ears,
+    /// nostrils); 0 = none passes.
+    pub subsurface_thickness: f32,
 }
 
 /// Rain on a surface, applied where `gbuffer` writes it: `wetness` (0 … 1) darkens a dielectric's
@@ -112,6 +119,9 @@ impl Default for MaterialFactors {
             sheen_roughness: 0.0,
             anisotropy: 0.0,
             anisotropy_rotation: 0.0,
+            subsurface_radius: 0.0,
+            subsurface_color: [1.0; 3],
+            subsurface_thickness: 0.0,
         }
     }
 }

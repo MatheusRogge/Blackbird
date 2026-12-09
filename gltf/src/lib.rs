@@ -3,6 +3,7 @@ pub mod camera;
 pub mod lights;
 pub mod objects;
 pub mod particles;
+pub mod subsurface;
 pub mod wet;
 
 use assets::{Asset, AssetError, AssetResolver, LoadContext};
@@ -279,6 +280,7 @@ fn build_mesh_primitives(
             .and_then(|info| textures.get(images, info.texture()));
 
         let volume = material.volume();
+        let subsurface = subsurface::read(&material);
         let factors = MaterialFactors {
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
@@ -291,6 +293,9 @@ fn build_mesh_primitives(
             attenuation_color: volume.as_ref().map_or([1.0; 3], |v| v.attenuation_color()),
             attenuation_distance: volume.as_ref().map_or(f32::INFINITY, |v| v.attenuation_distance()),
             wet: wet::read(&material),
+            subsurface_radius: subsurface.map_or(0.0, |s| s.radius),
+            subsurface_color: subsurface.map_or([1.0; 3], |s| s.color),
+            subsurface_thickness: subsurface.map_or(0.0, |s| s.thickness),
             ..layers(&material)
         };
 

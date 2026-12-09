@@ -29,6 +29,10 @@ pub struct LightingOutputs {
     /// Rgba16Float. Probe irradiance around the reflection vector × weight, exposed: the
     /// reflection where SSR has nothing.
     pub specular_fallback_id: ResourceId,
+    /// Rgba16Float. Subsurface pixels' diffuse light (exposed, also in `lit`), for `sss` to blur;
+    /// 0 elsewhere. Drawn (`fs_subsurface`) only while `sss::scatters`; it includes the light through
+    /// thin parts (`MaterialFactors::subsurface_thickness`), which that draw also adds to `lit`.
+    pub diffuse_id: ResourceId,
     /// Uniform `DebugFlagsGpu`, uploaded by this pass every frame.
     pub debug_flags_id: ResourceId,
 }
@@ -442,6 +446,8 @@ pub struct LightingPass {
     /// `fs_main` with `SHADOW_MASK` off, for the `shadow_mask` debug flag.
     no_mask_pipeline: Option<wgpu::RenderPipeline>,
     mask_pipeline: Option<wgpu::RenderPipeline>,
+    /// `fs_subsurface`, with and without `SHADOW_MASK`.
+    subsurface_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     gbuffer_bgl: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
     shadow_mask: Option<ShadowMask>,
@@ -460,6 +466,7 @@ pub struct LightingPass {
     lit_id: ResourceId,
     specular_weight_id: ResourceId,
     specular_fallback_id: ResourceId,
+    diffuse_id: ResourceId,
 
     /// Keyed by the albedo, AO, glass and shadow mask view addresses (screen textures move on
     /// resize). The second binds the mask placeholder, for the mask pass.
@@ -491,6 +498,10 @@ impl LightingPass {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         });
+        let diffuse_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        });
 
         let specular_weight_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: SPECULAR_WEIGHT_FORMAT,
@@ -506,7 +517,7 @@ impl LightingPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let outputs = LightingOutputs { lit_id, specular_weight_id, specular_fallback_id, debug_flags_id };
+        let outputs = LightingOutputs { lit_id, specular_weight_id, specular_fallback_id, diffuse_id, debug_flags_id };
 
         (
             Self {
@@ -514,6 +525,7 @@ impl LightingPass {
                 shader,
                 pipeline: None,
                 no_mask_pipeline: None,
+                subsurface_pipelines: None,
                 mask_pipeline: None,
                 gbuffer_bgl: None,
                 sampler: None,
@@ -530,6 +542,7 @@ impl LightingPass {
                 lit_id,
                 specular_weight_id,
                 specular_fallback_id,
+                diffuse_id,
                 gbuffer_bg: None,
                 bindings: LightingBindings::new(
                     cluster,
@@ -560,7 +573,7 @@ impl PassDesc for LightingPass {
     }
 
     fn writes(&self) -> Vec<ResourceId> {
-        vec![self.lit_id, self.specular_weight_id, self.specular_fallback_id, self.debug_flags_id]
+        vec![self.lit_id, self.specular_weight_id, self.specular_fallback_id, self.diffuse_id, self.debug_flags_id]
     }
 }
 
@@ -579,12 +592,13 @@ impl Pass for LightingPass {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassContext<'_>,
-        _world: &World,
+        world: &World,
     ) {
         let views = [
             self.lit_id,
             self.specular_weight_id,
             self.specular_fallback_id,
+            self.diffuse_id,
             self.albedo_id,
             self.normal_id,
             self.material_id,
@@ -599,6 +613,7 @@ impl Pass for LightingPass {
             Some(lit_view),
             Some(specular_weight_view),
             Some(specular_fallback_view),
+            Some(diffuse_view),
             Some(albedo_view),
             Some(normal_view),
             Some(material_view),
@@ -691,6 +706,34 @@ impl Pass for LightingPass {
                     cache: None,
                 })
             };
+            let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+            let subsurface_pipeline = |constants: &[(&str, f64)]| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("lighting_subsurface"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_subsurface"),
+                        targets: &[
+                            target(wgpu::TextureFormat::Rgba16Float),
+                            // `lit` gains the light through thin parts.
+                            Some(wgpu::ColorTargetState {
+                                format: wgpu::TextureFormat::Rgba16Float,
+                                blend: Some(wgpu::BlendState { color: add, alpha: add }),
+                                write_mask: wgpu::ColorWrites::COLOR,
+                            }),
+                        ],
+                        compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            self.subsurface_pipelines = Some([subsurface_pipeline(&[]), subsurface_pipeline(&[("SHADOW_MASK", 0.0)])]);
             let pipeline = main_pipeline("lighting_pipeline", &[]);
             let no_mask_pipeline = main_pipeline("lighting_no_mask_pipeline", &[("SHADOW_MASK", 0.0)]);
             let mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -819,9 +862,39 @@ impl Pass for LightingPass {
 
         pass.set_pipeline(if gpu_flags.disable_shadow_mask == 0 { pipeline } else { no_mask_pipeline });
         pass.set_bind_group(0, gbuffer_bg, &[]);
-        for (i, bind_group) in lighting_bgs.into_iter().enumerate() {
-            pass.set_bind_group(i as u32 + 1, bind_group, &[]);
+        for (i, bind_group) in lighting_bgs.iter().enumerate() {
+            pass.set_bind_group(i as u32 + 1, *bind_group, &[]);
         }
         pass.draw(0..3, 0..1);
+        drop(pass);
+
+        let subsurface = self.debug_flags.read().expect("debug_flags poisoned").subsurface && crate::pass::sss::scatters(world);
+        if let (true, Some([with_mask, without_mask])) = (subsurface, &self.subsurface_pipelines) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lighting_subsurface"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: diffuse_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { store: wgpu::StoreOp::Store, load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: lit_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { store: wgpu::StoreOp::Store, load: wgpu::LoadOp::Load },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(if gpu_flags.disable_shadow_mask == 0 { with_mask } else { without_mask });
+            pass.set_bind_group(0, gbuffer_bg, &[]);
+            for (i, bind_group) in lighting_bgs.into_iter().enumerate() {
+                pass.set_bind_group(i as u32 + 1, bind_group, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
     }
 }

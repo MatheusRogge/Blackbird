@@ -13,6 +13,12 @@ const SHADING_CLEARCOAT: u32 = 2u;
 const SHADING_ANISOTROPIC: u32 = 3u;
 // KHR_materials_sheen: params rgb = sheen color, a = sheen perceptual roughness.
 const SHADING_SHEEN: u32 = 4u;
+// Skin and wax (`blackbird_subsurface`): lit as standard, then `sss` blurs its diffuse light.
+// params rgb = how far each channel scatters relative to the radius, a = radius / MAX_SUBSURFACE_RADIUS;
+// the emissive target's alpha = the thickness (m) light passes through from behind (0 = none).
+const SHADING_SUBSURFACE: u32 = 5u;
+// Scatter radius (m) that params.a = 1 stands for. Mirrors `pass::sss::MAX_RADIUS`.
+const MAX_SUBSURFACE_RADIUS: f32 = 0.05;
 
 fn encode_shading(id: u32) -> f32 {
     return f32(id) / 255.0;

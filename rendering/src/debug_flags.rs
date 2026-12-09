@@ -121,6 +121,8 @@ pub struct RenderDebugFlags {
     pub bloom_intensity: f32,
     /// Moving things smear over the shutter's open time (`motion_blur`).
     pub motion_blur: bool,
+    /// Subsurface materials' diffuse light scatters under the surface (`sss`).
+    pub subsurface: bool,
     /// Camera motion smears too, not just moving objects.
     pub camera_motion_blur: bool,
     /// Share of a frame the shutter is open, in degrees (360 = the whole frame), for cameras
@@ -203,6 +205,7 @@ impl Default for RenderDebugFlags {
             bloom: true,
             bloom_intensity: 0.04,
             motion_blur: true,
+            subsurface: true,
             camera_motion_blur: false,
             shutter_angle: 180.0,
             white_balance: 6500.0,
@@ -299,6 +302,7 @@ impl RenderDebugFlags {
         self.taa = p.taa;
         self.bloom = p.bloom;
         self.motion_blur = p.motion_blur;
+        self.subsurface = p.subsurface;
         self.shadow_mask_lights = p.shadow_mask_lights as usize;
         self.shadow_page_budget = p.shadow_page_budget as usize;
         self.ddgi_update_interval = p.ddgi_update_interval;
@@ -342,6 +346,7 @@ mod tests {
             taa: f.taa,
             bloom: f.bloom,
             motion_blur: f.motion_blur,
+            subsurface: f.subsurface,
             shadow_mask_lights: f.shadow_mask_lights as u32,
             shadow_page_budget: f.shadow_page_budget as u32,
             ddgi_update_interval: f.ddgi_update_interval,

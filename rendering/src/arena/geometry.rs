@@ -35,7 +35,7 @@ pub struct GpuModel {
     /// x: alpha cutoff (0 = never discard), y: 1 if double-sided, z: metallic, w: roughness.
     pub material: [f32; 4],
     pub base_color: [f32; 4],
-    /// rgb: emissive factor × strength, w: unused.
+    /// rgb: emissive factor × strength, w: subsurface thickness (m).
     pub emissive: [f32; 4],
     /// x: transmission factor, y: index of refraction, z: volume thickness (mesh-local),
     /// w: attenuation distance (0 = no absorption).
@@ -57,6 +57,8 @@ pub struct GpuModel {
     pub layers: [f32; 4],
     /// rgb: sheen color, w: sheen roughness.
     pub sheen: [f32; 4],
+    /// rgb: subsurface scatter color, w: subsurface radius (m, 0 = none).
+    pub subsurface: [f32; 4],
 }
 
 /// Where a mesh lives inside the shared geometry buffers. `instance` indexes
@@ -612,7 +614,7 @@ fn gpu_model(mesh: &Mesh) -> GpuModel {
         normal: transform.inversed().transposed().into(),
         material: [mesh.alpha_cutoff().unwrap_or(0.0), if mesh.double_sided { 1.0 } else { 0.0 }, m.metallic, m.roughness],
         base_color: m.base_color,
-        emissive: [er, eg, eb, 0.0],
+        emissive: [er, eg, eb, m.subsurface_thickness],
         transmission: [m.transmission, m.ior, m.thickness, distance],
         attenuation: [ar, ag, ab, 0.0],
         diffuse_transmission: [dr, dg, db, m.diffuse_transmission],
@@ -622,6 +624,7 @@ fn gpu_model(mesh: &Mesh) -> GpuModel {
         ripples: m.wet.ripples.map_or([0.0; 4], |r| [r.density, r.speed, r.radius, r.strength]),
         layers: [m.clearcoat, m.clearcoat_roughness, m.anisotropy, m.anisotropy_rotation],
         sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],
+        subsurface: [m.subsurface_color[0], m.subsurface_color[1], m.subsurface_color[2], m.subsurface_radius],
     }
 }
 
