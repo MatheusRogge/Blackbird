@@ -299,8 +299,9 @@ struct LocalLight {
     dist: f32,
 }
 
-// Local light `j`, counting the point lights, then the spots, then the area lights.
-fn local_light(j: u32, pos: vec3<f32>, normal: vec3<f32>) -> LocalLight {
+// Local light `j`, counting the point lights, then the spots, then the area lights. A surface that
+// `transmits` (diffuse transmission) also takes lights behind it, by |N·L|.
+fn local_light(j: u32, pos: vec3<f32>, normal: vec3<f32>, transmits: bool) -> LocalLight {
     var out: LocalLight;
     out.radiance = vec3f(0.0);
     out.L = normal;
@@ -311,7 +312,7 @@ fn local_light(j: u32, pos: vec3<f32>, normal: vec3<f32>) -> LocalLight {
         let dist     = length(to_light);
         if dist >= light.cull_range { return out; }
         let L        = to_light / dist;
-        let n_dot_l  = dot(normal, L);
+        let n_dot_l  = facing_cosine(dot(normal, L), transmits);
         if n_dot_l <= 0.0 { return out; }
         out.L = L;
         out.dist = dist;
@@ -327,7 +328,7 @@ fn local_light(j: u32, pos: vec3<f32>, normal: vec3<f32>) -> LocalLight {
         let L        = to_light / dist;
         let dir_ws   = normalize((frame.inv_view * vec4<f32>(light.direction_vs, 0.0)).xyz);
         let t        = clamp((dot(-L, dir_ws) - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4), 0.0, 1.0);
-        let n_dot_l  = dot(normal, L);
+        let n_dot_l  = facing_cosine(dot(normal, L), transmits);
         if t <= 0.0 || n_dot_l <= 0.0 { return out; }
         out.L = L;
         out.dist = dist;
@@ -351,7 +352,7 @@ fn local_light(j: u32, pos: vec3<f32>, normal: vec3<f32>) -> LocalLight {
     let dist     = max(length(to_light), 1e-2);
     if dist >= light.range { return out; }
     let L        = to_light / dist;
-    let n_dot_l  = dot(normal, L);
+    let n_dot_l  = facing_cosine(dot(normal, L), transmits);
     if n_dot_l <= 0.0 { return out; }
     let area   = 4.0 * half_r * half_u;
     let c      = dot(-L, cross(r_dir, u_dir));
@@ -361,6 +362,10 @@ fn local_light(j: u32, pos: vec3<f32>, normal: vec3<f32>) -> LocalLight {
     out.radiance = light.color * (light.intensity * n_dot_l * facing * area / (dist * dist + area)
         * range_fade(dist, light.range));
     return out;
+}
+
+fn facing_cosine(n_dot_l: f32, transmits: bool) -> f32 {
+    return select(n_dot_l, abs(n_dot_l), transmits);
 }
 
 // Radiance leaving the hit toward the probe. The specular part uses the reflectance seen from
@@ -374,10 +379,14 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
     let specular  = env_brdf_approx(f0, roughness, max(dot(normal, to_probe), 1e-4));
     let albedo    = material.rgb * (1.0 - metallic) * (1.0 - specular) + specular;
     let brdf      = albedo / PI;
+    // Diffuse transmission (thin foliage): Lambertian light from behind, grey (`GpuTriangle`).
+    let through   = unpack4x8unorm(tri.roughness_coverage).w * (1.0 - metallic);
+    let transmits = through > 0.0;
     // Local-light shadow rays also stop `bias` short, so a light touching its fixture or emitter
     // mesh doesn't shadow itself.
     let bias      = SHADOW_BIAS * probe_params.probe_spacing;
     let origin    = pos + normal * bias;
+    let back      = pos - normal * bias;
 
     // Meshes lit as area lights (EMISSIVE_AREA_LIGHT) already reach the hit as lights; rays that
     // happen to see the small, bright emitter made the probes flicker.
@@ -386,23 +395,25 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
         let L = -(frame.inv_view * vec4<f32>(sky_lights[i].direction_vs, 0.0)).xyz;
         if L.y < 0.0 { continue; }
         let n_dot_l = dot(normal, L);
-        if n_dot_l <= 0.0 || bvh_trace(origin, L, SKY_SHADOW_DISTANCE, true).hit { continue; }
-        radiance += brdf * sky_lights[i].color * sky_lights[i].intensity * n_dot_l;
+        let behind = n_dot_l < 0.0;
+        if facing_cosine(n_dot_l, transmits) <= 0.0 || bvh_trace(select(origin, back, behind), L, SKY_SHADOW_DISTANCE, true).hit { continue; }
+        radiance += select(brdf, vec3f(through / PI), behind) * sky_lights[i].color * sky_lights[i].intensity * abs(n_dot_l);
     }
 
     let num_local = light_counts.num_point + light_counts.num_spot + light_counts.num_area;
     var total = 0.0;
     var contributing = 0u;
     for (var j = 0u; j < num_local; j++) {
-        let w = luminance(local_light(j, pos, normal).radiance);
+        let w = luminance(local_light(j, pos, normal, transmits).radiance);
         total += w;
         contributing += select(0u, 1u, w > 0.0);
     }
     if contributing <= PROBE_LIGHT_SAMPLES {
         for (var j = 0u; j < num_local; j++) {
-            let l = local_light(j, pos, normal);
-            if luminance(l.radiance) > 0.0 && !bvh_trace(origin, l.L, l.dist - bias, true).hit {
-                radiance += brdf * l.radiance;
+            let l = local_light(j, pos, normal, transmits);
+            let behind = dot(normal, l.L) < 0.0;
+            if luminance(l.radiance) > 0.0 && !bvh_trace(select(origin, back, behind), l.L, l.dist - bias, true).hit {
+                radiance += select(brdf, vec3f(through / PI), behind) * l.radiance;
             }
         }
     } else {
@@ -414,7 +425,7 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
         var next = next_random() * step;
         var running = 0.0;
         for (var j = 0u; j < num_local && next < total; j++) {
-            let l = local_light(j, pos, normal);
+            let l = local_light(j, pos, normal, transmits);
             let w = luminance(l.radiance);
             if w <= 0.0 { continue; }
             running += w;
@@ -423,8 +434,9 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
                 picks++;
                 next += step;
             }
-            if picks > 0u && !bvh_trace(origin, l.L, l.dist - bias, true).hit {
-                radiance += brdf * l.radiance * (f32(picks) * step / w);
+            let behind = dot(normal, l.L) < 0.0;
+            if picks > 0u && !bvh_trace(select(origin, back, behind), l.L, l.dist - bias, true).hit {
+                radiance += select(brdf, vec3f(through / PI), behind) * l.radiance * (f32(picks) * step / w);
             }
         }
     }
@@ -433,6 +445,9 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
     // keeps spreading into areas no light reaches directly, one bounce per update.
     if probe_params.bounce > 0.0 {
         radiance += albedo * probe_params.bounce * probe_irradiance(pos, normal, to_probe);
+        if transmits {
+            radiance += through * probe_params.bounce * probe_irradiance(pos, -normal, to_probe);
+        }
     }
     return radiance;
 }

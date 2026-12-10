@@ -16,6 +16,11 @@ var metallic_roughness_tex: texture_2d<f32>;
 var emissive_tex: texture_2d<f32>;
 @group(1) @binding(4)
 var tex_sampler: sampler;
+// KHR_materials_diffuse_transmission: factor in A (linear), color in RGB (sRGB).
+@group(1) @binding(5)
+var diffuse_transmission_tex: texture_2d<f32>;
+@group(1) @binding(6)
+var diffuse_transmission_color_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var<storage, read> models: array<Model>;
@@ -205,6 +210,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     let normal_sample = textureSampleBias(normal_tex, tex_sampler, in.uv, bias).rgb;
     let metallic_roughness = textureSampleBias(metallic_roughness_tex, tex_sampler, in.uv, bias);
     let emissive = textureSampleBias(emissive_tex, tex_sampler, in.uv, bias).rgb * in.emissive.rgb;
+    let diffuse_transmission = in.diffuse_transmission * vec4f(
+        textureSampleBias(diffuse_transmission_color_tex, tex_sampler, in.uv, bias).rgb,
+        textureSampleBias(diffuse_transmission_tex, tex_sampler, in.uv, bias).a,
+    );
 
     var N = normalize(in.world_normal);
     if !front_facing && in.material.y > 0.5 {
@@ -267,9 +276,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     } else if in.subsurface.w > 0.0 {
         shading = SHADING_SUBSURFACE;
         params = vec4f(in.subsurface.rgb, saturate(in.subsurface.w / MAX_SUBSURFACE_RADIUS));
-    } else if in.diffuse_transmission.a > 0.0 {
+    } else if diffuse_transmission.a > 0.0 {
         shading = SHADING_TRANSMISSIVE;
-        params = in.diffuse_transmission;
+        params = diffuse_transmission;
     }
     out.material = vec4<f32>(roughness, metallic, 1.0, encode_shading(shading));
     // Alpha: a subsurface material's thickness (m), where its params have no room.

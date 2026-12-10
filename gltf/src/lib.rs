@@ -186,6 +186,7 @@ impl TextureCache {
 
 /// Each primitive's `Mesh`, with its material's index (`None` for the default material).
 fn build_mesh_primitives(
+    document: &gltf::Document,
     mesh: &gltf::Mesh<'_>,
     buffers: &[gltf::buffer::Data],
     images: &[gltf::image::Data],
@@ -280,6 +281,14 @@ fn build_mesh_primitives(
             .emissive_texture()
             .and_then(|info| textures.get(images, info.texture()));
 
+        // `KHR_materials_diffuse_transmission`'s textures, which the `gltf` crate doesn't parse.
+        let mut extension_texture = |key: &str| {
+            let index = material.extension_value(DIFFUSE_TRANSMISSION)?.get(key)?.get("index")?.as_u64()?;
+            textures.get(images, document.textures().nth(index as usize)?)
+        };
+        let diffuse_transmission_texture = extension_texture("diffuseTransmissionTexture");
+        let diffuse_transmission_color_texture = extension_texture("diffuseTransmissionColorTexture");
+
         let volume = material.volume();
         let subsurface = subsurface::read(&material);
         let factors = MaterialFactors {
@@ -308,6 +317,7 @@ fn build_mesh_primitives(
         };
         let mut built = Mesh::new(vertices, indices, albedo_texture, normal_texture)
             .with_material(factors, metallic_roughness_texture, emissive_texture)
+            .with_diffuse_transmission_textures(diffuse_transmission_texture, diffuse_transmission_color_texture)
             .with_alpha_mode(alpha_mode)
             .with_double_sided(material.double_sided());
         built.skin = skin;
@@ -317,6 +327,8 @@ fn build_mesh_primitives(
     out
 }
 
+const DIFFUSE_TRANSMISSION: &str = "KHR_materials_diffuse_transmission";
+
 /// Weights normalized to sum to 1; a vertex with none follows its first joint.
 fn skin_weights(joints: [u16; 4], weights: [f32; 4]) -> SkinWeights {
     let sum: f32 = weights.iter().sum();
@@ -325,7 +337,7 @@ fn skin_weights(joints: [u16; 4], weights: [f32; 4]) -> SkinWeights {
 
 /// The factors of the material extensions the `gltf` crate doesn't parse:
 /// `KHR_materials_diffuse_transmission`, `_clearcoat`, `_sheen` and `_anisotropy`. Their textures
-/// are ignored.
+/// are ignored, except diffuse transmission's (read in `build_mesh_primitives`).
 fn layers(material: &gltf::Material<'_>) -> MaterialFactors {
     let number = |ext: &str, key: &str, default: f32| {
         material.extension_value(ext).and_then(|e| e.get(key)?.as_f64()).map_or(default, |v| v as f32)
@@ -340,13 +352,12 @@ fn layers(material: &gltf::Material<'_>) -> MaterialFactors {
             })
             .unwrap_or(default)
     };
-    const DIFFUSE: &str = "KHR_materials_diffuse_transmission";
     const CLEARCOAT: &str = "KHR_materials_clearcoat";
     const SHEEN: &str = "KHR_materials_sheen";
     const ANISOTROPY: &str = "KHR_materials_anisotropy";
     MaterialFactors {
-        diffuse_transmission: number(DIFFUSE, "diffuseTransmissionFactor", 0.0).clamp(0.0, 1.0),
-        diffuse_transmission_color: color(DIFFUSE, "diffuseTransmissionColorFactor", [1.0; 3]),
+        diffuse_transmission: number(DIFFUSE_TRANSMISSION, "diffuseTransmissionFactor", 0.0).clamp(0.0, 1.0),
+        diffuse_transmission_color: color(DIFFUSE_TRANSMISSION, "diffuseTransmissionColorFactor", [1.0; 3]),
         clearcoat: number(CLEARCOAT, "clearcoatFactor", 0.0).clamp(0.0, 1.0),
         clearcoat_roughness: number(CLEARCOAT, "clearcoatRoughnessFactor", 0.0).clamp(0.0, 1.0),
         sheen_color: color(SHEEN, "sheenColorFactor", [0.0; 3]).map(|c| c.clamp(0.0, 1.0)),
@@ -542,11 +553,11 @@ impl GltfScene {
             let Some(node) = self.asset.document.nodes().nth(node_index) else { continue };
             let Some(mesh) = node.mesh() else { continue };
             let skin = node.skin().map(|s| s.index()).filter(|&s| s < self.skins.len());
-            let (buffers, images, textures) = (&self.asset.buffers, &self.asset.images, &mut self.textures);
+            let (document, buffers, images, textures) = (&self.asset.document, &self.asset.buffers, &self.asset.images, &mut self.textures);
             let primitives = self
                 .built_meshes
                 .entry(mesh.index())
-                .or_insert_with(|| build_mesh_primitives(&mesh, buffers, images, textures));
+                .or_insert_with(|| build_mesh_primitives(document, &mesh, buffers, images, textures));
             let keys = self.node_entities.entry(node_index).or_default();
             for (entity, material) in primitives.iter() {
                 let mut entity = entity.clone();
@@ -652,7 +663,7 @@ mod tests {
         bytes.extend([0u16, 1, 5].iter().flat_map(|i| i.to_le_bytes()));
         bytes.resize(44, 0);
         let mesh = document.meshes().next().unwrap();
-        let primitives = build_mesh_primitives(&mesh, &[buffer::Data(bytes)], &[], &mut TextureCache::default());
+        let primitives = build_mesh_primitives(&document, &mesh, &[buffer::Data(bytes)], &[], &mut TextureCache::default());
         assert_eq!(primitives.len(), 1, "only the non-indexed primitive is kept");
     }
 }

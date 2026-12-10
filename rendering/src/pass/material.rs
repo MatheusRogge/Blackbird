@@ -9,8 +9,9 @@ use crate::{
     texture::TextureAsset,
 };
 
-/// `TextureAsset::id`s of a mesh's material (albedo, normal, metallic-roughness, emissive), 0 for none.
-pub type MaterialKey = (u64, u64, u64, u64);
+/// `TextureAsset::id`s of a mesh's material (albedo, normal, metallic-roughness, emissive, diffuse
+/// transmission factor and color), 0 for none.
+pub type MaterialKey = (u64, u64, u64, u64, u64, u64);
 
 fn texture_key(texture: &Option<Arc<TextureAsset>>) -> u64 {
     texture.as_ref().map_or(0, |t| t.id())
@@ -22,6 +23,8 @@ pub fn material_key(mesh: &Mesh) -> MaterialKey {
         texture_key(&mesh.normal_texture),
         texture_key(&mesh.metallic_roughness_texture),
         texture_key(&mesh.emissive_texture),
+        texture_key(&mesh.diffuse_transmission_texture),
+        texture_key(&mesh.diffuse_transmission_color_texture),
     )
 }
 
@@ -32,10 +35,11 @@ pub(crate) fn albedo_alpha_cutoff(mesh: &Mesh) -> Option<f32> {
 }
 
 /// GPU copies of mesh material textures and one bind group per material: albedo, normal,
-/// metallic-roughness and emissive textures at bindings 0–3 and a repeating trilinear, 16×
-/// anisotropic sampler at 4. Textures get full mip chains (see `MipGenerator`); albedo of
+/// metallic-roughness and emissive textures at bindings 0–3, a repeating trilinear, 16×
+/// anisotropic sampler at 4, and the diffuse transmission factor and color textures at 5–6 (only
+/// `gbuffer.wgsl` samples those). Textures get full mip chains (see `MipGenerator`); albedo of
 /// alpha-tested meshes keeps its alpha coverage per mip.
-/// Missing textures use white / flat / white / white fallbacks (glTF emissive is factor × texture,
+/// Missing textures use white / flat / white / white / white / white fallbacks (glTF emissive is factor × texture,
 /// so no texture means the factor alone).
 pub struct MaterialTextures {
     layout: wgpu::BindGroupLayout,
@@ -74,6 +78,8 @@ impl MaterialTextures {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 },
+                texture_entry(5),
+                texture_entry(6),
             ],
         });
 
@@ -103,7 +109,7 @@ impl MaterialTextures {
             device,
             &layout,
             &sampler,
-            [&fallback_white.1, &fallback_normal.1, &fallback_white.1, &fallback_white.1],
+            [&fallback_white.1, &fallback_normal.1, &fallback_white.1, &fallback_white.1, &fallback_white.1, &fallback_white.1],
         );
 
         Self {
@@ -126,9 +132,9 @@ impl MaterialTextures {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-        views: [&wgpu::TextureView; 4],
+        views: [&wgpu::TextureView; 6],
     ) -> wgpu::BindGroup {
-        let [albedo, normal, metallic_roughness, emissive] = views;
+        let [albedo, normal, metallic_roughness, emissive, transmission, transmission_color] = views;
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout,
@@ -138,6 +144,8 @@ impl MaterialTextures {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(metallic_roughness) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(emissive) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(transmission) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(transmission_color) },
             ],
         })
     }
@@ -161,6 +169,8 @@ impl MaterialTextures {
                 (&mesh.normal_texture, TextureKind::Normal),
                 (&mesh.metallic_roughness_texture, TextureKind::Linear { alpha_cutoff: None }),
                 (&mesh.emissive_texture, TextureKind::Color { alpha_cutoff: None }),
+                (&mesh.diffuse_transmission_texture, TextureKind::Linear { alpha_cutoff: None }),
+                (&mesh.diffuse_transmission_color_texture, TextureKind::Color { alpha_cutoff: None }),
             ];
             for (texture, kind) in textures {
                 if let Some(tex) = texture {
@@ -174,7 +184,7 @@ impl MaterialTextures {
             let key = material_key(mesh);
             live_keys.insert(key);
             if !self.bind_groups.contains_key(&key) {
-                let (albedo, normal, mr, emissive) = key;
+                let (albedo, normal, mr, emissive, transmission, transmission_color) = key;
                 let textures = &self.textures;
                 let white = &self.fallback_white.1;
                 let view = |id: u64, fallback| textures.get(&id).map_or(fallback, |(_, v)| v);
@@ -183,6 +193,8 @@ impl MaterialTextures {
                     view(normal, &self.fallback_normal.1),
                     view(mr, white),
                     view(emissive, white),
+                    view(transmission, white),
+                    view(transmission_color, white),
                 ];
                 let bind_group = Self::create_bind_group(device, &self.layout, &self.sampler, views);
                 self.bind_groups.insert(key, bind_group);

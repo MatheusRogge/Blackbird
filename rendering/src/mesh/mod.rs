@@ -163,6 +163,10 @@ pub struct Mesh {
     pub metallic_roughness_texture: Option<Arc<TextureAsset>>,
     /// sRGB.
     pub emissive_texture: Option<Arc<TextureAsset>>,
+    /// `KHR_materials_diffuse_transmission`'s textures: the factor in A (linear), and the color in
+    /// RGB (sRGB), multiplying `MaterialFactors::diffuse_transmission` / `_color`.
+    pub diffuse_transmission_texture: Option<Arc<TextureAsset>>,
+    pub diffuse_transmission_color_texture: Option<Arc<TextureAsset>>,
     pub material: MaterialFactors,
     pub alpha_mode: AlphaMode,
     /// Rendered without back-face culling, with normals flipped on back faces.
@@ -201,6 +205,8 @@ impl Default for Mesh {
             normal_texture: None,
             metallic_roughness_texture: None,
             emissive_texture: None,
+            diffuse_transmission_texture: None,
+            diffuse_transmission_color_texture: None,
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
@@ -224,6 +230,8 @@ impl Mesh {
             normal_texture,
             metallic_roughness_texture: None,
             emissive_texture: None,
+            diffuse_transmission_texture: None,
+            diffuse_transmission_color_texture: None,
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
@@ -241,6 +249,12 @@ impl Mesh {
         self.material = material;
         self.metallic_roughness_texture = metallic_roughness_texture;
         self.emissive_texture = emissive_texture;
+        self
+    }
+
+    pub fn with_diffuse_transmission_textures(mut self, factor: Option<Arc<TextureAsset>>, color: Option<Arc<TextureAsset>>) -> Self {
+        self.diffuse_transmission_texture = factor;
+        self.diffuse_transmission_color_texture = color;
         self
     }
 

@@ -31,11 +31,13 @@ pub struct BvhNode {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct GpuTriangle {
     pub v0: [f32; 3],
-    /// Linear albedo RGB + metallic, packed unorm8 (`unpack4x8unorm`).
+    /// Linear albedo RGB (the diffuse share: × (1 − diffuse transmission)) + metallic, packed unorm8
+    /// (`unpack4x8unorm`).
     pub albedo_metallic: u32,
     pub v1: [f32; 3],
-    /// Roughness, alpha coverage (the fraction of the triangle that isn't cut out) and double-sided
-    /// (1 or 0), packed unorm8 in x, y and z. Front faces wind counter-clockwise.
+    /// Roughness, alpha coverage (the fraction of the triangle that isn't cut out), double-sided
+    /// (1 or 0) and diffuse transmission (factor × its color's mean: the Lambertian share lit from
+    /// behind), packed unorm8 in x, y, z and w. Front faces wind counter-clockwise.
     pub roughness_coverage: u32,
     pub v2: [f32; 3],
     /// Emitted radiance and whether the mesh is lit as an area light (see `pack_emissive`). 0 = none.

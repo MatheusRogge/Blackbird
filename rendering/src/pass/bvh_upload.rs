@@ -718,7 +718,13 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
     let albedo_mean = texture_mean(&mesh.albedo_texture, true, means);
     let mr_mean = texture_mean(&mesh.metallic_roughness_texture, false, means);
     let factors = &mesh.material;
-    let albedo: [f32; 3] = std::array::from_fn(|c| factors.base_color[c] * albedo_mean[c]);
+    // Diffuse transmission: the diffuse albedo keeps 1 − factor, as in `lighting`; one byte holds
+    // what passes through (factor × the color's mean: no room for a tint).
+    let transmission_mean = texture_mean(&mesh.diffuse_transmission_texture, false, means);
+    let transmission_color_mean = texture_mean(&mesh.diffuse_transmission_color_texture, true, means);
+    let transmitted = factors.diffuse_transmission * transmission_mean[3];
+    let transmission_color = (0..3).map(|c| factors.diffuse_transmission_color[c] * transmission_color_mean[c]).sum::<f32>() / 3.0;
+    let albedo: [f32; 3] = std::array::from_fn(|c| factors.base_color[c] * albedo_mean[c] * (1.0 - transmitted));
     let metallic = factors.metallic * mr_mean[2];
     let roughness = factors.roughness * mr_mean[1];
     // Cut-out texels pass `alpha × base color alpha >= cutoff`.
@@ -757,7 +763,7 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
             v0: position(i0),
             albedo_metallic: pack_unorm4x8([albedo[0] * color(0), albedo[1] * color(1), albedo[2] * color(2), metallic]),
             v1: position(i1),
-            roughness_coverage: pack_unorm4x8([roughness, coverage, double_sided, 0.0]),
+            roughness_coverage: pack_unorm4x8([roughness, coverage, double_sided, transmitted * transmission_color]),
             v2: position(i2),
             emissive,
         });
