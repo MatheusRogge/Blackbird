@@ -168,9 +168,9 @@ pub struct TransparentPass {
     node_id: Option<NodeId>,
     shader: ShaderAsset,
     pipelines: Option<Pipelines>,
-    /// Keyed by the scene, depth, normal, glass, lit and specular weight view addresses, the BVH
+    /// Keyed by the scene, depth, normal, glass, lit and specular weight and fog volume view addresses, the BVH
     /// buffer ranges and the geometry generation.
-    scene_bg: Option<(([usize; 15], u64), wgpu::BindGroup)>,
+    scene_bg: Option<(([usize; 16], u64), wgpu::BindGroup)>,
     behind: Option<Behind>,
     bindings: LightingBindings,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
@@ -187,6 +187,7 @@ pub struct TransparentPass {
     bvh_info_id: ResourceId,
     bvh_instances_id: ResourceId,
     debug_flags_id: ResourceId,
+    fog_volume_id: ResourceId,
     output_id: ResourceId,
 }
 
@@ -205,6 +206,7 @@ impl TransparentPass {
         probe_atlas: &ProbeAtlasOutputs,
         camera_buffer_id: ResourceId,
         reflection: &ReflectionProbeOutputs,
+        fog_volume_id: ResourceId,
         lighting_shader: ShaderAsset,
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, ResourceId) {
@@ -242,6 +244,7 @@ impl TransparentPass {
             bvh_info_id: bvh.info_id,
             bvh_instances_id: bvh.instances_id,
             debug_flags_id: lighting.debug_flags_id,
+            fog_volume_id,
             output_id,
         };
         (pass, output_id)
@@ -277,6 +280,14 @@ impl TransparentPass {
                 buffer_entry(23, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_entry(24, wgpu::BufferBindingType::Uniform),
                 buffer_entry(26, wgpu::BufferBindingType::Storage { read_only: true }),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    ..color_entry(45)
+                },
             ],
         });
         let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -564,6 +575,7 @@ impl PassDesc for TransparentPass {
             self.bvh_info_id,
             self.bvh_instances_id,
             self.debug_flags_id,
+            self.fog_volume_id,
         ];
         reads.extend(self.bindings.reads());
         reads
@@ -601,6 +613,7 @@ impl Pass for TransparentPass {
             Some(&glass_transmittance_view),
             Some(&lit_view),
             Some(&specular_weight_view),
+            Some(&fog_volume_view),
         ) = (
             ctx.views.get(&self.output_id),
             ctx.views.get(&self.scene_id),
@@ -610,6 +623,7 @@ impl Pass for TransparentPass {
             ctx.views.get(&self.glass_transmittance_id),
             ctx.views.get(&self.lit_id),
             ctx.views.get(&self.specular_weight_id),
+            ctx.views.get(&self.fog_volume_id),
         ) else {
             return;
         };
@@ -675,12 +689,13 @@ impl Pass for TransparentPass {
             glass_transmittance_view,
             lit_view,
             specular_weight_view,
+            fog_volume_view,
         ]
         .map(|v| std::ptr::from_ref(v) as usize);
         let buffers = [bvh_nodes, bvh_tris, bvh_info, bvh_instances].map(|b| [std::ptr::from_ref(b.buffer) as usize, b.offset as usize]);
-        let mut addresses = [0; 15];
-        addresses[..7].copy_from_slice(&views);
-        addresses[7..].copy_from_slice(buffers.as_flattened());
+        let mut addresses = [0; 16];
+        addresses[..8].copy_from_slice(&views);
+        addresses[8..].copy_from_slice(buffers.as_flattened());
         let key = (addresses, ctx.geometry.generation());
         if self.scene_bg.as_ref().is_none_or(|(k, _)| *k != key) {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -707,6 +722,7 @@ impl Pass for TransparentPass {
                     wgpu::BindGroupEntry { binding: 23, resource: bvh_tris.binding() },
                     wgpu::BindGroupEntry { binding: 24, resource: bvh_info.binding() },
                     wgpu::BindGroupEntry { binding: 26, resource: bvh_instances.binding() },
+                    wgpu::BindGroupEntry { binding: 45, resource: wgpu::BindingResource::TextureView(fog_volume_view) },
                 ],
             });
             self.scene_bg = Some((key, bind_group));

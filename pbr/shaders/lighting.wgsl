@@ -1816,6 +1816,8 @@ fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
 // The deferred `lit` and `specular_weight` targets, for `glass_ssr` hits.
 @group(0) @binding(20) var t_scene_lit: texture_2d<f32>;
 @group(0) @binding(21) var t_scene_specular_weight: texture_2d<f32>;
+// The froxel fog volume (rendering::pass::fog_volume), for the fog in front of each surface.
+@group(0) @binding(45) var t_glass_fog: texture_3d<f32>;
 
 @group(5) @binding(0) var m_albedo: texture_2d<f32>;
 @group(5) @binding(1) var m_normal: texture_2d<f32>;
@@ -2103,8 +2105,17 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
             behind *= pow(m.attenuation.rgb, vec3f(thickness / m.transmission.w));
         }
     }
-    let transmitted = behind * albedo * (1.0 - reflectance) * (transmission * coverage);
-    return vec4f(color * cp.exposure + reflectance * reflected + transmitted, coverage);
+    let passed = albedo * (1.0 - reflectance) * (transmission * coverage);
+    var surface = color * cp.exposure + reflectance * reflected;
+    // The scene behind (`behind` and the blend target) already holds the fog in front of this
+    // surface; the light the surface itself sends, and the fog it hides, get it here.
+    if camera.fog.x > 0.0 {
+        let to_surface = pos_ws - camera.inv_view[3].xyz;
+        let uv = in.pos.xy / vec2f(textureDimensions(t_behind));
+        let fog = height_fog(t_glass_fog, s_linear, camera.fog, camera.fog_color.rgb, camera.inv_view[3].y, uv, normalize(to_surface), length(to_surface));
+        surface = surface * fog.a + fog.rgb * cp.exposure * max(coverage - passed, vec3f(0.0));
+    }
+    return vec4f(surface + behind * passed, coverage);
 }
 
 // ---------------------------------------------------------------------------------------------

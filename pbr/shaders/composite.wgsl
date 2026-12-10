@@ -72,17 +72,6 @@ fn depth_gradient(px: vec2<i32>, d: f32) -> vec2<f32> {
 // How far (m) a sky pixel's ray is taken to go through the fog.
 const FOG_SKY_DISTANCE: f32 = 1000.0;
 
-// Share of the light from `dist` metres along `dir` (unit, world) from the camera that the
-// fog scatters out on the way: 1 − e^−τ, τ the density integrated along the ray, falling off
-// exponentially with height (closed form).
-fn fog_amount(dir: vec3<f32>, dist: f32) -> f32 {
-    let f = camera.fog;
-    let start = f.x * exp(-f.y * (camera.inv_view[3].y - f.z));
-    let k = max(f.y * dir.y * dist, -80.0);
-    let shape = select((1.0 - exp(-k)) / k, 1.0, abs(k) < 1e-4);
-    return 1.0 - exp(-start * dist * shape);
-}
-
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = reflected(in);
@@ -104,16 +93,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if camera.fog.x <= 0.0 {
         return color;
     }
-    // Past the fog volume, the analytic fog lit by its own colour only; then the volume in front.
     let dist = select(length(to_point), FOG_SKY_DISTANCE, depth <= 0.0);
-    let dir = normalize(to_point);
-    if dist > FOG_VOLUME_DISTANCE {
-        let beyond = (1.0 - fog_amount(dir, dist)) / (1.0 - fog_amount(dir, FOG_VOLUME_DISTANCE));
-        color = vec4f(mix(camera.fog_color.rgb * cp.exposure, color.rgb, beyond), color.a);
-    }
-    let coord = volume_coord(in.pos.xy / dims, min(dist, FOG_VOLUME_DISTANCE), FOG_VOLUME_DISTANCE, f32(textureDimensions(t_fog).z));
-    let fog = textureSampleLevel(t_fog, s_linear, coord.xyz, 0.0);
-    return vec4f(color.rgb * mix(1.0, fog.a, coord.w) + fog.rgb * coord.w * cp.exposure, color.a);
+    let fog = height_fog(t_fog, s_linear, camera.fog, camera.fog_color.rgb, camera.inv_view[3].y, in.pos.xy / dims, normalize(to_point), dist);
+    return vec4f(color.rgb * fog.a + fog.rgb * cp.exposure, color.a);
 }
 
 // The lit image with its reflections.

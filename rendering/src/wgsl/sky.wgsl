@@ -30,6 +30,33 @@ fn volume_coord(uv: vec2<f32>, dist: f32, far: f32, slices: f32) -> vec4<f32> {
     return vec4f(uv, (max(w, 1.0) - 0.5) / slices, near * near);
 }
 
+// Optical depth of the height fog `fog` (CameraUniform::fog) over the first `dist` m along `dir`
+// (unit, world) from a camera at height `eye_y`: the density, falling off exponentially with
+// height, integrated in closed form. Capped so dense fog below its base height stays finite.
+fn height_fog_depth(fog: vec4<f32>, eye_y: f32, dir: vec3<f32>, dist: f32) -> f32 {
+    let start = fog.x * exp(min(-fog.y * (eye_y - fog.z), 80.0));
+    let k = max(fog.y * dir.y * dist, -80.0);
+    let shape = select((1.0 - exp(-k)) / k, 1.0, abs(k) < 1e-4);
+    return min(start * dist * shape, 1e30);
+}
+
+// The height fog between the camera and what lies `dist` m along `dir`, seen at screen `uv`: rgb
+// the radiance it scatters in (unexposed), a the share of the light behind it lets through. The
+// froxel volume `t_fog` covers the first FOG_VOLUME_DISTANCE; past it, the analytic fog lit by
+// `fog_color` alone.
+fn height_fog(t_fog: texture_3d<f32>, s: sampler, fog: vec4<f32>, fog_color: vec3<f32>, eye_y: f32, uv: vec2<f32>, dir: vec3<f32>, dist: f32) -> vec4<f32> {
+    var beyond = 1.0;
+    if dist > FOG_VOLUME_DISTANCE {
+        // The light left at `dist` over that left at the volume's end; a ratio of the two
+        // transmittances would be 0 / 0 in dense fog.
+        beyond = exp(height_fog_depth(fog, eye_y, dir, FOG_VOLUME_DISTANCE) - height_fog_depth(fog, eye_y, dir, dist));
+    }
+    let coord = volume_coord(uv, min(dist, FOG_VOLUME_DISTANCE), FOG_VOLUME_DISTANCE, f32(textureDimensions(t_fog).z));
+    let near = textureSampleLevel(t_fog, s, coord.xyz, 0.0);
+    let through = mix(1.0, near.a, coord.w);
+    return vec4f(fog_color * (1.0 - beyond) * through + near.rgb * coord.w, beyond * through);
+}
+
 // `volume_coord` in the aerial perspective volume, `dist` in metres.
 fn aerial_coord(uv: vec2<f32>, dist: f32) -> vec4<f32> {
     return volume_coord(uv, dist * 0.001, AERIAL_DISTANCE, AERIAL_SLICES);
