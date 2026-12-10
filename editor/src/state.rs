@@ -8,6 +8,7 @@ use ultraviolet::{Mat4, Vec3};
 
 pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
+use engine::rendering::fog::HeightFog;
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
 
@@ -102,6 +103,8 @@ pub enum Selection {
     Light(usize),
     /// `EditorObject::id`.
     Object(u64),
+    /// The scene's volumetric fog (`EditorState::fog`).
+    Fog,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +232,9 @@ pub fn recovery_path(scene: &Path) -> PathBuf {
     scene.with_file_name(format!(".{name}.autosave.gltf"))
 }
 
+/// Add ▸ Volumetric Fog: a light haze pooling near the ground.
+const DEFAULT_FOG: HeightFog = HeightFog { density: 0.02, height_falloff: 0.1, height: 0.0, color: Vec3::new(0.05, 0.05, 0.05) };
+
 /// What the Add menu creates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AddKind {
@@ -239,6 +245,8 @@ pub enum AddKind {
     PlayerStart,
     /// A glTF camera node at the editor camera's view.
     Camera,
+    /// The scene's volumetric fog (one per scene).
+    Fog,
 }
 
 /// Where the Add menu's pick ray met the scene: the point, the surface normal there, and the
@@ -265,6 +273,7 @@ pub struct Snapshot {
     objects: Vec<EditorObject>,
     main_camera: Option<usize>,
     clips: Vec<EditorClip>,
+    fog: Option<HeightFog>,
 }
 
 #[derive(Default)]
@@ -327,6 +336,8 @@ pub struct EditorState {
 
     pub lights: Vec<SceneLight>,
     pub objects: Vec<EditorObject>,
+    /// The scene's volumetric fog, saved in the root `extras.blackbird_weather.fog`.
+    pub fog: Option<HeightFog>,
     /// Mesh entity → object it belongs to. Filled by the plugin, used for picking.
     pub entity_objects: HashMap<EntityKey, u64>,
     next_id: u64,
@@ -406,6 +417,7 @@ impl EditorState {
             show_gi_panel: false,
             lights: Vec::new(),
             objects: Vec::new(),
+            fog: None,
             entity_objects: HashMap::new(),
             next_id: 1,
             history: History::default(),
@@ -512,6 +524,7 @@ impl EditorState {
             objects: self.objects.clone(),
             main_camera: self.main_camera,
             clips: self.clips.clone(),
+            fog: self.fog,
         }
     }
 
@@ -530,6 +543,7 @@ impl EditorState {
         self.objects = snapshot.objects;
         self.main_camera = snapshot.main_camera;
         self.clips = snapshot.clips;
+        self.fog = snapshot.fog;
         self.timeline.clamp(&self.clips);
 
         let names: HashMap<usize, String> = self.node_edits.iter().map(|(&idx, e)| (idx, e.name.clone())).collect();
@@ -538,6 +552,7 @@ impl EditorState {
             Some(Selection::GltfNode(idx)) => !self.is_node_deleted(*idx),
             Some(Selection::Light(idx)) => *idx < self.lights.len(),
             Some(Selection::Object(id)) => self.objects.iter().any(|o| o.id == *id),
+            Some(Selection::Fog) => self.fog.is_some(),
             None => true,
         };
         if !valid {
@@ -605,6 +620,7 @@ impl EditorState {
                 }
             }
             Some(Selection::Object(id)) => self.objects.retain(|o| o.id != id),
+            Some(Selection::Fog) => self.fog = None,
             _ => {}
         }
     }
@@ -666,6 +682,11 @@ impl EditorState {
                 object(&name, point, heading, ObjectKind::Model { uri: path.to_string_lossy().into_owned() })
             }
             AddKind::PlayerStart => object("Player Start", point, heading, ObjectKind::PlayerStart),
+            AddKind::Fog => {
+                self.fog.get_or_insert(DEFAULT_FOG);
+                self.selected = Some(Selection::Fog);
+                return;
+            }
             AddKind::Camera => {
                 match self.add_camera_node(eye, forward) {
                     Ok(node) => self.selected = Some(Selection::GltfNode(node)),

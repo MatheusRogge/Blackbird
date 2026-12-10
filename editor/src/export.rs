@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use engine::gltf::camera::{MAIN_CAMERA_KEY, PHYSICAL_KEY};
 use engine::gltf::particles::{self, ParticleData};
+use engine::gltf::weather;
+use engine::rendering::fog::HeightFog;
 use gltf_api::json::camera::Perspective;
 use gltf_api::json::extras::Extras;
 use gltf_api::json::material::{EmissiveFactor, PbrBaseColorFactor, StrengthFactor};
@@ -73,6 +75,7 @@ pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     set_extra(&mut root.extras, engine::gltf::animation::EXTRAS_KEY, clips)?;
     write_main_camera(&mut root, state.main_camera)?;
     write_objects(&mut root, state, path)?;
+    write_fog(&mut root.extras, state.fog)?;
 
     let json = serde_json::to_string_pretty(&root).context("JSON serialization failed")?;
     // Write then rename, so a failed write never leaves a truncated scene.
@@ -104,6 +107,26 @@ fn write_particles(extras: &mut Extras, data: &ParticleData) -> Result<()> {
         }
     }
     set_extra(extras, particles::EXTRAS_KEY, Some(Value::Object(merged)))
+}
+
+/// Writes the fog into the root `blackbird_weather` (removing it when `None`), keeping the
+/// weather's other keys (e.g. `rain`).
+fn write_fog(extras: &mut Extras, fog: Option<HeightFog>) -> Result<()> {
+    let mut weather = match extras.as_ref().and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok()) {
+        Some(Value::Object(mut map)) => match map.remove(weather::EXTRAS_KEY) {
+            Some(Value::Object(weather)) => weather,
+            _ => Map::new(),
+        },
+        _ => Map::new(),
+    };
+    match fog {
+        Some(f) => weather.insert(
+            "fog".to_string(),
+            serde_json::json!({ "density": f.density, "height_falloff": f.height_falloff, "height": f.height, "color": <[f32; 3]>::from(f.color) }),
+        ),
+        None => weather.remove("fog"),
+    };
+    set_extra(extras, weather::EXTRAS_KEY, (!weather.is_empty()).then_some(Value::Object(weather)))
 }
 
 /// Takes deleted nodes out of every scene and parent. They stay in the node list (removing them
@@ -297,6 +320,32 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert_eq!(saved["extras"]["blackbird_animations"][0]["name"], "Flicker");
         assert_eq!(saved["extras"]["blackbird_animations"][0]["tracks"][0]["keys"][0]["value"], serde_json::json!([1.0, 1.0, 1.0]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_writes_the_fog_beside_the_rain() {
+        let json = r#"{ "asset": { "version": "2.0" }, "extras": { "blackbird_weather": { "rain": 0.75 } } }"#;
+        let doc = gltf_api::Gltf::from_slice(json.as_bytes()).unwrap().document;
+        let dir = std::env::temp_dir().join(format!("blackbird_fog_test_{}", std::process::id()));
+        let scene_path = dir.join("level.gltf");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shared = EditorState::new();
+        let mut state = shared.lock().unwrap();
+        state.document = Some(doc);
+        let fog = HeightFog { density: 0.5, height_falloff: 0.25, height: 2.0, color: ultraviolet::Vec3::new(1.0, 0.5, 0.25) };
+        state.fog = Some(fog);
+        write_gltf(&state, &scene_path).unwrap();
+        let saved = gltf_api::Gltf::open(&scene_path).unwrap().document;
+        assert_eq!(weather::read_fog(&saved), Some(fog));
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+        assert_eq!(raw["extras"]["blackbird_weather"]["rain"], 0.75);
+
+        state.fog = None;
+        write_gltf(&state, &scene_path).unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+        assert_eq!(raw["extras"]["blackbird_weather"], serde_json::json!({ "rain": 0.75 }));
         std::fs::remove_dir_all(&dir).ok();
     }
 

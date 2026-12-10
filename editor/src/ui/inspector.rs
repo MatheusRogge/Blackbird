@@ -4,6 +4,7 @@ use std::path::Path;
 
 use engine::gltf::objects::PLAYER_EYE_HEIGHT;
 use engine::gltf::particles::{Collision, Lighting, ParticleData, Render, ShapeKind};
+use engine::rendering::fog::HeightFog;
 use engine::rendering::pass::particle_sim::MAX_PARTICLES;
 
 use engine::gltf::animation::{LightProperty, ParticleProperty, Target};
@@ -37,6 +38,11 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                     if let Some(light) = state.lights.get_mut(idx) {
                         let id = light.id;
                         draw_light(ui, &mut light.data, &mut keys, id);
+                    }
+                }
+                Some(Selection::Fog) => {
+                    if let Some(fog) = &mut state.fog {
+                        draw_fog(ui, fog);
                     }
                 }
                 Some(Selection::Object(id)) => {
@@ -121,6 +127,32 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
             }
             keys.apply(state);
         });
+}
+
+fn draw_fog(ui: &mut egui::Ui, fog: &mut HeightFog) {
+    ui.label(egui::RichText::new("🌫 Volumetric Fog").strong());
+    ui.separator();
+    egui::Grid::new("fog_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Density").on_hover_text("Extinction per metre at the base height.");
+        ui.add(egui::DragValue::new(&mut fog.density).speed(0.001).range(0.0..=1.0).max_decimals(4).suffix(" /m"));
+        ui.end_row();
+
+        ui.label("Height falloff").on_hover_text("How fast the fog thins with height, per metre (0 = uniform).");
+        ui.add(egui::DragValue::new(&mut fog.height_falloff).speed(0.005).range(0.0..=10.0).max_decimals(3).suffix(" /m"));
+        ui.end_row();
+
+        ui.label("Base height");
+        ui.add(egui::DragValue::new(&mut fog.height).speed(0.1).suffix(" m"));
+        ui.end_row();
+
+        ui.label("Color").on_hover_text("Glow the fog adds on its own, on top of the light it scatters.");
+        let mut color: [f32; 3] = fog.color.into();
+        if ui.color_edit_button_rgb(&mut color).changed() {
+            fog.color = color.into();
+        }
+        ui.end_row();
+    });
+    ui.label(egui::RichText::new("Lit by the scene's lights out to 128 m.").weak());
 }
 
 fn draw_light(ui: &mut egui::Ui, data: &mut LightData, keys: &mut KeyButtons, id: u64) {

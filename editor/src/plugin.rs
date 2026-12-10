@@ -11,6 +11,7 @@ use engine::gltf::camera::INFINITE_FAR;
 use engine::gltf::{GLTFAsset, GltfScene};
 use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
+use engine::rendering::fog::HeightFog;
 use engine::rendering::mesh::Mesh;
 use engine::gltf::animation::ClipData;
 use engine::gltf::particles::ParticleData;
@@ -230,6 +231,7 @@ impl Plugin for EditorPlugin {
         self.check_file_changes(engine);
         self.sync_lights(engine);
         self.sync_objects(engine);
+        self.sync_fog(engine);
         self.apply_edits(engine);
         self.sync_project(false);
         self.handle_build();
@@ -622,6 +624,7 @@ impl EditorPlugin {
         s.editor_camera_key = Some(camera_key);
         s.lights.clear();
         s.objects.clear();
+        s.fog = None;
         s.entity_objects.clear();
         s.deleted_nodes.clear();
         s.history.reset();
@@ -694,6 +697,7 @@ impl EditorPlugin {
                         .into_iter()
                         .map(|(node, data)| SceneLight { id: s.new_id(), data, node })
                         .collect();
+                    s.fog = engine::gltf::weather::read_fog(&doc);
                     s.clips = crate::animation::load_clips(&doc, &asset.buffers, &s.lights);
                     s.timeline.clamp(&[]);
                     let scene_file = s.file_path.clone().unwrap_or_default();
@@ -775,6 +779,22 @@ impl EditorPlugin {
         for light in &lights {
             let key = *self.light_entities.entry(light.id).or_insert_with(|| light.data.spawn(&mut world));
             light.data.apply(&mut world, key);
+        }
+    }
+
+    /// Keeps the world's one `HeightFog` equal to `fog` (the scene loader adds the file's own too).
+    fn sync_fog(&mut self, engine: &mut Engine) {
+        let fog = self.state.lock().expect("editor state mutex poisoned").fog;
+        let mut world = engine.world();
+        let live: Vec<_> = world.get_entity_handles::<HeightFog>().iter().map(|h| (h.id, *h.entity)).collect();
+        if live.len() == usize::from(fog.is_some()) && live.first().map(|&(_, f)| f) == fog {
+            return;
+        }
+        for (key, _) in live {
+            world.remove_entity(key);
+        }
+        if let Some(fog) = fog {
+            world.add_entity(fog);
         }
     }
 

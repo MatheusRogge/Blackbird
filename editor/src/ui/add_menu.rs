@@ -61,6 +61,14 @@ pub fn items(ui: &mut Ui, state: &EditorState) -> Option<AddKind> {
         picked = Some(AddKind::PlayerStart);
         ui.close();
     }
+    if ui.add_enabled(state.fog.is_none(), egui::Button::new("🌫 Volumetric Fog"))
+        .on_hover_text("Height fog lit by the scene's lights; one per scene.")
+        .on_disabled_hover_text("The scene already has fog.")
+        .clicked()
+    {
+        picked = Some(AddKind::Fog);
+        ui.close();
+    }
     if ui.add_enabled(state.document.is_some(), egui::Button::new("🎥 Camera"))
         .on_hover_text("A camera at the current view.")
         .clicked()
