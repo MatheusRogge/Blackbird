@@ -32,7 +32,8 @@ pub struct LightingOutputs {
     pub specular_fallback_id: ResourceId,
     /// Rgba16Float. Subsurface pixels' diffuse light (exposed, also in `lit`), for `sss` to blur;
     /// 0 elsewhere. Drawn (`fs_subsurface`) only while `sss::scatters`; it includes the light through
-    /// thin parts (`MaterialFactors::subsurface_thickness`), which that draw also adds to `lit`. The
+    /// thin parts (`MaterialFactors::subsurface_thickness`). That draw adds subsurface pixels' direct
+    /// light to `lit` (skin's lobes from the front, specular included, and the light through). The
     /// same render pass draws `fs_hair` while any mesh is hair, adding hair's direct light to `lit`.
     pub diffuse_id: ResourceId,
     /// Uniform `DebugFlagsGpu`, uploaded by this pass every frame.
@@ -875,7 +876,8 @@ impl Pass for LightingPass {
         pass.draw(0..3, 0..1);
         drop(pass);
 
-        let subsurface = self.debug_flags.read().expect("debug_flags poisoned").subsurface && crate::pass::sss::scatters(world);
+        // Drawn whether or not `sss` blurs: subsurface pixels' direct light is `fs_subsurface`'s.
+        let subsurface = crate::pass::sss::scatters(world);
         let hair = has_hair(world);
         let mask = usize::from(gpu_flags.disable_shadow_mask != 0);
         if let (true, Some(subsurface_pipelines), Some(hair_pipelines)) = (subsurface || hair, &self.subsurface_pipelines, &self.hair_pipelines) {

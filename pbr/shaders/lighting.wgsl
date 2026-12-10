@@ -681,27 +681,78 @@ fn hair_diffuse(s: Surface, L: vec3<f32>) -> vec3<f32> {
     return s.diffuse_color / PI * mix(wrapped, kajiya, 0.33);
 }
 
-// `direct_lighting`'s lobes: hair's (`fs_hair`) or the shading model's (everyone else, with a
-// literal false that compiles hair away: in `fs_main` its registers cost every pixel 1.3 ms in Osaka).
-fn diffuse_term(s: Surface, L: vec3<f32>, hair: bool) -> vec3<f32> {
-    if hair {
+// Skin's two specular lobes (The Callisto Protocol, after Unreal's dual specular): GGX at these
+// multiples of the perceptual roughness, the sharp one (wet sweat highlights) weighted 1 − mix.
+const SKIN_LOBE_ROUGHNESS: vec2<f32> = vec2<f32>(0.75, 1.3);
+const SKIN_LOBE_MIX: f32 = 0.15;
+// How far past the terminator skin's diffuse wraps, in N.L.
+const SKIN_WRAP: f32 = 0.25;
+
+fn skin_specular(s: Surface, L: vec3<f32>, alpha: f32) -> vec3<f32> {
+    let n_dot_l = max(dot(s.N, L), 0.0);
+    if n_dot_l <= 0.0 { return vec3f(0.0); }
+    let H = normalize(s.V + L);
+    let n_dot_v = max(dot(s.N, s.V), 1e-4);
+    let n_dot_h = max(dot(s.N, H), 0.0);
+    let a = clamp(alpha * SKIN_LOBE_ROUGHNESS * SKIN_LOBE_ROUGHNESS, vec2f(MIN_ROUGHNESS * MIN_ROUGHNESS), vec2f(1.0));
+    let d = mix(d_ggx(n_dot_h, a.x) * v_smith_ggx(n_dot_v, n_dot_l, a.x), d_ggx(n_dot_h, a.y) * v_smith_ggx(n_dot_v, n_dot_l, a.y), SKIN_LOBE_MIX);
+    return d * fresnel_schlick(s.f0, max(dot(s.V, H), 0.0)) * n_dot_l;
+}
+
+// Skin's diffuse, times the cosine: Burley's diffuse Fresnel (darker at grazing angles when smooth)
+// and retroreflection (brighter toward the light when rough), over a cosine wrapped SKIN_WRAP past
+// the terminator and squared, so light fades into shadow with no edge; scaled by 3 / (2 (1 + w))
+// to keep its integral over the sphere π.
+fn skin_diffuse(s: Surface, L: vec3<f32>) -> vec3<f32> {
+    let n_dot_l = dot(s.N, L);
+    let wrapped = saturate((n_dot_l + SKIN_WRAP) / (1.0 + SKIN_WRAP));
+    let terminator = wrapped * wrapped * 1.5 / (1.0 + SKIN_WRAP);
+    let l_dot_h2 = 0.5 + 0.5 * dot(L, s.V);
+    let fd90 = 0.5 + 2.0 * sqrt(s.alpha) * l_dot_h2;
+    let burley = (1.0 + (fd90 - 1.0) * pow(1.0 - saturate(n_dot_l), 5.0))
+        * (1.0 + (fd90 - 1.0) * pow(1.0 - max(dot(s.N, s.V), 1e-4), 5.0));
+    return s.diffuse_color / PI * burley * terminator;
+}
+
+// `direct_lighting`'s lobes: the shading model's (a literal LOBES_MODEL everywhere but the two
+// draws below, which compiles the others away: in `fs_main` hair's registers cost every pixel
+// 1.3 ms in Osaka), hair's (`fs_hair`) or skin's (`fs_subsurface`).
+const LOBES_MODEL: u32 = 0u;
+const LOBES_HAIR: u32 = 1u;
+const LOBES_SKIN: u32 = 2u;
+
+fn diffuse_term(s: Surface, L: vec3<f32>, lobes: u32) -> vec3<f32> {
+    if lobes == LOBES_HAIR {
         return hair_diffuse(s, L);
+    }
+    if lobes == LOBES_SKIN {
+        return skin_diffuse(s, L);
     }
     return diffuse_brdf(s, L);
 }
 
-fn specular_term(s: Surface, L: vec3<f32>, alpha: f32, hair: bool) -> vec3<f32> {
-    if hair {
+fn specular_term(s: Surface, L: vec3<f32>, alpha: f32, lobes: u32) -> vec3<f32> {
+    if lobes == LOBES_HAIR {
         return select(hair_specular(s, L, alpha), vec3f(0.0), debug.disable_specular != 0u);
+    }
+    if lobes == LOBES_SKIN {
+        return select(skin_specular(s, L, alpha), vec3f(0.0), debug.disable_specular != 0u);
     }
     return specular_brdf(s, L, alpha);
 }
 
-// `sphere_light_brdf`, or for hair both lobes toward the light's center, widened by its size.
-fn light_brdf(s: Surface, to_light: vec3<f32>, dist: f32, source_radius: f32, hair: bool) -> vec3<f32> {
-    if hair {
+// The specular share of the last `light_brdf` under hair's or skin's lobes, and what
+// `direct_lighting` summed of it under skin's (callers zero it), so `fs_subsurface` can keep the
+// specular out of what `sss` blurs without a second light loop.
+var<private> last_specular: vec3<f32>;
+var<private> skin_specular_sum: vec3<f32>;
+
+// `sphere_light_brdf`, or for hair and skin both lobes toward the light's center, widened by its size.
+fn light_brdf(s: Surface, to_light: vec3<f32>, dist: f32, source_radius: f32, lobes: u32) -> vec3<f32> {
+    if lobes != LOBES_MODEL {
         let L = to_light / dist;
-        return diffuse_term(s, L, true) + specular_term(s, L, saturate(s.alpha + source_radius / (2.0 * dist)), true);
+        last_specular = specular_term(s, L, saturate(s.alpha + source_radius / (2.0 * dist)), lobes);
+        return diffuse_term(s, L, lobes) + last_specular;
     }
     return sphere_light_brdf(s, to_light, dist, source_radius);
 }
@@ -1062,9 +1113,10 @@ const FAINT_LIGHT_RADIANCE: f32 = 3.5e-4;
 // `through`: the thickness (m) of a thin subsurface part light from behind passes through, so
 // those lights' shadow lookups start that far further toward them, past the part's own far side,
 // without contact shadows or the shadow mask (both see the part itself). Callers other than
-// `fs_subsurface` pass a literal 0, which compiles that away. `hair`: shade with hair's lobes
-// (`fs_hair`; a literal everywhere).
-fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws: vec3<f32>, pixel: vec2<f32>, depth_vs: f32, probe_capture: bool, geo_N: vec3<f32>, contact_glass: bool, deferred: bool, through: f32, hair: bool) -> vec3<f32> {
+// `fs_subsurface` pass a literal 0, which compiles that away. `lobes`: LOBES_MODEL, LOBES_HAIR or
+// LOBES_SKIN, a literal everywhere; under LOBES_SKIN the specular is also summed into
+// `skin_specular_sum`.
+fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws: vec3<f32>, pixel: vec2<f32>, depth_vs: f32, probe_capture: bool, geo_N: vec3<f32>, contact_glass: bool, deferred: bool, through: f32, lobes: u32) -> vec3<f32> {
     let N = surf_ws.N;
     let N_vs = surf_vs.N;
     let alpha = surf_vs.alpha;
@@ -1079,7 +1131,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
     // outside a spot's cone, behind a one-sided area light) skip their shadow lookup, and so do
     // lights whose unshadowed contribution here is below FAINT_LIGHT_RADIANCE. The same
     // horizon test for area lights made the pass slower (+4 ms in the corridor), so they keep theirs.
-    let transmits = any(surf_vs.transmission > vec3f(0.0)) || hair;
+    let transmits = any(surf_vs.transmission > vec3f(0.0)) || lobes != LOBES_MODEL;
     var color = vec3f(0.0);
     for (var i = 0u; i < light_count; i++) {
         var li = i;
@@ -1095,14 +1147,18 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         }
 
         let falloff = range_attenuation(max(dist, light.source_radius), light.radius);
-        let lit = light_brdf(surf_vs, to_light, dist, light.source_radius, hair) * light.color
-            * (light.intensity * falloff);
+        let radiance = light.color * (light.intensity * falloff);
+        let lit = light_brdf(surf_vs, to_light, dist, light.source_radius, lobes) * radiance;
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
         }
         let shift = select(0.0, through, dot(N_vs, to_light) < 0.0);
-        color += lit * local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
+        let vis = local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
             select(geo_N, vec3f(0.0), shift > 0.0), view_to_world_dir(to_light / dist), dist, contact_glass, deferred && shift == 0.0);
+        color += lit * vis;
+        if lobes == LOBES_SKIN {
+            skin_specular_sum += last_specular * radiance * vis;
+        }
     }
 
     for (var i = 0u; i < light_counts.num_spot; i++) {
@@ -1121,14 +1177,18 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
             continue;
         }
         let falloff = range_attenuation(max(dist, light.source_radius), light.radius);
-        let lit = light_brdf(surf_vs, to_light, dist, light.source_radius, hair) * light.color
-            * (light.intensity * t * t * falloff);
+        let radiance = light.color * (light.intensity * t * t * falloff);
+        let lit = light_brdf(surf_vs, to_light, dist, light.source_radius, lobes) * radiance;
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
         }
         let shift = select(0.0, through, dot(N_vs, to_light) < 0.0);
-        color += lit * local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
+        let vis = local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
             select(geo_N, vec3f(0.0), shift > 0.0), view_to_world_dir(L), dist, contact_glass, deferred && shift == 0.0);
+        color += lit * vis;
+        if lobes == LOBES_SKIN {
+            skin_specular_sum += last_specular * radiance * vis;
+        }
     }
 
     // Area lights, representative-point approximation. Diffuse takes light from the closest point
@@ -1162,7 +1222,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         let L = to_light * inverseSqrt(dist2);
         let area = 4.0 * half_r * half_u;
         let radiance = light.color * (light.intensity * area_range_fade(dist2, light.range));
-        var lit = diffuse_term(surf_vs, L, hair) * radiance * (area_facing(light, -L, normal) * area / (dist2 + area));
+        var lit = diffuse_term(surf_vs, L, lobes) * radiance * (area_facing(light, -L, normal) * area / (dist2 + area));
 
         let R = reflect(-surf_vs.V, N_vs);
         let r_dot = dot(R, normal);
@@ -1178,14 +1238,19 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         let spec_dist2 = max(dot(to_spec, to_spec), 1e-4);
         let L_spec = to_spec * inverseSqrt(spec_dist2);
         let spec_alpha = clamp(surf_vs.alpha + sqrt(area / PI) / (2.0 * sqrt(spec_dist2)), 0.0, 1.0);
-        lit += specular_term(surf_vs, L_spec, spec_alpha, hair) * radiance
+        let spec_lit = specular_term(surf_vs, L_spec, spec_alpha, lobes) * radiance
             * (area_facing(light, -L_spec, normal) * area / (spec_dist2 + area));
+        lit += spec_lit;
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
         }
         let shift = select(0.0, through, dot(N_vs, to_light) < 0.0);
-        color += lit * local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
+        let vis = local_visibility(light.shadow_slot, pos_ws - N * shift, shadow_normal(N, N_vs, to_light), pixel,
             select(geo_N, vec3f(0.0), shift > 0.0), view_to_world_dir(L), sqrt(dist2), contact_glass, deferred && shift == 0.0);
+        color += lit * vis;
+        if lobes == LOBES_SKIN {
+            skin_specular_sum += spec_lit * vis;
+        }
     }
 
     for (var i = 0u; i < cp.num_sky_lights; i++) {
@@ -1233,7 +1298,11 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         } else if sky_shift == 0.0 {
             lit = min(lit, contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, contact_glass));
         }
-        color += light_brdf(surf_ws, L, 1.0, 0.0, hair) * sky.color * (sky.intensity * lit);
+        let sky_radiance = sky.color * (sky.intensity * lit);
+        color += light_brdf(surf_ws, L, 1.0, 0.0, lobes) * sky_radiance;
+        if lobes == LOBES_SKIN {
+            skin_specular_sum += last_specular * sky_radiance;
+        }
     }
 
     return color;
@@ -1473,12 +1542,12 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         return unreflective(color * cp.exposure);
     }
 
-    // Hair's direct light is `fs_hair`'s.
-    if debug.disable_direct == 0u && shading != SHADING_HAIR {
+    // Hair's direct light is `fs_hair`'s, skin's `fs_subsurface`'s.
+    if debug.disable_direct == 0u && shading != SHADING_HAIR && shading != SHADING_SUBSURFACE {
         if SHADOW_MASK && (shadowed.mask_slots.x != SHADOW_SLOT_NONE || sky_mask_layer() == 0u) {
             upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
         }
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, false);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, LOBES_MODEL);
     }
 
     color += emissive;
@@ -1489,14 +1558,16 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
 struct SubsurfaceOutput {
     // `sss`'s input: the pixel's diffuse light, front and through (exposed).
     @location(0) diffuse: vec4<f32>,
-    // Added onto `lit` (which `fs_main` lit from the front only): the light through.
+    // Added onto `lit` (which `fs_main` lit indirectly only): the direct light, front and through.
     @location(1) through: vec4<f32>,
 }
 
-// Subsurface pixels' diffuse light, for `sss` to blur: what `fs_main` put in `lit` from the front
-// (indirect and direct), plus what passes through a thin part from behind, which it also adds to
-// `lit`; 0 elsewhere. A draw of its own, made only while a mesh scatters, so `fs_main` (whose
-// register count every pixel pays for) carries neither a second light loop nor the shifted shadows.
+// Subsurface pixels' diffuse light, for `sss` to blur: the indirect light `fs_main` put in `lit`,
+// the direct light from the front under skin's lobes (`skin_diffuse`, `skin_specular`; `fs_main`
+// leaves it out) and what passes through a thin part from behind; all but the indirect also go
+// onto `lit`, with the specular, which `sss` doesn't blur. 0 elsewhere. A draw of its own, made
+// only while a mesh scatters, so `fs_main` (whose register count every pixel pays for) carries
+// neither the skin lobes nor the shifted shadows.
 @fragment
 fn fs_subsurface(in: VertexOutput) -> SubsurfaceOutput {
     let frag_xy = vec2<i32>(in.pos.xy);
@@ -1523,19 +1594,20 @@ fn fs_subsurface(in: VertexOutput) -> SubsurfaceOutput {
     let thickness = textureLoad(t_emissive, frag_xy, 0).a;
     let transmission = subsurface_transmission(albedo, metallic, textureLoad(t_params, frag_xy, 0), thickness);
     let alpha = roughness * roughness;
-    // The front (diffuse only), then the back (transmission only, shadows past the part).
-    var front_vs = standard_surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, vec3f(0.0));
-    var front_ws = standard_surface(N, view_dir, diffuse_color, f0, alpha, vec3f(0.0));
-    front_vs.model = SHADING_DIFFUSE_ONLY;
-    front_ws.model = SHADING_DIFFUSE_ONLY;
+    // The front (skin's lobes), then the back (transmission only, shadows past the part).
+    let front_vs = standard_surface(N_vs, normalize(-pos_vs), diffuse_color, f0, alpha, vec3f(0.0));
+    let front_ws = standard_surface(N, view_dir, diffuse_color, f0, alpha, vec3f(0.0));
     var back_vs = front_vs;
     var back_ws = front_ws;
+    back_vs.model = SHADING_DIFFUSE_ONLY;
+    back_ws.model = SHADING_DIFFUSE_ONLY;
     back_vs.diffuse_color = vec3f(0.0);
     back_ws.diffuse_color = vec3f(0.0);
     back_vs.transmission = transmission;
     back_ws.transmission = transmission;
 
     var front = vec3f(0.0);
+    var direct = vec3f(0.0);
     var through = vec3f(0.0);
     if debug.disable_indirect == 0u {
         front = diffuse_color * multi_bounce_ao(material.b, albedo) * sample_probe_irradiance(pos_ws, N, N, view_dir);
@@ -1548,13 +1620,14 @@ fn fs_subsurface(in: VertexOutput) -> SubsurfaceOutput {
             upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
         }
         let geo_N = geometric_normal(frag_xy, pos_ws, view_dir);
-        front += direct_lighting(front_vs, front_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geo_N, true, SHADOW_MASK, 0.0, false);
+        skin_specular_sum = vec3f(0.0);
+        direct = direct_lighting(front_vs, front_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geo_N, true, SHADOW_MASK, 0.0, LOBES_SKIN);
         if any(transmission > vec3f(0.0)) {
-            through += direct_lighting(back_vs, back_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geo_N, true, SHADOW_MASK, thickness, false);
+            through += direct_lighting(back_vs, back_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geo_N, true, SHADOW_MASK, thickness, LOBES_MODEL);
         }
     }
-    out.diffuse = vec4f((front + through) * cp.exposure, 1.0);
-    out.through = vec4f(through * cp.exposure, 0.0);
+    out.diffuse = vec4f((front + direct - skin_specular_sum + through) * cp.exposure, 1.0);
+    out.through = vec4f((direct + through) * cp.exposure, 0.0);
     return out;
 }
 
@@ -1593,7 +1666,7 @@ fn fs_hair(in: VertexOutput) -> SubsurfaceOutput {
     if SHADOW_MASK && (shadowed.mask_slots.x != SHADOW_SLOT_NONE || sky_mask_layer() == 0u) {
         upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
     }
-    let direct = direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, true);
+    let direct = direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, LOBES_HAIR);
     var out: SubsurfaceOutput;
     out.through = vec4f(direct * cp.exposure, 0.0);
     return out;
@@ -1963,7 +2036,7 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
 
     var color = emissive * coverage;
     if debug.disable_direct == 0u {
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, Ng, false, false, 0.0, false);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, Ng, false, false, 0.0, LOBES_MODEL);
     }
     // Exposed, unlike `color`: screen-space hits are exposed.
     var reflected = vec3f(0.0);
@@ -2119,7 +2192,7 @@ fn shade_probe(in: ForwardVertex, front_facing: bool, m: Model, base: vec4<f32>)
     probe_shading = true;
     var color = emissive;
     if debug.disable_direct == 0u {
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, true, vec3f(0.0), false, false, 0.0, false);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, true, vec3f(0.0), false, false, 0.0, LOBES_MODEL);
     }
     if debug.disable_indirect == 0u {
         color += diffuse_color * sample_probe_irradiance(pos_ws, N, N, view_dir);
