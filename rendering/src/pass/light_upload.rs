@@ -23,6 +23,8 @@ use crate::{
 
 /// Emissive meshes dimmer than this (in lumens, emitting from one side) don't become lights.
 const MIN_EMISSIVE_FLUX: f32 = 0.01;
+/// Seconds an emissive light takes to fade in or out as it enters or leaves the ranked set.
+const EMISSIVE_FADE_TIME: f32 = 0.3;
 /// An area light's shadow range ends where its illuminance drops below this (lux), up to the max.
 const MIN_SHADOW_ILLUMINANCE: f32 = 1e-3;
 const MAX_AREA_SHADOW_RANGE: f32 = 50.0;
@@ -74,6 +76,8 @@ pub struct LightUploadPass {
     /// Emissive texture means per `TextureAsset::id`.
     emissive_means: HashMap<u64, [f32; 3]>,
     emissive_lights: SharedEmissiveLights,
+    /// How far each emissive light shown has faded in (0..=1).
+    emissive_fades: HashMap<EntityKey, f32>,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
     /// The slots picked this frame, for `ShadowPass` to render.
     shadow_casters: SharedShadowCasters,
@@ -133,6 +137,7 @@ impl LightUploadPass {
             emissive_rects: HashMap::new(),
             emissive_means: HashMap::new(),
             emissive_lights,
+            emissive_fades: HashMap::new(),
             debug_flags,
             shadow_casters,
             shadow_slots: ShadowSlots::default(),
@@ -173,9 +178,11 @@ impl PassDesc for LightUploadPass {
 }
 
 impl LightUploadPass {
-    /// One one-sided area light per flat emissive mesh, brightest first. Luminance is the mesh's
+    /// One one-sided area light per flat emissive mesh, most important first: flux over squared
+    /// distance from `eye` plus 1, as for shadow slots (by flux alone, Osaka's brightest 32 of 187
+    /// were far billboards rather than the signs lighting the street). Luminance is the mesh's
     /// emissive factor × strength × its emissive texture's mean, the same nits `gbuffer` writes.
-    fn emissive_lights(&mut self, world: &World) -> Vec<(EntityKey, AreaLight)> {
+    fn emissive_lights(&mut self, world: &World, eye: ultraviolet::Vec3) -> Vec<(EntityKey, AreaLight)> {
         let meshes = world.get_entity_handles::<Mesh>();
         let live: HashSet<EntityKey> = meshes.iter().map(|h| h.id).collect();
         self.emissive_rects.retain(|key, _| live.contains(key));
@@ -203,8 +210,9 @@ impl LightUploadPass {
             if flux < MIN_EMISSIVE_FLUX {
                 continue;
             }
+            let distance_sq = (rect.center - eye).mag_sq();
             lights.push((
-                flux,
+                flux / (distance_sq + 1.0),
                 handle.id,
                 AreaLight {
                     position: rect.center,
@@ -218,6 +226,31 @@ impl LightUploadPass {
         }
         lights.sort_by(|a, b| b.0.total_cmp(&a.0));
         lights.into_iter().map(|(_, key, light)| (key, light)).collect()
+    }
+}
+
+/// Moves each shown emissive light's fade toward 1 while it ranks in the top `slots` of `ranked`
+/// (most important first) and toward 0 otherwise, by `step`; one leaving keeps its slot until it
+/// has faded out, and a newcomer takes a free slot. Lights no longer in `ranked` go at once, and so
+/// does the faintest beyond `slots`; with none shown before (the first frame, or after a toggle) the
+/// top ones start fully in, so a still frame isn't dim.
+fn fade_emissive<K: Copy + Eq + std::hash::Hash>(fades: &mut HashMap<K, f32>, ranked: &[K], slots: usize, step: f32) {
+    let top = &ranked[..slots.min(ranked.len())];
+    let first = fades.is_empty();
+    let present: HashSet<K> = ranked.iter().copied().collect();
+    fades.retain(|key, fade| {
+        *fade = if top.contains(key) { (*fade + step).min(1.0) } else { *fade - step };
+        *fade > 0.0 && present.contains(key)
+    });
+    while fades.len() > slots {
+        let faintest = *fades.iter().min_by(|a, b| a.1.total_cmp(b.1)).expect("more fades than slots").0;
+        fades.remove(&faintest);
+    }
+    for key in top {
+        if fades.len() >= slots {
+            break;
+        }
+        fades.entry(*key).or_insert(if first { 1.0 } else { step.min(1.0) });
     }
 }
 
@@ -264,15 +297,17 @@ impl Pass for LightUploadPass {
             (flags.emissive_lights, flags.shadows, flags.shadow_mask_lights, flags.max_shadowed_lights, flags.max_emissive_lights)
         };
         let scene_areas = areas.len();
-        let mut emitters = HashSet::new();
-        if emissive_lights {
-            let free = (MAX_AREA_LIGHTS - areas.len()).min(max_emissive);
-            for (key, light) in self.emissive_lights(world).into_iter().take(free) {
-                emitters.insert(key);
+        let free = if emissive_lights { (MAX_AREA_LIGHTS - areas.len()).min(max_emissive) } else { 0 };
+        let ranked = if free > 0 { self.emissive_lights(world, camera.eye) } else { Vec::new() };
+        let keys: Vec<EntityKey> = ranked.iter().map(|(key, _)| *key).collect();
+        fade_emissive(&mut self.emissive_fades, &keys, free, camera.frame_time / EMISSIVE_FADE_TIME);
+        for (key, mut light) in ranked {
+            if let Some(&fade) = self.emissive_fades.get(&key) {
+                light.intensity *= fade * fade * (3.0 - 2.0 * fade);
                 areas.push(light);
             }
         }
-        *self.emissive_lights.write().expect("emissive lights poisoned") = emitters;
+        *self.emissive_lights.write().expect("emissive lights poisoned") = self.emissive_fades.keys().copied().collect();
 
         let mut point_lights: Vec<GpuPointLight> = points
             .iter()
@@ -427,5 +462,27 @@ impl Pass for LightUploadPass {
         ctx.buffers[&self.buffers.counts_buffer_id].write(queue, bytemuck::bytes_of(&counts),
         );
         ctx.buffers[&self.buffers.shadowed_buffer_id].write(queue, bytemuck::bytes_of(&shadowed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emissive_lights_swap_through_a_fade() {
+        let mut fades = HashMap::new();
+        fade_emissive(&mut fades, &[1, 2, 3], 2, 0.5);
+        assert_eq!(fades, HashMap::from([(1, 1.0), (2, 1.0)]));
+        // 3 overtakes 2: 2 fades out over two steps, holding its slot, then 3 fades in.
+        fade_emissive(&mut fades, &[1, 3, 2], 2, 0.5);
+        assert_eq!(fades, HashMap::from([(1, 1.0), (2, 0.5)]));
+        fade_emissive(&mut fades, &[1, 3, 2], 2, 0.5);
+        assert_eq!(fades, HashMap::from([(1, 1.0), (3, 0.5)]));
+        fade_emissive(&mut fades, &[1, 3, 2], 2, 0.5);
+        assert_eq!(fades, HashMap::from([(1, 1.0), (3, 1.0)]));
+        // Fewer slots drop the faintest at once; a vanished light goes at once.
+        fade_emissive(&mut fades, &[3], 1, 0.5);
+        assert_eq!(fades, HashMap::from([(3, 1.0)]));
     }
 }
