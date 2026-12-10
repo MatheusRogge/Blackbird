@@ -4,6 +4,7 @@ pub mod lights;
 pub mod objects;
 pub mod particles;
 pub mod subsurface;
+pub mod weather;
 pub mod hair;
 pub mod wet;
 
@@ -545,6 +546,9 @@ impl GltfScene {
                 camera.active = true;
             }
             self.node_emitters = load_emitters(&self.asset.document, self.root, world);
+            if let Some(fog) = weather::read_fog(&self.asset.document) {
+                world.add_entity(fog);
+            }
             self.cameras_loaded = true;
         }
 

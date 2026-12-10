@@ -302,6 +302,7 @@ fn lighting_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
         .on_hover_text("Flat emissive meshes (signs, screens) that light the scene as area lights, brightest first.");
     ui.checkbox(&mut flags.particles, "Particles");
     ui.checkbox(&mut flags.subsurface, "Subsurface scattering").on_hover_text("Light spreading under skin and wax (materials with blackbird_subsurface).");
+    ui.checkbox(&mut flags.fog, "Fog").on_hover_text("The scene's height fog (blackbird_weather), with haze around bright lights.");
 }
 
 fn shadow_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {

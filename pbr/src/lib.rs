@@ -237,7 +237,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Depth(gbuffer_outputs.depth_id),
                 FullscreenInput::Color(ssr_id),
             ],
-            vec![lighting_outputs.debug_flags_id],
+            vec![lighting_outputs.debug_flags_id, camera_buffer_id, cluster_outputs.cluster_params_id],
             wgpu::TextureFormat::Rgba16Float,
             ShaderAsset::from_raw(include_str!("../shaders/composite.wgsl")),
         );

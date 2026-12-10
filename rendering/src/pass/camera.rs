@@ -27,6 +27,10 @@ struct CameraUniform {
     /// x: world seconds the camera has ticked (wrapping at `TIME_PERIOD`), for animated surfaces
     /// (`gbuffer`'s rain ripples); yzw: unused.
     pub time: [f32; 4],
+    /// The scene's `HeightFog` (density 0 for none): density, height falloff, height, 0.
+    pub fog: [f32; 4],
+    /// rgb: the fog's radiance (nits); w: unused.
+    pub fog_color: [f32; 4],
 }
 
 /// Halton(2, 3) offset `index` (from 1), in pixels within ±0.5.
@@ -69,6 +73,8 @@ impl CameraUniform {
             prev_view_proj: prev.map_or(view_proj.into(), |p| p.view_proj),
             jitter: [jitter[0], jitter[1], prev.map_or(jitter[0], |p| p.jitter[0]), prev.map_or(jitter[1], |p| p.jitter[1])],
             time: [0.0; 4],
+            fog: [0.0; 4],
+            fog_color: [0.0; 4],
         }
     }
 }
@@ -164,7 +170,10 @@ impl Pass for CameraPass {
             self.prev = None;
         }
 
-        let jittered = self.debug_flags.read().expect("debug_flags RwLock poisoned").taa;
+        let (jittered, fog) = {
+            let flags = self.debug_flags.read().expect("debug_flags RwLock poisoned");
+            (flags.taa, flags.fog)
+        };
         let mut uniform = CameraUniform::from_camera(main_camera, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);
         // Upscaling (TAAU), textures are sampled as sharp as the output needs: TAA gathers the
         // detail over frames, which mips picked for the smaller frame would already have lost.
@@ -172,6 +181,10 @@ impl Pass for CameraPass {
         uniform.depth_params[3] = if jittered && scale < 1.0 { scale.log2() } else { 0.0 };
         self.time = (self.time + main_camera.frame_time) % TIME_PERIOD;
         uniform.time[0] = self.time;
+        if let Some(f) = world.get_entities::<crate::fog::HeightFog>().first().filter(|_| fog) {
+            uniform.fog = [f.density.max(0.0), f.height_falloff.max(0.0), f.height, 0.0];
+            uniform.fog_color = [f.color.x, f.color.y, f.color.z, 0.0];
+        }
         self.prev = Some(uniform);
         self.frame = self.frame.wrapping_add(1);
         let data = bytemuck::bytes_of(&uniform);

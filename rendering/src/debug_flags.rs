@@ -125,6 +125,8 @@ pub struct RenderDebugFlags {
     pub subsurface: bool,
     /// Camera motion smears too, not just moving objects.
     pub camera_motion_blur: bool,
+    /// The scene's `HeightFog`, if it has one.
+    pub fog: bool,
     /// Share of a frame the shutter is open, in degrees (360 = the whole frame), for cameras
     /// without a physical shutter speed.
     pub shutter_angle: f32,
@@ -207,6 +209,7 @@ impl Default for RenderDebugFlags {
             motion_blur: true,
             subsurface: true,
             camera_motion_blur: false,
+            fog: true,
             shutter_angle: 180.0,
             white_balance: 6500.0,
             tint: 0.0,

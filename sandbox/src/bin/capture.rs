@@ -18,6 +18,7 @@
 //!   --bloom-intensity X  share of the light bloom scatters (default 0.04)
 //!   --no-motion-blur --camera-motion-blur --shutter-angle D   motion blur (on, objects only, 180°)
 //!   --no-subsurface      no subsurface scattering
+//!   --no-fog             no height fog
 //!   --white-balance K --tint T --saturation S --contrast C   grading (defaults 6500, 0, 1, 1)
 //!   --look L             base|punchy|golden: sets saturation, contrast and lift / gamma / gain
 //!   --gi-intensity X     indirect diffuse multiplier (default 1)
@@ -176,6 +177,7 @@ fn parse_args() -> Result<Options> {
             "--no-bloom" => flags.bloom = false,
             "--no-motion-blur" => flags.motion_blur = false,
             "--no-subsurface" => flags.subsurface = false,
+            "--no-fog" => flags.fog = false,
             "--camera-motion-blur" => flags.camera_motion_blur = true,
             "--shutter-angle" => flags.shutter_angle = value()?.parse()?,
             "--bloom-intensity" => flags.bloom_intensity = value()?.parse()?,

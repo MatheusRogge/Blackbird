@@ -11,6 +11,10 @@ struct CameraUniform {
     jitter:         vec4<f32>,
     // x: world seconds (wrapping hourly), for animated surfaces.
     time:           vec4<f32>,
+    // rendering::fog::HeightFog: density (0 = none), height falloff, height, 0.
+    fog:            vec4<f32>,
+    // rgb: the fog's radiance (nits).
+    fog_color:      vec4<f32>,
 }
 
 fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {
