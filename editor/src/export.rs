@@ -93,6 +93,8 @@ fn write_particles(extras: &mut Extras, data: &ParticleData) -> Result<()> {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     };
+    // `collision`'s old name: left beside it, the two would no longer parse.
+    merged.remove("collide");
     let Value::Object(fields) = serde_json::to_value(data)? else { anyhow::bail!("particle data isn't an object") };
     for (key, value) in fields {
         if value.is_null() {

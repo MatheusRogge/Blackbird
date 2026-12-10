@@ -9,7 +9,7 @@ use engine_core::{entity::EntityKey, world::World};
 use crate::{
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
-    particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleLighting},
+    particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleLighting, ParticleRender},
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
@@ -29,6 +29,12 @@ const FLAG_PREWARM: u32 = 1;
 const FLAG_LIGHT_ONLY: u32 = 2;
 const FLAG_UNLIT: u32 = 4;
 const FLAG_SETTLE: u32 = 8;
+const FLAG_KILL: u32 = 16;
+const FLAG_SPLASH: u32 = 32;
+/// `GpuEmitter::info.w`: how the emitter's particles are drawn. Mirrored in `lighting.wgsl`.
+const RENDER_DISC: u32 = 0;
+const RENDER_STREAK: u32 = 1;
+const RENDER_SPLASH: u32 = 2;
 /// The time sent to the GPU wraps here (noise animation only), keeping it precise in f32.
 const TIME_PERIOD: f64 = 4096.0;
 
@@ -49,9 +55,9 @@ struct GpuEmitter {
     ranges: [f32; 4],
     /// First slot, slot count, first spawn thread, spawns this frame.
     slots: [u32; 4],
-    /// Step (s), time (s, wrapped), 0, 0.
+    /// Step (s), time (s, wrapped), streak length (s of motion), 0.
     step: [f32; 4],
-    /// Seed, flags, spawn generation, 0.
+    /// Seed, flags, spawn generation, render mode (`RENDER_*`).
     info: [u32; 4],
 }
 
@@ -268,8 +274,9 @@ impl ParticleSimPass {
     }
 }
 
-/// The emitter's GPU parameters for this frame, with `spawn_start` as its first spawn thread.
-fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start: u32) -> GpuEmitter {
+/// The emitter's GPU parameters for this frame, with `spawn_start` as its first spawn thread and
+/// `eye` the camera position a `follow_camera` emitter moves with.
+fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start: u32, eye: ultraviolet::Vec3) -> GpuEmitter {
     let step = (emitter.time - state.last_time).clamp(0.0, MAX_STEP);
     state.last_time = emitter.time;
     let bursts = emitter.bursts.saturating_sub(state.bursts_seen);
@@ -287,9 +294,22 @@ fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start:
         spawn_count = (spawned as u64).saturating_add(bursts).min(u64::from(state.count)) as u32;
         state.generation = state.generation.wrapping_add(1);
     }
-    if emitter.collision == ParticleCollision::Settle {
-        flags |= FLAG_SETTLE;
-    }
+    flags |= match emitter.collision {
+        ParticleCollision::None => 0,
+        ParticleCollision::Settle => FLAG_SETTLE,
+        ParticleCollision::Kill => FLAG_KILL,
+        ParticleCollision::Splash => FLAG_SPLASH,
+    };
+    let render = match emitter.render {
+        ParticleRender::Disc => RENDER_DISC,
+        ParticleRender::Streak => RENDER_STREAK,
+        ParticleRender::Splash => RENDER_SPLASH,
+    };
+    let transform = if emitter.follow_camera {
+        ultraviolet::Mat4::from_translation(ultraviolet::Vec3::new(eye.x, 0.0, eye.z)) * emitter.transform
+    } else {
+        emitter.transform
+    };
     if emitter.light_only {
         flags |= FLAG_LIGHT_ONLY;
     }
@@ -305,15 +325,15 @@ fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start:
     let v = emitter.velocity;
     let c = emitter.color;
     GpuEmitter {
-        transform: emitter.transform.into(),
+        transform: transform.into(),
         extent,
         shear: [shear[0], shear[1], emitter.spawn_rate.max(0.0), 0.0],
         velocity: [v.x, v.y, v.z, emitter.turbulence],
         color: [c.x, c.y, c.z, emitter.opacity],
         ranges: [emitter.size[0], emitter.size[1], emitter.lifetime[0], emitter.lifetime[1]],
         slots: [state.first, state.count, spawn_start, spawn_count],
-        step: [step as f32, emitter.time.rem_euclid(TIME_PERIOD) as f32, 0.0, 0.0],
-        info: [emitter.seed, flags, state.generation, 0],
+        step: [step as f32, emitter.time.rem_euclid(TIME_PERIOD) as f32, emitter.stretch.max(0.0), 0.0],
+        info: [emitter.seed, flags, state.generation, render],
     }
 }
 
@@ -377,9 +397,10 @@ impl Pass for ParticleSimPass {
 
         let mut params = ParticleParams::zeroed();
         let mut spawns = 0;
+        let eye = crate::camera::active(world).map_or(ultraviolet::Vec3::zero(), |c| c.eye);
         for (gpu, state) in params.emitters.iter_mut().zip(&mut self.states) {
             let Some(emitter) = world.get_entity::<ParticleEmitter>(state.key) else { continue };
-            *gpu = gpu_emitter(emitter, state, spawns);
+            *gpu = gpu_emitter(emitter, state, spawns, eye);
             spawns += gpu.slots[3];
         }
         let total = self.states.last().map_or(0, |s| s.first + s.count);
@@ -454,7 +475,7 @@ mod tests {
     }
 
     fn spawns(emitter: &ParticleEmitter, state: &mut EmitterState) -> u32 {
-        gpu_emitter(emitter, state, 0).slots[3]
+        gpu_emitter(emitter, state, 0, ultraviolet::Vec3::zero()).slots[3]
     }
 
     #[test]
@@ -485,7 +506,7 @@ mod tests {
     fn prewarm_spawns_nothing_and_a_stall_is_clamped() {
         let mut emitter = ParticleEmitter { spawn_rate: 100.0, count: 1000, ..Default::default() };
         let mut s = EmitterState { prewarm: true, ..state(1000) };
-        let first = gpu_emitter(&emitter, &mut s, 0);
+        let first = gpu_emitter(&emitter, &mut s, 0, ultraviolet::Vec3::zero());
         assert_eq!(first.info[1] & FLAG_PREWARM, FLAG_PREWARM);
         assert_eq!(first.slots[3], 0);
         emitter.time = 10.0;

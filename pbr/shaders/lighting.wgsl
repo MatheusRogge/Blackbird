@@ -2239,13 +2239,17 @@ fn fs_probe_sky(in: ProbeSkyVertex) -> @location(0) vec4<f32> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Particles (rendering::pass::particles), simulated by `particle_sim.wgsl`: camera-facing discs
-// drawn additively over the finished HDR image. Group 0 holds the G-buffer depth (binding 3, for
+// Particles (rendering::pass::particles), simulated by `particle_sim.wgsl`: camera-facing discs,
+// streaks or splashes drawn additively over the finished HDR image. Group 0 holds the G-buffer depth (binding 3, for
 // soft fades), the particle slots (12), the emitters (13) and the draw list (14); groups 1–4 are the usual lighting
 // bindings. Particles scatter light with a Henyey–Greenstein phase function.
 
 const PARTICLE_FLAG_LIGHT_ONLY: u32 = 2u;
 const PARTICLE_FLAG_UNLIT: u32 = 4u;
+// Mirrors rendering::pass::particle_sim::RENDER_*.
+const RENDER_DISC: u32 = 0u;
+const RENDER_STREAK: u32 = 1u;
+const RENDER_SPLASH: u32 = 2u;
 // Particles smaller than this (radius, pixels) are drawn at this size with their energy scaled
 // down to match, so sub-pixel dust doesn't flicker as it crosses pixel centers.
 const MIN_PARTICLE_RADIUS_PX: f32 = 1.0;
@@ -2278,6 +2282,10 @@ struct ParticleVertex {
     @location(4) @interpolate(flat) depth: f32,
     // Settled on a surface: no soft fade, which would hide it.
     @location(5) @interpolate(flat) resting: u32,
+    // RENDER_*, and for a streak the half length of its core in drawn radii (`corner.x` spans
+    // ± that + 1), for a splash its age / life.
+    @location(6) @interpolate(flat) kind: u32,
+    @location(7) @interpolate(flat) shape: f32,
 }
 
 fn particle_emitter(slot: u32) -> u32 {
@@ -2508,16 +2516,51 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance
     out.weight = e.color.a * fade * (radius_px / drawn_px) * (radius_px / drawn_px);
     out.depth = clip.w;
     out.resting = p.flags & PARTICLE_RESTING;
+    out.kind = select(e.info.w, RENDER_SPLASH, (p.flags & PARTICLE_SPLASH) != 0u);
+    out.shape = t;
+
+    // A streak: the disc swept back along the motion (turbulence left out) over `stretch` seconds,
+    // as a capsule in screen space at the head's depth, its energy spread over the longer shape.
+    if out.kind == RENDER_STREAK {
+        out.shape = 0.0;
+        let motion = e.velocity.xyz * (0.6 + 0.8 * p.rand) * e.step.z;
+        let tail = camera.view_proj * vec4f(p.pos - motion, 1.0);
+        if out.resting != 0u || tail.w <= camera.depth_params.x { return out; }
+        let half_screen = 0.5 * screen.xy;
+        let head_px = clip.xy / clip.w * half_screen;
+        let tail_px = tail.xy / tail.w * half_screen;
+        let length_px = distance(head_px, tail_px);
+        if length_px < 0.5 { return out; }
+        let axis = (head_px - tail_px) / length_px;
+        let half_core = 0.5 * length_px / drawn_px;
+        let px = 0.5 * (head_px + tail_px) + (axis * corner.x * (half_core + 1.0) + vec2f(-axis.y, axis.x) * corner.y) * drawn_px;
+        out.pos = vec4f(px / half_screen * clip.w, clip.z, clip.w);
+        out.corner = vec2f(corner.x * (half_core + 1.0), corner.y);
+        out.shape = half_core;
+        // The capsule's integral of the disc profile: π for the caps, 6.4 per unit of core length.
+        out.weight *= PI / (PI + 6.4 * half_core);
+    }
     return out;
 }
 
 // Additive: rgb is added to the scene, alpha leaves it unchanged.
 @fragment
 fn fs_particle(in: ParticleVertex) -> @location(0) vec4<f32> {
-    let r2 = dot(in.corner, in.corner);
-    if r2 >= 1.0 { discard; }
-    // A soft disc that integrates to the disc's area: 3 (1 − r²)² over the unit disc gives π.
-    let shape = 3.0 * (1.0 - r2) * (1.0 - r2);
+    var shape: f32;
+    if in.kind == RENDER_SPLASH {
+        // A crown: a ring of radius 0.3 → 1 over the life, squashed to an ellipse twice as wide as
+        // tall, cut off below the surface, normalized to integrate to π like the disc.
+        let rho = 0.3 + 0.7 * in.shape;
+        let ring = (length(vec2f(in.corner.x, in.corner.y * 1.6)) - rho) / 0.12;
+        shape = exp(-ring * ring) * smoothstep(-0.2, 0.0, in.corner.y) * 6.84 / rho;
+    } else {
+        // A soft disc (or, for a streak, a capsule around its core) whose profile integrates to the
+        // disc's area: 3 (1 − r²)² over the unit disc gives π.
+        let q = vec2f(max(abs(in.corner.x) - in.shape * f32(in.kind == RENDER_STREAK), 0.0), in.corner.y);
+        let r2 = dot(q, q);
+        if r2 >= 1.0 { discard; }
+        shape = 3.0 * (1.0 - r2) * (1.0 - r2);
+    }
 
     let d = textureLoad(t_depth, vec2<i32>(in.pos.xy), 0);
     let n = camera.depth_params.x;

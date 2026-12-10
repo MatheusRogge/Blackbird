@@ -3,7 +3,7 @@ use egui::Ui;
 use std::path::Path;
 
 use engine::gltf::objects::PLAYER_EYE_HEIGHT;
-use engine::gltf::particles::{Collision, Lighting, ParticleData, ShapeKind};
+use engine::gltf::particles::{Collision, Lighting, ParticleData, Render, ShapeKind};
 use engine::rendering::pass::particle_sim::MAX_PARTICLES;
 
 use engine::gltf::animation::{LightProperty, ParticleProperty, Target};
@@ -392,7 +392,32 @@ fn draw_particles(ui: &mut egui::Ui, data: &mut ParticleData, keys: &mut KeyButt
                 ui.selectable_value(&mut data.collision, Collision::None, "None");
                 ui.selectable_value(&mut data.collision, Collision::Settle, "Settle")
                     .on_hover_text("Particles come to rest on surfaces they fall onto. Only surfaces visible on screen count.");
+                ui.selectable_value(&mut data.collision, Collision::Kill, "Kill")
+                    .on_hover_text("Particles disappear on surfaces they hit, e.g. rain under awnings. Only surfaces visible on screen count.");
+                ui.selectable_value(&mut data.collision, Collision::Splash, "Splash")
+                    .on_hover_text("Particles turn into a small splash on surfaces they hit. Only surfaces visible on screen count.");
             });
+            ui.end_row();
+
+            ui.label("Render");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut data.render, Render::Disc, "Disc");
+                ui.selectable_value(&mut data.render, Render::Streak, "Streak")
+                    .on_hover_text("Smeared along the motion, like falling rain.");
+                ui.selectable_value(&mut data.render, Render::Splash, "Splash")
+                    .on_hover_text("A crown that grows over the particle's life.");
+            });
+            ui.end_row();
+
+            if data.render == Render::Streak {
+                ui.label("Stretch").on_hover_text("Seconds of motion a streak spans.");
+                ui.add(egui::DragValue::new(&mut data.stretch).speed(0.001).range(0.0..=1.0).suffix(" s"));
+                ui.end_row();
+            }
+
+            ui.label("");
+            ui.checkbox(&mut data.follow_camera, "Follow camera")
+                .on_hover_text("The volume moves with the camera horizontally, so it always surrounds the viewer.");
             ui.end_row();
         });
 

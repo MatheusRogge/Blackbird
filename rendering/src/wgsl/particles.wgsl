@@ -30,14 +30,15 @@ struct GpuEmitter {
     ranges:   vec4<f32>,
     // First slot, slot count, first spawn thread, spawns this frame.
     slots:    vec4<u32>,
-    // Step (s), time (s), 0, 0.
+    // Step (s), time (s), streak length (s of motion), 0.
     step:     vec4<f32>,
-    // Seed, flags, spawn generation, 0.
+    // Seed, flags, spawn generation, render mode (RENDER_*).
     info:     vec4<u32>,
 }
 
 // Mirrors rendering::pass::particle_sim::MAX_EMITTERS.
 const MAX_EMITTERS: u32 = 16u;
 
-// Particle::flags.
+// Particle::flags. A splash (from ParticleCollision::Splash) also rests.
 const PARTICLE_RESTING: u32 = 1u;
+const PARTICLE_SPLASH: u32 = 2u;

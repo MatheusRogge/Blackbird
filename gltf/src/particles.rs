@@ -1,7 +1,7 @@
 //! Particle emitters in glTF: a node's `extras.blackbird_particles` describes one emitter placed
 //! at the node. `GltfScene` spawns them (`node_emitters`).
 
-use rendering::particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleLighting};
+use rendering::particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleLighting, ParticleRender};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ultraviolet::{Mat4, Vec2, Vec3};
@@ -35,6 +35,20 @@ pub enum Collision {
     None,
     /// Particles come to rest on visible surfaces (`ParticleCollision::Settle`).
     Settle,
+    /// Particles die on visible surfaces (`ParticleCollision::Kill`).
+    #[serde(alias = "depth")]
+    Kill,
+    /// Particles turn into splashes on visible surfaces (`ParticleCollision::Splash`).
+    Splash,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Render {
+    #[default]
+    Disc,
+    Streak,
+    Splash,
 }
 
 /// The `blackbird_particles` object. Unknown keys (e.g. `notes`) are ignored.
@@ -68,8 +82,16 @@ pub struct ParticleData {
     pub lighting: Lighting,
     #[serde(default)]
     pub visible_in_light_only: bool,
-    #[serde(default)]
+    /// Also read as `collide` (with `depth` for `kill`), the key the first rain scenes used.
+    #[serde(default, alias = "collide")]
     pub collision: Collision,
+    #[serde(default)]
+    pub render: Render,
+    /// Seconds of motion a streak spans.
+    #[serde(default)]
+    pub stretch: f32,
+    #[serde(default)]
+    pub follow_camera: bool,
 }
 
 fn one() -> f32 {
@@ -135,7 +157,16 @@ impl ParticleData {
             collision: match self.collision {
                 Collision::None => ParticleCollision::None,
                 Collision::Settle => ParticleCollision::Settle,
+                Collision::Kill => ParticleCollision::Kill,
+                Collision::Splash => ParticleCollision::Splash,
             },
+            render: match self.render {
+                Render::Disc => ParticleRender::Disc,
+                Render::Streak => ParticleRender::Streak,
+                Render::Splash => ParticleRender::Splash,
+            },
+            stretch: self.stretch.max(0.0),
+            follow_camera: self.follow_camera,
             seed,
             ..ParticleEmitter::default()
         }
@@ -162,6 +193,18 @@ mod tests {
         let EmitterShape::Box { half_extents, shear } = emitter.shape else { panic!("expected a box") };
         assert_eq!(half_extents, Vec3::new(4.0, 4.5, 4.0));
         assert!((shear.x + 0.2 / 0.9).abs() < 1e-6 && (shear.y + 0.3 / 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reads_the_osaka_rain() {
+        let json = r#"{"shape": "box", "half_extents": [7.0, 13.0, 40.0], "count": 60000,
+            "spawn_rate": 36000.0, "lifetime": [1.4, 1.7], "size": [0.0012, 0.0025],
+            "velocity": [0.6, -9.0, 1.4], "render": "streak", "stretch": 0.035, "collide": "depth"}"#;
+        let emitter = serde_json::from_str::<ParticleData>(json).expect("valid emitter").emitter(Mat4::identity(), 0);
+        assert_eq!(emitter.render, ParticleRender::Streak);
+        assert_eq!(emitter.stretch, 0.035);
+        assert_eq!(emitter.collision, ParticleCollision::Kill);
+        assert!(!emitter.follow_camera);
     }
 
     #[test]

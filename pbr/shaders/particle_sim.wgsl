@@ -13,6 +13,12 @@
 // Mirrors the FLAG_* constants in rendering::pass::particle_sim.
 const FLAG_PREWARM: u32 = 1u;
 const FLAG_SETTLE: u32 = 8u;
+const FLAG_KILL: u32 = 16u;
+const FLAG_SPLASH: u32 = 32u;
+// A drop that hits a surface under FLAG_SPLASH becomes a splash this many times its size, living
+// this long (± 25 %).
+const SPLASH_SCALE: f32 = 12.0;
+const SPLASH_LIFE: f32 = 0.2;
 // How far behind the depth buffer a particle may get in one step and still count as hitting the
 // surface rather than having been hidden behind it.
 const COLLISION_THICKNESS: f32 = 0.1;
@@ -183,17 +189,28 @@ fn to_screen(pos: vec3<f32>) -> Screen {
     return s;
 }
 
-// `p` has just moved from `previous`; with settling on, a step that crosses from in
-// front of the visible surface to just behind it ends on the surface, at rest.
-fn collide(p: ptr<function, Particle>, previous: vec3<f32>) {
+// `p` has just moved from `previous`: a step that crosses from in front of the visible surface to
+// just behind it hits the surface. Then it settles there (FLAG_SETTLE), dies (FLAG_KILL) or turns
+// into a splash (FLAG_SPLASH).
+fn collide(p: ptr<function, Particle>, previous: vec3<f32>, flags: u32) {
     let now = to_screen((*p).pos);
     if !now.on_screen || now.w <= now.surface_w || now.w > now.surface_w + COLLISION_THICKNESS { return; }
     let before = to_screen(previous);
     if before.on_screen && before.w > before.surface_w { return; }
+    if (flags & FLAG_KILL) != 0u {
+        (*p).age = (*p).life;
+        return;
+    }
     let surface = camera.inv_view_proj * vec4f(now.ndc, now.depth, 1.0);
     let normal = normalize(textureLoad(t_normal, now.texel, 0).rgb * 2.0 - 1.0);
     (*p).pos = surface.xyz / surface.w + normal * ((*p).size * 0.5);
     (*p).flags |= PARTICLE_RESTING;
+    if (flags & FLAG_SPLASH) != 0u {
+        (*p).flags |= PARTICLE_SPLASH;
+        (*p).size *= SPLASH_SCALE;
+        (*p).age = 0.0;
+        (*p).life = SPLASH_LIFE * (0.75 + 0.5 * (*p).rand);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -229,8 +246,8 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.flags & PARTICLE_RESTING) == 0u {
         let previous = p.pos;
         p.pos += flow(e, p.pos, p.rand) * dt;
-        if (e.info.y & FLAG_SETTLE) != 0u {
-            collide(&p, previous);
+        if (e.info.y & (FLAG_SETTLE | FLAG_KILL | FLAG_SPLASH)) != 0u {
+            collide(&p, previous, e.info.y);
         }
     }
     particles[i] = p;
