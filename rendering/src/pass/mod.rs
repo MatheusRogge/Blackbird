@@ -5,6 +5,7 @@ pub mod camera;
 pub mod debug_overlay;
 pub mod dof;
 pub mod exposure;
+pub mod fog_volume;
 pub mod fullscreen;
 pub mod cluster_assignment;
 pub mod gbuffer;

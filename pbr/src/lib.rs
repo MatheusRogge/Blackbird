@@ -31,6 +31,7 @@ use rendering::{
         ssr::{SsrInputs, SsrPass},
         ssr_temporal::SsrTemporalPass,
         sss::SssPass,
+        fog_volume::FogVolumePass,
         taa::TaaPass,
         shadow::ShadowPass,
         sky::SkyPass,
@@ -179,6 +180,20 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         );
         graph.add_pass(device, sss_pass);
 
+        let (fog_volume_pass, fog_volume_id) = FogVolumePass::new(
+            &mut graph,
+            &lighting_outputs,
+            &cluster_outputs,
+            &light_buffers,
+            &shadow_outputs,
+            &probe_atlas_outputs,
+            camera_buffer_id,
+            &reflection_outputs,
+            lighting.clone(),
+            Arc::clone(&debug_flags),
+        );
+        graph.add_pass(device, fog_volume_pass);
+
         let prev_frame = FrameHistory::default();
         let prev_glass_frame = FrameHistory::default();
         let (ssr_pass, ssr_id, ssr_ray_length_id) = SsrPass::new(
@@ -239,6 +254,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Depth(gbuffer_outputs.depth_id),
                 FullscreenInput::Color(ssr_id),
                 FullscreenInput::Volume(light_buffers.aerial_perspective_id),
+                FullscreenInput::Volume(fog_volume_id),
             ],
             vec![lighting_outputs.debug_flags_id, camera_buffer_id, cluster_outputs.cluster_params_id],
             wgpu::TextureFormat::Rgba16Float,

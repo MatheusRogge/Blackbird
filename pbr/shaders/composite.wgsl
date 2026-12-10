@@ -6,7 +6,7 @@
 
 // Adds reflections to the lit image: SSR where it hit, blurred by roughness, else the probe
 // fallback; then the air between the camera and each surface (aerial perspective), and the
-// scene's height fog over it all, sky included.
+// scene's height fog over it all, sky included (rendering::pass::fog_volume).
 
 @group(0) @binding(0) var t_lit:               texture_2d<f32>;
 // rgb: reflection weight (0 = nothing to reflect), a: roughness. Written by lighting.wgsl.
@@ -22,12 +22,14 @@
 @group(0) @binding(5) var t_ssr_raw:           texture_2d<f32>;
 // The air before each pixel (rendering::pass::sky): rgb in-scattered radiance, a transmittance.
 @group(0) @binding(6) var t_aerial:            texture_3d<f32>;
+// The lit height fog (rendering::pass::fog_volume): rgb in-scattered radiance, a transmittance.
+@group(0) @binding(7) var t_fog:               texture_3d<f32>;
 
-@group(0) @binding(7) var<uniform> debug: DebugFlags;
-@group(0) @binding(8) var<uniform> camera: CameraUniform;
+@group(0) @binding(8) var<uniform> debug: DebugFlags;
+@group(0) @binding(9) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(9) var<uniform> cp: ClusterParams;
-@group(0) @binding(10) var s_linear:           sampler;
+@group(0) @binding(10) var<uniform> cp: ClusterParams;
+@group(0) @binding(11) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -69,11 +71,6 @@ fn depth_gradient(px: vec2<i32>, d: f32) -> vec2<f32> {
 
 // How far (m) a sky pixel's ray is taken to go through the fog.
 const FOG_SKY_DISTANCE: f32 = 1000.0;
-// The haze around bright pixels: light the fog scatters toward the camera from what is near the
-// pixel on screen, as a share of that neighbourhood's mean radiance, sampled over a disc this wide.
-const FOG_HALO: f32 = 0.6;
-const FOG_HALO_RADIUS: f32 = 0.03;
-const FOG_HALO_TAPS: u32 = 8u;
 
 // Share of the light from `dist` metres along `dir` (unit, world) from the camera that the
 // fog scatters out on the way: 1 − e^−τ, τ the density integrated along the ray, falling off
@@ -107,24 +104,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if camera.fog.x <= 0.0 {
         return color;
     }
+    // Past the fog volume, the analytic fog lit by its own colour only; then the volume in front.
     let dist = select(length(to_point), FOG_SKY_DISTANCE, depth <= 0.0);
-    let amount = fog_amount(normalize(to_point), dist);
-    if amount <= 0.0 {
-        return color;
+    let dir = normalize(to_point);
+    if dist > FOG_VOLUME_DISTANCE {
+        let beyond = (1.0 - fog_amount(dir, dist)) / (1.0 - fog_amount(dir, FOG_VOLUME_DISTANCE));
+        color = vec4f(mix(camera.fog_color.rgb * cp.exposure, color.rgb, beyond), color.a);
     }
-
-    // The neighbourhood's mean radiance (exposed), one Vogel disc rotated per 4×4 block (TAA
-    // smooths the rest).
-    let radius = FOG_HALO_RADIUS * dims.y;
-    let rotation = interleaved_gradient_noise(floor(in.pos.xy * 0.25)) * 6.28318531;
-    var around = vec3f(0.0);
-    for (var i = 0u; i < FOG_HALO_TAPS; i++) {
-        let r = radius * sqrt((f32(i) + 0.5) / f32(FOG_HALO_TAPS));
-        let angle = f32(i) * GOLDEN_ANGLE + rotation;
-        around += textureSampleLevel(t_lit, s_linear, (in.pos.xy + vec2f(cos(angle), sin(angle)) * r) / dims, 0.0).rgb;
-    }
-    let inscatter = camera.fog_color.rgb * cp.exposure + FOG_HALO * around / f32(FOG_HALO_TAPS);
-    return vec4f(mix(color.rgb, inscatter, amount), color.a);
+    let coord = volume_coord(in.pos.xy / dims, min(dist, FOG_VOLUME_DISTANCE), FOG_VOLUME_DISTANCE, f32(textureDimensions(t_fog).z));
+    let fog = textureSampleLevel(t_fog, s_linear, coord.xyz, 0.0);
+    return vec4f(color.rgb * mix(1.0, fog.a, coord.w) + fog.rgb * coord.w * cp.exposure, color.a);
 }
 
 // The lit image with its reflections.

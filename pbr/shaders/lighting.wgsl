@@ -2497,6 +2497,97 @@ fn cs_particle_light(@builtin(global_invocation_id) id: vec3<u32>) {
     particle_light_out[i] = vec4f(e.color.rgb * light, 0.0);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Volumetric fog (rendering::pass::fog_volume): a froxel volume of the height fog, lit like
+// particles. Group 0 holds the bindings below; `cs_fog_inject` also takes groups 1–4.
+
+// Mirrors rendering::pass::fog_volume::FogParams.
+struct FogParams {
+    jitter: f32,
+    history: f32,
+    _pad: vec2<f32>,
+}
+
+// Last frame's froxels (rgb in-scattered radiance per metre, a extinction per metre) and this
+// frame's, which `cs_fog_integrate` then reads (binding 43).
+@group(0) @binding(40) var fog_history: texture_3d<f32>;
+@group(0) @binding(41) var fog_scatter_out: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(42) var<uniform> fog_params: FogParams;
+@group(0) @binding(43) var fog_scatter: texture_3d<f32>;
+// Per slice: rgb the light scattered toward the camera up to its far end, a the transmittance.
+@group(0) @binding(44) var fog_integrated_out: texture_storage_3d<rgba16float, write>;
+
+// The camera ray (world, unit) through `uv` on screen.
+fn fog_ray(uv: vec2<f32>) -> vec3<f32> {
+    let far = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1e-7, 1.0);
+    return normalize(far.xyz / far.w - camera.inv_view[3].xyz);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_fog_inject(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(fog_scatter_out);
+    if any(id >= size) { return; }
+    let slices = f32(size.z);
+    let uv = (vec2f(id.xy) + 0.5) / vec2f(size.xy);
+    let cam = camera.inv_view[3].xyz;
+    let dir = fog_ray(uv);
+    let jitter = fract(fog_params.jitter + interleaved_gradient_noise(vec2f(id.xy) + vec2f(f32(id.z) * 5.588238)));
+    let f = (f32(id.z) + jitter) / slices;
+    let pos_ws = cam + dir * (FOG_VOLUME_DISTANCE * f * f);
+    let fog = camera.fog;
+    let density = fog.x * exp(-fog.y * (pos_ws.y - fog.z));
+
+    var light = camera.fog_color.rgb;
+    let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
+    let screen = vec2f(cp.screen_w, cp.screen_h);
+    if debug.disable_direct == 0u {
+        // `particle_phase` leaves out Henyey–Greenstein's 1 / 4π.
+        light += particle_direct((pos_ws - cam) * rot, pos_ws, -dir, min(uv * screen, screen - 1.0)) / (4.0 * PI);
+    }
+    if debug.disable_indirect == 0u {
+        // The mean radiance around the point, from the probes' irradiance toward and away from the camera.
+        light += (sample_probe_irradiance(pos_ws, -dir, -dir, -dir) + sample_probe_irradiance(pos_ws, dir, dir, -dir)) / (2.0 * PI);
+    }
+    var value = vec4f(density * light, density);
+
+    // Last frame's froxel at this one's centre: its distance from the old camera taken from the old
+    // view depth, with this projection's ratio of distance to depth there.
+    let f_centre = (f32(id.z) + 0.5) / slices;
+    let prev = camera.prev_view_proj * vec4f(cam + dir * (FOG_VOLUME_DISTANCE * f_centre * f_centre), 1.0);
+    if fog_params.history > 0.0 && prev.w > 0.0 {
+        let prev_uv = prev.xy / prev.w * vec2f(0.5, -0.5) + 0.5;
+        let prev_dist = prev.w / dot(fog_ray(prev_uv), -camera.inv_view[2].xyz);
+        let prev_z = sqrt(prev_dist / FOG_VOLUME_DISTANCE);
+        if all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0)) && prev_z <= 1.0 {
+            let history = textureSampleLevel(fog_history, probe_sampler, vec3f(prev_uv, prev_z), 0.0);
+            value = mix(value, history, fog_params.history);
+        }
+    }
+    textureStore(fog_scatter_out, id, value);
+}
+
+// Accumulates each screen cell's froxels front to back (slice i spans the squared spacing of
+// `volume_coord`), integrating each slice's in-scattering against its extinction.
+@compute @workgroup_size(8, 8, 1)
+fn cs_fog_integrate(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(fog_integrated_out);
+    if any(id.xy >= size.xy) { return; }
+    var radiance = vec3f(0.0);
+    var transmittance = 1.0;
+    var start = 0.0;
+    for (var s = 0u; s < size.z; s++) {
+        let f = (f32(s) + 1.0) / f32(size.z);
+        let end = FOG_VOLUME_DISTANCE * f * f;
+        let froxel = textureLoad(fog_scatter, vec3u(id.xy, s), 0);
+        let span = end - start;
+        let kept = exp(-froxel.a * span);
+        radiance += transmittance * froxel.rgb * select(span, (1.0 - kept) / froxel.a, froxel.a > 1e-6);
+        transmittance *= kept;
+        start = end;
+        textureStore(fog_integrated_out, vec3u(id.xy, s), vec4f(radiance, transmittance));
+    }
+}
+
 @vertex
 fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u32) -> ParticleVertex {
     var out: ParticleVertex;
