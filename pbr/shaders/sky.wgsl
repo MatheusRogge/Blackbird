@@ -113,12 +113,10 @@ struct March {
 }
 
 // In-scattering along `dir` from `origin` up to `max_t`, the ground or the top of the
-// atmosphere, single scattering plus the multiple-scattering table; with `ground`, the lit
-// ground where the ray meets it.
-fn march(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, sun: vec3<f32>, steps: u32, ground: bool) -> March {
+// atmosphere, single scattering plus the multiple-scattering table.
+fn march(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, sun: vec3<f32>, steps: u32) -> March {
     let to_ground = ray_sphere(origin, dir, BOTTOM_RADIUS);
     let to_top = ray_sphere(origin, dir, TOP_RADIUS);
-    let hits_ground = to_ground > 0.0 && to_ground <= max_t;
     let t_max = min(select(to_top, to_ground, to_ground > 0.0), max_t);
     let c = dot(dir, sun);
     let phase_r = rayleigh_phase(c);
@@ -140,11 +138,6 @@ fn march(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, sun: vec3<f32>, steps: u
         let step_transmittance = exp(-m.extinction * dt);
         radiance += transmittance * (source - source * step_transmittance) / max(m.extinction, vec3f(1e-7));
         transmittance *= step_transmittance;
-    }
-    if ground && hits_ground {
-        let p = origin + dir * to_ground;
-        let n = normalize(p);
-        radiance += transmittance * sun_transmittance(p + n * 0.001, sun) * saturate(dot(n, sun)) * GROUND_ALBEDO / PI;
     }
     return March(radiance, transmittance);
 }
@@ -216,19 +209,19 @@ fn cs_multiscatter(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_2d, id.xy, vec4f(second / count / (1.0 - f_ms), 1.0));
 }
 
-// The sky's radiance (lux-scaled) from the camera by direction, laid out by `sky_view_uv`.
+// The sky's radiance (lux-scaled) from the camera by direction above the horizon, laid out by
+// `sky_view_uv`.
 @compute @workgroup_size(8, 8)
 fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(out_2d);
     if any(id.xy >= size) { return; }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
-    let s = uv.y * 2.0 - 1.0;
-    let elevation = sign(s) * s * s * 0.5 * PI;
+    let elevation = uv.y * uv.y * 0.5 * PI;
     let azimuth = uv.x * PI;
     let dir = vec3f(cos(elevation) * cos(azimuth), sin(elevation), cos(elevation) * sin(azimuth));
     // The sun turned about the vertical onto azimuth 0.
     let sun = vec3f(length(params.sun.xz), params.sun.y, 0.0);
-    let m = march(viewer(), dir, 1e9, sun, SKY_VIEW_STEPS, true);
+    let m = march(viewer(), dir, 1e9, sun, SKY_VIEW_STEPS);
     textureStore(out_2d, id.xy, vec4f(m.radiance * params.illuminance.rgb, 1.0));
 }
 
@@ -242,6 +235,6 @@ fn cs_aerial_perspective(@builtin(global_invocation_id) id: vec3<u32>) {
     let far = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1e-7, 1.0);
     let dir = normalize(far.xyz / far.w - camera.inv_view[3].xyz);
     let f = (f32(id.z) + 1.0) / f32(size.z);
-    let m = march(viewer(), dir, AERIAL_DISTANCE * f * f, params.sun.xyz, AERIAL_STEPS, false);
+    let m = march(viewer(), dir, AERIAL_DISTANCE * f * f, params.sun.xyz, AERIAL_STEPS);
     textureStore(out_3d, id, vec4f(m.radiance * params.illuminance.rgb, dot(m.transmittance, vec3f(1.0 / 3.0))));
 }

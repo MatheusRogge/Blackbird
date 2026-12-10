@@ -7,10 +7,11 @@ const AERIAL_SLICES: f32 = 32.0;
 
 // Sky-view texture coordinates of the world direction `dir` with the sun toward `sun` (both unit):
 // u the azimuth from the sun's over [0, π] (the sky is symmetric about the sun's plane), v the
-// elevation, squeezed toward the horizon where the sky changes fastest.
+// elevation, squeezed toward the horizon where the sky changes fastest. Directions below the
+// horizon take the horizon's colour, so the sky covers the whole sphere.
 fn sky_view_uv(dir: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
-    let elevation = asin(clamp(dir.y, -1.0, 1.0));
-    let v = 0.5 + 0.5 * sign(elevation) * sqrt(abs(elevation) / (0.5 * 3.14159265));
+    let elevation = asin(clamp(dir.y, 0.0, 1.0));
+    let v = sqrt(elevation / (0.5 * 3.14159265));
     let lengths = sqrt(dot(dir.xz, dir.xz) * dot(sun.xz, sun.xz));
     let cos_azimuth = select(0.0, dot(dir.xz, sun.xz) / lengths, lengths > 1e-8);
     return vec2f(acos(clamp(cos_azimuth, -1.0, 1.0)) / 3.14159265, v);
