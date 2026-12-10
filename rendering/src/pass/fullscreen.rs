@@ -11,12 +11,14 @@ use crate::{
 pub enum FullscreenInput {
     Color(ResourceId),
     Depth(ResourceId),
+    /// A 3D texture.
+    Volume(ResourceId),
 }
 
 impl FullscreenInput {
     fn id(self) -> ResourceId {
         match self {
-            Self::Color(id) | Self::Depth(id) => id,
+            Self::Color(id) | Self::Depth(id) | Self::Volume(id) => id,
         }
     }
 }
@@ -68,15 +70,12 @@ impl FullscreenPass {
         let module = self.shader.compile(device).expect("fullscreen shader compilation failed");
 
         let textures = self.inputs.iter().map(|input| match input {
-            FullscreenInput::Color(_) => wgpu::TextureSampleType::Float { filterable: true },
-            FullscreenInput::Depth(_) => wgpu::TextureSampleType::Depth,
+            FullscreenInput::Color(_) => (wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
+            FullscreenInput::Depth(_) => (wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
+            FullscreenInput::Volume(_) => (wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D3),
         });
         let entries: Vec<wgpu::BindGroupLayoutEntry> = textures
-            .map(|sample_type| wgpu::BindingType::Texture {
-                multisampled: false,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                sample_type,
-            })
+            .map(|(sample_type, view_dimension)| wgpu::BindingType::Texture { multisampled: false, view_dimension, sample_type })
             .chain(self.uniforms.iter().map(|_| wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,

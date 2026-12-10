@@ -66,6 +66,10 @@ pub struct LightBuffers {
     pub counts_buffer_id: ResourceId,
     /// Uniform `ShadowedLights`.
     pub shadowed_buffer_id: ResourceId,
+    /// The sky's radiance by direction and the air's in-scattering and transmittance before each
+    /// pixel (`rendering::pass::sky`), written by `SkyPass`.
+    pub sky_view_id: ResourceId,
+    pub aerial_perspective_id: ResourceId,
 }
 
 pub struct LightUploadPass {
@@ -123,6 +127,7 @@ impl LightUploadPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let (sky_view_id, aerial_perspective_id) = crate::pass::sky::alloc_luts(graph);
         let buffers = LightBuffers {
             point_buffer_id,
             spot_buffer_id,
@@ -130,6 +135,8 @@ impl LightUploadPass {
             sky_buffer_id,
             counts_buffer_id,
             shadowed_buffer_id,
+            sky_view_id,
+            aerial_perspective_id,
         };
 
         let pass = Self {
@@ -149,6 +156,8 @@ impl LightUploadPass {
                 sky_buffer_id,
                 counts_buffer_id,
                 shadowed_buffer_id,
+                sky_view_id,
+                aerial_perspective_id,
             },
         };
 
@@ -427,7 +436,7 @@ impl Pass for LightUploadPass {
             .map(|l| GpuSkyLight {
                 direction_vs: dir_to_vs(l.direction.normalized()),
                 intensity: l.intensity,
-                color: l.color.into(),
+                color: crate::atmosphere::ground_color(l.color, l.direction.normalized()).into(),
                 _pad: 0.0,
             })
             .collect();

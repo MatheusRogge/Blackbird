@@ -33,6 +33,7 @@ use rendering::{
         sss::SssPass,
         taa::TaaPass,
         shadow::ShadowPass,
+        sky::SkyPass,
         transparent::TransparentPass,
     },
     renderer::RenderGraphBuilder,
@@ -82,6 +83,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (light_upload_pass, light_buffers) =
             LightUploadPass::new(&mut graph, Arc::clone(&debug_flags), Arc::clone(&shadow_casters), Arc::clone(&emissive_lights), Arc::clone(&exposure));
         graph.add_pass(device, light_upload_pass);
+        graph.add_pass(device, SkyPass::new(&light_buffers, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/sky.wgsl"))));
 
         let (bvh_pass, bvh_outputs) = BvhUploadPass::new(&mut graph, emissive_lights);
         graph.add_pass(device, bvh_pass);
@@ -236,6 +238,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Color(ssr_resolved_id),
                 FullscreenInput::Depth(gbuffer_outputs.depth_id),
                 FullscreenInput::Color(ssr_id),
+                FullscreenInput::Volume(light_buffers.aerial_perspective_id),
             ],
             vec![lighting_outputs.debug_flags_id, camera_buffer_id, cluster_outputs.cluster_params_id],
             wgpu::TextureFormat::Rgba16Float,

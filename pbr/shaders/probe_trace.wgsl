@@ -1,6 +1,7 @@
 #import lights
 #import bvh
 #import probes
+#import sky
 #import math
 
 const GOLDEN_RATIO: f32 = 1.6180339887498948;
@@ -38,6 +39,8 @@ struct TraceResult {
 @group(0) @binding(13) var visibility_atlas: texture_2d<f32>;
 @group(0) @binding(14) var probe_sampler: sampler;
 @group(0) @binding(15) var<storage, read> bvh_instances: array<BvhInstance>;
+// The sky's radiance by direction (rendering::pass::sky).
+@group(0) @binding(16) var t_sky_view: texture_2d<f32>;
 
 // Shadow rays start this far off the surface, as a fraction of the probe spacing.
 const SHADOW_BIAS: f32 = 0.002;
@@ -453,15 +456,11 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
 }
 
 fn sample_sky(ray_dir: vec3<f32>) -> vec3<f32> {
-    if light_counts.num_sky > 0u {
-        let dir_ws     = (frame.inv_view * vec4<f32>(sky_lights[0].direction_vs, 0.0)).xyz;
-        let L          = -dir_ws;
-        if L.y < 0.0 { return vec3f(0.0); }
-        let sun_factor = max(0.0, dot(ray_dir, L));
-        let sky_base   = sky_lights[0].color * sky_lights[0].intensity / PI;
-        return sky_base * (0.3 + 0.7 * max(0.0, ray_dir.y) + pow(sun_factor, 32.0));
+    if light_counts.num_sky == 0u {
+        return vec3f(0.0);
     }
-    return vec3f(0.0);
+    let sun = normalize(-(frame.inv_view * vec4<f32>(sky_lights[0].direction_vs, 0.0)).xyz);
+    return textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun), 0.0).rgb;
 }
 
 // ── Main compute entry ────────────────────────────────────────────────────────

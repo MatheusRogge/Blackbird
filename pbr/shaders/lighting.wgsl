@@ -8,6 +8,7 @@
 #import local_shadows
 #import model
 #import math
+#import sky
 #import ssr
 
 // GBuffer inputs
@@ -51,6 +52,8 @@ struct ReflectionProbeParams {
 @group(3) @binding(8) var t_reflection_b: texture_cube<f32>;
 @group(3) @binding(6) var<uniform> reflection: ReflectionProbeParams;
 @group(3) @binding(7) var s_reflection: sampler;
+// The sky's radiance by direction (rendering::pass::sky), lit by the first sky light.
+@group(3) @binding(9) var t_sky_view: texture_2d<f32>;
 
 @group(4) @binding(0) var<uniform> debug: DebugFlags;
 
@@ -1344,19 +1347,27 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
     return out;
 }
 
-// Background radiance, scaled by each sky light's illuminance so it stays in proportion to the lit scene.
+// The sun's angular radius (rad).
+const SUN_RADIUS: f32 = 0.00465;
+
+fn sun_direction() -> vec3<f32> {
+    return normalize((camera.inv_view * vec4f(-sky_lights[0].direction_vs, 0.0)).xyz);
+}
+
+// The sky's radiance along `ray_dir` (world, unit), without the sun's disc.
 fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
-    let horizon = vec3f(0.55, 0.65, 0.80);
-    let zenith  = vec3f(0.10, 0.25, 0.60);
-    let gradient = mix(horizon, zenith, clamp(ray_dir.y, 0.0, 1.0));
-    var col = vec3f(0.0);
-    for (var i = 0u; i < cp.num_sky_lights; i++) {
-        let L_ws = normalize((camera.inv_view * vec4f(-sky_lights[i].direction_vs, 0.0)).xyz);
-        if L_ws.y < 0.0 { continue; }
-        let illuminance = sky_lights[i].color * sky_lights[i].intensity / PI;
-        col += illuminance * (gradient + pow(max(dot(ray_dir, L_ws), 0.0), 128.0));
+    if cp.num_sky_lights == 0u {
+        return vec3f(0.0);
     }
-    return col;
+    return textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun_direction()), 0.0).rgb;
+}
+
+// The sun's disc: the first sky light's illuminance at the camera spread over its solid angle.
+fn sun_disc(ray_dir: vec3<f32>) -> vec3<f32> {
+    let cos_radius = cos(SUN_RADIUS);
+    let solid_angle = 2.0 * PI * (1.0 - cos_radius);
+    let edge = smoothstep(cos_radius - 2e-6, cos_radius + 2e-6, dot(ray_dir, sun_direction()));
+    return sky_lights[0].color * sky_lights[0].intensity / solid_angle * edge;
 }
 
 struct LightingOutput {
@@ -1404,7 +1415,7 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         let far_ws4  = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 0.0, 1.0);
         let near_ws4 = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 1.0, 1.0);
         let ray_dir  = normalize(far_ws4.xyz / far_ws4.w - near_ws4.xyz / near_ws4.w);
-        return unreflective(sky_color(ray_dir) * cp.exposure);
+        return unreflective((sky_color(ray_dir) + sun_disc(ray_dir)) * cp.exposure);
     }
 
     switch debug.view {

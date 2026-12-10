@@ -2,9 +2,11 @@
 #import debug_flags
 #import lights
 #import math
+#import sky
 
 // Adds reflections to the lit image: SSR where it hit, blurred by roughness, else the probe
-// fallback; then the scene's height fog over it all, sky included.
+// fallback; then the air between the camera and each surface (aerial perspective), and the
+// scene's height fog over it all, sky included.
 
 @group(0) @binding(0) var t_lit:               texture_2d<f32>;
 // rgb: reflection weight (0 = nothing to reflect), a: roughness. Written by lighting.wgsl.
@@ -18,12 +20,14 @@
 @group(0) @binding(4) var t_depth:             texture_depth_2d;
 // The `ssr` pass's own output (screen-space hits only), for the debug views.
 @group(0) @binding(5) var t_ssr_raw:           texture_2d<f32>;
+// The air before each pixel (rendering::pass::sky): rgb in-scattered radiance, a transmittance.
+@group(0) @binding(6) var t_aerial:            texture_3d<f32>;
 
-@group(0) @binding(6) var<uniform> debug: DebugFlags;
-@group(0) @binding(7) var<uniform> camera: CameraUniform;
+@group(0) @binding(7) var<uniform> debug: DebugFlags;
+@group(0) @binding(8) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(8) var<uniform> cp: ClusterParams;
-@group(0) @binding(9) var s_linear:            sampler;
+@group(0) @binding(9) var<uniform> cp: ClusterParams;
+@group(0) @binding(10) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -84,8 +88,8 @@ fn fog_amount(dir: vec3<f32>, dist: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let color = reflected(in);
-    if camera.fog.x <= 0.0 || debug.view != 0u {
+    var color = reflected(in);
+    if debug.view != 0u {
         return color;
     }
     let px = vec2<i32>(in.pos.xy);
@@ -94,6 +98,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let depth = load_depth(px);
     let far = camera.inv_view_proj * vec4f(ndc, select(depth, 1e-7, depth <= 0.0), 1.0);
     let to_point = far.xyz / far.w - camera.inv_view[3].xyz;
+    // The sky's own radiance already holds its air.
+    if depth > 0.0 {
+        let coord = aerial_coord(in.pos.xy / dims, length(to_point));
+        let air = textureSampleLevel(t_aerial, s_linear, coord.xyz, 0.0);
+        color = vec4f(color.rgb * mix(1.0, air.a, coord.w) + air.rgb * coord.w * cp.exposure, color.a);
+    }
+    if camera.fog.x <= 0.0 {
+        return color;
+    }
     let dist = select(length(to_point), FOG_SKY_DISTANCE, depth <= 0.0);
     let amount = fog_amount(normalize(to_point), dist);
     if amount <= 0.0 {
