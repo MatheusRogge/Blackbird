@@ -12,5 +12,5 @@ pub use gpu::{
 
 pub const MAX_POINT_LIGHTS: usize = 256;
 pub const MAX_SPOT_LIGHTS: usize = 64;
-pub const MAX_AREA_LIGHTS: usize = 32;
+pub const MAX_AREA_LIGHTS: usize = 128;
 pub const MAX_SKY_LIGHTS: usize = 4;

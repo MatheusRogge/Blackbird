@@ -831,10 +831,6 @@ fn parallax_probe(cube: texture_cube<f32>, c: vec3<f32>, pos_ws: vec3<f32>, R: v
     return textureSampleLevel(cube, s_reflection, dir, lod).rgb;
 }
 
-const AREA_TWO_SIDED: u32 = 1u;
-// An emissive mesh's light, shaded only within its range.
-const AREA_EMISSIVE: u32 = 2u;
-
 // Fades an area light out over the last quarter of its range.
 fn area_range_fade(dist2: f32, range: f32) -> f32 {
     let w = saturate((range - sqrt(dist2)) / (0.25 * range));
@@ -948,6 +944,8 @@ fn select_cascade(depth_vs: f32) -> u32 {
     return 3u;
 }
 
+// The cluster at `pixel`: its point, spot and area light counts are `light_grid[c × 4 + 0..3]`, and
+// their indices, in that order, start at `light_indices[c × MAX_LIGHTS_PER_CLUSTER]`.
 fn cluster_index(pixel: vec2<f32>, depth_vs: f32) -> u32 {
     let cx = u32(pixel.x / cp.tile_w);
     let cy = u32(pixel.y / cp.tile_h);
@@ -1120,12 +1118,18 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
     let N = surf_ws.N;
     let N_vs = surf_vs.N;
     let alpha = surf_vs.alpha;
+    // A probe capture loops over every light; the camera's view only its cluster's.
     var cluster_idx = 0u;
     var light_count = light_counts.num_point;
+    var spot_count = light_counts.num_spot;
+    var area_count = light_counts.num_area;
     if !probe_capture {
         cluster_idx = cluster_index(pixel, depth_vs);
-        light_count = light_grid[cluster_idx];
+        light_count = light_grid[cluster_idx * 4u];
+        spot_count = light_grid[cluster_idx * 4u + 1u];
+        area_count = light_grid[cluster_idx * 4u + 2u];
     }
+    let first_index = cluster_idx * MAX_LIGHTS_PER_CLUSTER;
 
     // Lights the surface can't see (wholly below its plane unless it transmits light from behind,
     // outside a spot's cone, behind a one-sided area light) skip their shadow lookup, and so do
@@ -1136,7 +1140,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
     for (var i = 0u; i < light_count; i++) {
         var li = i;
         if !probe_capture {
-            li = light_indices[cluster_idx * MAX_LIGHTS_PER_CLUSTER + i];
+            li = light_indices[first_index + i];
         }
         let light = point_lights[li];
 
@@ -1161,8 +1165,12 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         }
     }
 
-    for (var i = 0u; i < light_counts.num_spot; i++) {
-        let light = spot_lights[i];
+    for (var i = 0u; i < spot_count; i++) {
+        var li = i;
+        if !probe_capture {
+            li = light_indices[first_index + light_count + i];
+        }
+        let light = spot_lights[li];
 
         let to_light = light.position_vs - pos_vs;
         let dist     = length(to_light);
@@ -1197,8 +1205,12 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
     // their range (unranged, they washed over the reflections of Osaka's signs, which the reflection
     // passes already show); the scene's have `range` f32::MAX. One loop for both: a second copy of
     // the body cost 3.5 ms in Osaka through the shader's register count.
-    for (var i = 0u; i < light_counts.num_area; i++) {
-        let light = area_lights[i];
+    for (var i = 0u; i < area_count; i++) {
+        var li = i;
+        if !probe_capture {
+            li = light_indices[first_index + light_count + spot_count + i];
+        }
+        let light = area_lights[li];
         let half_r = length(light.right_vs);
         let half_u = length(light.up_vs);
         if half_r <= 0.0 || half_u <= 0.0 {
@@ -1466,7 +1478,8 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
 
     // Debug: visualise light density per cluster.
     if cp.debug_mode == 1u {
-        let heat = f32(light_grid[cluster_index(in.pos.xy, depth_vs)]) / f32(MAX_LIGHTS_PER_CLUSTER);
+        let c = cluster_index(in.pos.xy, depth_vs) * 4u;
+        let heat = f32(light_grid[c] + light_grid[c + 1u] + light_grid[c + 2u]) / f32(MAX_LIGHTS_PER_CLUSTER);
         return unreflective(vec3f(heat, 0.3, 1.0 - heat));
     }
 
@@ -2366,8 +2379,11 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
     var color = vec3f(0.0);
 
     let cluster_idx = cluster_index(pixel, depth_vs);
-    for (var i = 0u; i < light_grid[cluster_idx]; i++) {
-        let light = point_lights[light_indices[cluster_idx * MAX_LIGHTS_PER_CLUSTER + i]];
+    let first_index = cluster_idx * MAX_LIGHTS_PER_CLUSTER;
+    let point_count = light_grid[cluster_idx * 4u];
+    let spot_count = light_grid[cluster_idx * 4u + 1u];
+    for (var i = 0u; i < point_count; i++) {
+        let light = point_lights[light_indices[first_index + i]];
         let to_light = light.position_vs - pos_vs;
         let dist = length(to_light);
         if dist >= light.radius { continue; }
@@ -2377,8 +2393,8 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         color += light.color * vis * (light.intensity * falloff * particle_phase(dot(-L, V_vs)));
     }
 
-    for (var i = 0u; i < light_counts.num_spot; i++) {
-        let light = spot_lights[i];
+    for (var i = 0u; i < spot_count; i++) {
+        let light = spot_lights[light_indices[first_index + point_count + i]];
         let to_light = light.position_vs - pos_vs;
         let dist = length(to_light);
         if dist >= light.radius { continue; }
@@ -2391,8 +2407,8 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         color += light.color * vis * (light.intensity * t * t * falloff * particle_phase(dot(-L, V_vs)));
     }
 
-    for (var i = 0u; i < light_counts.num_area; i++) {
-        let light = area_lights[i];
+    for (var i = 0u; i < light_grid[cluster_idx * 4u + 2u]; i++) {
+        let light = area_lights[light_indices[first_index + point_count + spot_count + i]];
         let half_r = length(light.right_vs);
         let half_u = length(light.up_vs);
         if half_r <= 0.0 || half_u <= 0.0 { continue; }

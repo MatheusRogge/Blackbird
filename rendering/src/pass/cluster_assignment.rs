@@ -17,7 +17,8 @@ pub const CLUSTER_Z: u32 = 24;
 pub const TOTAL_CLUSTERS: usize = (CLUSTER_X * CLUSTER_Y * CLUSTER_Z) as usize;
 pub const MAX_LIGHTS_PER_CLUSTER: usize = 128;
 
-const LIGHT_GRID_BYTES: u64 = (TOTAL_CLUSTERS * std::mem::size_of::<u32>()) as u64;
+/// Per cluster: its point, spot and area light counts, and one unused word.
+const LIGHT_GRID_BYTES: u64 = (TOTAL_CLUSTERS * 4 * std::mem::size_of::<u32>()) as u64;
 const LIGHT_INDICES_BYTES: u64 =
     (TOTAL_CLUSTERS * MAX_LIGHTS_PER_CLUSTER * std::mem::size_of::<u32>()) as u64;
 
@@ -52,6 +53,9 @@ pub struct ClusterOutputs {
 pub struct ClusterAssignmentPass {
     node_id: Option<NodeId>,
     point_buffer_id: ResourceId,
+    spot_buffer_id: ResourceId,
+    area_buffer_id: ResourceId,
+    counts_buffer_id: ResourceId,
     cluster_params_id: ResourceId,
     light_grid_id: ResourceId,
     light_indices_id: ResourceId,
@@ -96,6 +100,9 @@ impl ClusterAssignmentPass {
                 exposure,
                 node_id: None,
                 point_buffer_id: light_buffers.point_buffer_id,
+                spot_buffer_id: light_buffers.spot_buffer_id,
+                area_buffer_id: light_buffers.area_buffer_id,
+                counts_buffer_id: light_buffers.counts_buffer_id,
                 cluster_params_id,
                 light_grid_id,
                 light_indices_id,
@@ -115,7 +122,7 @@ impl PassDesc for ClusterAssignmentPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        vec![self.point_buffer_id]
+        vec![self.point_buffer_id, self.spot_buffer_id, self.area_buffer_id, self.counts_buffer_id]
     }
 
     fn writes(&self) -> Vec<ResourceId> {
@@ -199,6 +206,13 @@ impl Pass for ClusterAssignmentPass {
         let Some(&point_buf) = ctx.buffers.get(&self.point_buffer_id) else {
             return;
         };
+        let (Some(&spot_buf), Some(&area_buf), Some(&counts_buf)) = (
+            ctx.buffers.get(&self.spot_buffer_id),
+            ctx.buffers.get(&self.area_buffer_id),
+            ctx.buffers.get(&self.counts_buffer_id),
+        ) else {
+            return;
+        };
 
         params_buf.write(queue, bytemuck::bytes_of(&params));
 
@@ -251,6 +265,18 @@ impl Pass for ClusterAssignmentPass {
                         },
                         count: None,
                     },
+                    storage_entry(4),
+                    storage_entry(5),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -289,6 +315,9 @@ impl Pass for ClusterAssignmentPass {
                         binding: 3,
                         resource: indices_buf.binding(),
                     },
+                    wgpu::BindGroupEntry { binding: 4, resource: spot_buf.binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: area_buf.binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: counts_buf.binding() },
                 ],
             });
 
@@ -311,5 +340,18 @@ impl Pass for ClusterAssignmentPass {
         const THREADS: u32 = 64;
         let workgroups = (CLUSTER_X * CLUSTER_Y * CLUSTER_Z).div_ceil(THREADS);
         compute_pass.dispatch_workgroups(workgroups, 1, 1);
+    }
+}
+
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
     }
 }

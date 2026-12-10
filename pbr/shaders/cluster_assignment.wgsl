@@ -4,6 +4,9 @@
 @group(0) @binding(1) var<storage, read> point_lights: array<GpuPointLight>;
 @group(0) @binding(2) var<storage, read_write> light_grid: array<u32>;
 @group(0) @binding(3) var<storage, read_write> light_indices: array<u32>;
+@group(0) @binding(4) var<storage, read> spot_lights: array<GpuSpotLight>;
+@group(0) @binding(5) var<storage, read> area_lights: array<GpuAreaLight>;
+@group(0) @binding(6) var<uniform> light_counts: LightCounts;
 
 const TOTAL_CLUSTERS: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z; // 3456
 
@@ -68,16 +71,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // Point lights' indices, then spots', then area lights', each kind's count in `light_grid`
+    // (lighting.wgsl's `cluster_index`). When the cluster is full the later kinds lose out.
+    let first = cluster_idx * MAX_LIGHTS_PER_CLUSTER;
     var count = 0u;
-    for (var li = 0u; li < params.num_point_lights; li++) {
+    for (var li = 0u; li < params.num_point_lights && count < MAX_LIGHTS_PER_CLUSTER; li++) {
         let light = point_lights[li];
         if sphere_aabb_intersect(light.position_vs, light.radius, aabb_min, aabb_max) {
-            if count < MAX_LIGHTS_PER_CLUSTER {
-                light_indices[cluster_idx * MAX_LIGHTS_PER_CLUSTER + count] = li;
-                count += 1u;
-            }
+            light_indices[first + count] = li;
+            count += 1u;
         }
     }
+    let points = count;
+    // The sphere around the whole range, cone or not: spots are few.
+    for (var li = 0u; li < light_counts.num_spot && count < MAX_LIGHTS_PER_CLUSTER; li++) {
+        let light = spot_lights[li];
+        if sphere_aabb_intersect(light.position_vs, light.radius, aabb_min, aabb_max) {
+            light_indices[first + count] = li;
+            count += 1u;
+        }
+    }
+    let spots = count - points;
+    // The sphere around the rectangle out to its range (unranged scene lights reach every
+    // cluster), minus clusters wholly behind a one-sided light.
+    let center = (aabb_min + aabb_max) * 0.5;
+    let extent = (aabb_max - aabb_min) * 0.5;
+    for (var li = 0u; li < light_counts.num_area && count < MAX_LIGHTS_PER_CLUSTER; li++) {
+        let light = area_lights[li];
+        let reach = light.range + length(light.right_vs + light.up_vs);
+        if !sphere_aabb_intersect(light.position_vs, reach, aabb_min, aabb_max) {
+            continue;
+        }
+        if (light.flags & AREA_TWO_SIDED) == 0u {
+            let n = normalize(cross(light.right_vs, light.up_vs));
+            if dot(n, center - light.position_vs) + dot(abs(n), extent) <= 0.0 {
+                continue;
+            }
+        }
+        light_indices[first + count] = li;
+        count += 1u;
+    }
 
-    light_grid[cluster_idx] = count;
+    light_grid[cluster_idx * 4u] = points;
+    light_grid[cluster_idx * 4u + 1u] = spots;
+    light_grid[cluster_idx * 4u + 2u] = count - points - spots;
 }

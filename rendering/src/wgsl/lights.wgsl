@@ -24,6 +24,10 @@ struct GpuSpotLight {
     cull_range:    f32,
 }
 
+const AREA_TWO_SIDED: u32 = 1u;
+// An emissive mesh's light, shaded only within its range.
+const AREA_EMISSIVE: u32 = 2u;
+
 // right_vs / up_vs are half-extent vectors of the rectangle. One-sided lights emit toward right × up.
 struct GpuAreaLight {
     position_vs: vec3<f32>,
