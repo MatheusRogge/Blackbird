@@ -2094,6 +2094,8 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
     let scale = (length(m.model[0].xyz) + length(m.model[1].xyz) + length(m.model[2].xyz)) / 3.0;
     let thickness = m.transmission.z * scale;
     var behind = vec3f(0.0);
+    // Beer–Lambert through the volume. Kept out of `behind`, which holds the fog in front too.
+    var absorbed = vec3f(1.0);
     if transmission > 0.0 {
         let uv = refracted_uv(m, in.pos, pos_ws, N, view_dir, thickness);
         // Rough transmission blurs the scene behind; roughness matters less as the IOR nears 1
@@ -2102,10 +2104,10 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
         let lod = log2(max(screen.x, screen.y)) * mr.g * m.material.w * clamp(ior * 2.0 - 2.0, 0.0, 1.0);
         behind = textureSampleLevel(t_behind, s_linear, uv, lod).rgb;
         if m.transmission.w > 0.0 && thickness > 0.0 {
-            behind *= pow(m.attenuation.rgb, vec3f(thickness / m.transmission.w));
+            absorbed = pow(m.attenuation.rgb, vec3f(thickness / m.transmission.w));
         }
     }
-    let passed = albedo * (1.0 - reflectance) * (transmission * coverage);
+    let passed = albedo * absorbed * (1.0 - reflectance) * (transmission * coverage);
     var surface = color * cp.exposure + reflectance * reflected;
     // The scene behind (`behind` and the blend target) already holds the fog in front of this
     // surface; the light the surface itself sends, and the fog it hides, get it here.
