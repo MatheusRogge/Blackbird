@@ -167,7 +167,7 @@ impl Pass for ClusterAssignmentPass {
             .len()
             .min(MAX_SKY_LIGHTS) as u32;
 
-        let inv_view = camera.view_matrix().inversed();
+        let inv_view = camera.view_matrix_at(ctx.origin.offset).inversed();
         let c = inv_view.cols;
         let inv_view_arr = [
             [c[0].x, c[0].y, c[0].z, c[0].w],

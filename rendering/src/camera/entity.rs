@@ -75,7 +75,12 @@ impl DepthOfField {
 
 impl Camera {
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at(self.eye, self.target, self.up)
+        self.view_matrix_at(Vec3::zero())
+    }
+
+    /// The view from world space relative to `origin` (`crate::origin::RenderOrigin::offset`).
+    pub fn view_matrix_at(&self, origin: Vec3) -> Mat4 {
+        Mat4::look_at(self.eye - origin, self.target - origin, self.up)
     }
 
     pub fn aspect_or(&self, viewport_aspect: f32) -> f32 {
@@ -83,6 +88,10 @@ impl Camera {
     }
 
     pub fn view_proj_matrix(&self, viewport_aspect: f32) -> Mat4 {
+        self.view_proj_matrix_at(Vec3::zero(), viewport_aspect)
+    }
+
+    pub fn view_proj_matrix_at(&self, origin: Vec3, viewport_aspect: f32) -> Mat4 {
         // Reversed-Z for better depth precision — near/far swapped,
         // clip depth maps to [1, 0] instead of [0, 1].
         let proj = projection::perspective_reversed_z_wgpu_dx_gl(
@@ -92,7 +101,7 @@ impl Camera {
             self.far,
         );
 
-        proj * self.view_matrix()
+        proj * self.view_matrix_at(origin)
     }
 }
 

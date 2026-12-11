@@ -416,7 +416,10 @@ impl Pass for BvhUploadPass {
         let refresh = if new_static { self.static_blas.iter().flat_map(|s| s.members.keys().copied()).collect() } else { emissive_changed };
         self.refresh_emissive(queue, tris_buf, &refresh);
 
-        let instance = |blas: &Blas, transform: Mat4| blas.root().map(|root| Instance { root, bounds: blas.bounds, transform });
+        // Origin-relative, like the rest of the GPU's world: the static BLAS (built in world space)
+        // moves with the origin through its instance, so it isn't rebuilt when the origin moves.
+        let instance =
+            |blas: &Blas, transform: Mat4| blas.root().map(|root| Instance { root, bounds: blas.bounds, transform: ctx.origin.matrix(transform) });
         let mut instances: Vec<Instance> = self
             .static_blas
             .iter()

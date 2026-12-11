@@ -466,6 +466,7 @@ impl ShadowPass {
         glass: &[Caster<'_>],
         pixel_per_depth: f32,
     ) {
+        let offset = ctx.origin.offset;
         let (Some(&vp_buf), Some(&params_buf), Some(&table_buf)) = (
             ctx.buffers.get(&self.local_vp_id),
             ctx.buffers.get(&self.local_params_id),
@@ -591,11 +592,12 @@ impl ShadowPass {
                 };
                 let (near, far) = caster.planes();
                 let tan_half_fov = caster.spot.map_or(1.0, |s| s.tan_half_fov);
-                let cols = face_view_proj(caster, face).cols;
+                let cols = face_view_proj(caster, face, offset).cols;
+                let light = caster.origin - offset;
                 self.local_params.faces[index] = LocalShadowFace {
                     view_proj: [cols[0].into(), cols[1].into(), cols[2].into(), cols[3].into()],
                     info: [u32::from(self.virtual_shadows.face_enabled(index as u32)), 0, 0, 0],
-                    light: [caster.origin.x, caster.origin.y, caster.origin.z, caster.half_size],
+                    light: [light.x, light.y, light.z, caster.half_size],
                     shape: [caster.faces() as f32, tan_half_fov, near, far],
                 };
             }
@@ -632,11 +634,13 @@ impl ShadowPass {
         for (i, &(key, page)) in jobs.iter().enumerate() {
             let slot = key.face as usize / 6;
             let Some(caster) = self.rendered[slot] else { continue };
-            let vp = key.view_proj(face_view_proj(&caster, key.face as usize % 6));
-            let cols = vp.cols;
+            // World positions for culling, origin-relative ones for the GPU.
+            let vp = key.view_proj(face_view_proj(&caster, key.face as usize % 6, Vec3::zero()));
+            let cols = key.view_proj(face_view_proj(&caster, key.face as usize % 6, offset)).cols;
+            let light = caster.origin - offset;
             let view = ShadowView {
                 view_proj: [cols[0].into(), cols[1].into(), cols[2].into(), cols[3].into()],
-                light: [caster.origin.x, caster.origin.y, caster.origin.z, 1.0],
+                light: [light.x, light.y, light.z, 1.0],
             };
             let offset = CASCADE_VP_STRIDE * i as u64;
             vp_buf.write_at(queue, offset, bytemuck::bytes_of(&view));
@@ -648,7 +652,7 @@ impl ShadowPass {
         for &(.., face) in &pages[..static_count] {
             face_masked.entry(face).or_insert_with(|| {
                 let Some(caster) = self.rendered[face as usize / 6] else { return Vec::new() };
-                let frustum = Frustum::new(face_view_proj(&caster, face as usize % 6));
+                let frustum = Frustum::new(face_view_proj(&caster, face as usize % 6, Vec3::zero()));
                 masked_still.iter().copied().filter(|c| !frustum.excludes(&c.bounds)).collect()
             });
         }
@@ -862,7 +866,7 @@ fn dirty_cells(dirty: &mut HashMap<u32, DirtyCells>, slot: usize, caster: &Shado
     }
     let enabled = caster.faces_enabled();
     for face in (0..caster.faces()).filter(|&f| enabled[f]) {
-        let view_proj = face_view_proj(caster, face);
+        let view_proj = face_view_proj(caster, face, Vec3::zero());
         let frustum = Frustum::new(view_proj);
         let mut cells: DirtyCells = [false; (DIRTY_GRID * DIRTY_GRID) as usize];
         let mut any = false;
@@ -905,20 +909,22 @@ fn dirty_cells(dirty: &mut HashMap<u32, DirtyCells>, slot: usize, caster: &Shado
     }
 }
 
-/// View-projection of `face` of `caster` (a spot's single face, or a cube face).
-fn face_view_proj(caster: &ShadowCaster, face: usize) -> Mat4 {
+/// View-projection of `face` of `caster` (a spot's single face, or a cube face), of positions
+/// relative to `origin` (zero for world positions).
+fn face_view_proj(caster: &ShadowCaster, face: usize, origin: Vec3) -> Mat4 {
     let (near, far) = caster.planes();
+    let eye = caster.origin - origin;
     match caster.spot {
         Some(spot) => {
             let fov = 2.0 * spot.tan_half_fov.atan();
             let up = if spot.direction.y.abs() > 0.99 { Vec3::unit_x() } else { Vec3::unit_y() };
             ultraviolet::projection::perspective_wgpu_dx(fov, 1.0, near, far)
-                * Mat4::look_at(caster.origin, caster.origin + spot.direction, up)
+                * Mat4::look_at(eye, eye + spot.direction, up)
         }
         None => {
             let (dir, up) = CUBE_FACES[face];
             ultraviolet::projection::perspective_wgpu_dx(std::f32::consts::FRAC_PI_2, 1.0, near, far)
-                * Mat4::look_at(caster.origin, caster.origin + dir, up)
+                * Mat4::look_at(eye, eye + dir, up)
         }
     }
 }
@@ -981,7 +987,8 @@ fn ortho_rh_wgpu(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> Mat4 {
 /// then snapped to the nearest shadow texel so the grid only shifts by whole-
 /// texel steps during camera translation. `depth_range` is the light-space
 /// near/far of the whole scene, so every caster lands in every cascade.
-fn cascade_vp(camera: &Camera, aspect: f32, light_view: &Mat4, near_z: f32, far_z: f32, depth_range: (f32, f32)) -> Mat4 {
+/// `light_view` and the result take positions relative to `origin`.
+fn cascade_vp(camera: &Camera, origin: Vec3, aspect: f32, light_view: &Mat4, near_z: f32, far_z: f32, depth_range: (f32, f32)) -> Mat4 {
     let th = (camera.fovy * 0.5).tan();
     let nh = near_z * th;
     let nw = nh * aspect;
@@ -995,7 +1002,7 @@ fn cascade_vp(camera: &Camera, aspect: f32, light_view: &Mat4, near_z: f32, far_
         Vec3::new(-fw,  fh, -far_z),  Vec3::new( fw,  fh, -far_z),
     ];
 
-    let inv_cam_view = camera.view_matrix().inversed();
+    let inv_cam_view = camera.view_matrix_at(origin).inversed();
 
     // Convert corners to world space.
     let mut corners_ws = [Vec3::zero(); 8];
@@ -1392,7 +1399,10 @@ impl Pass for ShadowPass {
         } else {
             Vec3::unit_y()
         };
-        let light_view = Mat4::look_at(camera.eye - dir, camera.eye, up);
+        // Origin-relative, like everything given to the GPU.
+        let offset = ctx.origin.offset;
+        let eye = camera.eye - offset;
+        let light_view = Mat4::look_at(eye - dir, eye, up);
 
         // Glass and other blended surfaces stay out of the depth maps; they tint the light that
         // passes them through the glass tint maps instead.
@@ -1418,10 +1428,10 @@ impl Pass for ShadowPass {
         // Cascades only need to reach the farthest scene point, and their depth
         // range only needs to span the scene, so precision and bias follow the
         // scene's scale rather than the camera's far plane.
-        let view = camera.view_matrix();
+        let view = camera.view_matrix_at(offset);
         let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
         let mut shadow_far = 0f32;
-        for corner in scene.corners() {
+        for corner in scene.corners().map(|c| c - offset) {
             shadow_far = shadow_far.max(-view.transform_point3(corner).z);
             let z = light_view.transform_point3(corner).z;
             min_z = min_z.min(z);
@@ -1495,7 +1505,7 @@ impl Pass for ShadowPass {
         else {
             return;
         };
-        let inv_cam_view = camera.view_matrix().inversed();
+        let inv_cam_view = camera.view_matrix_at(offset).inversed();
         let (w, h) = ctx.surface_size;
         let aspect = camera.aspect_or(w as f32 / h as f32);
 
@@ -1504,7 +1514,8 @@ impl Pass for ShadowPass {
         for i in 0..NUM_CASCADES {
             let near_z = if i == 0 { camera.near } else { splits[i - 1] };
             let far_z  = splits[i];
-            let light_vp = cascade_vp(camera, aspect, &light_view, near_z, far_z, depth_range);
+            let light_vp = cascade_vp(camera, offset, aspect, &light_view, near_z, far_z, depth_range);
+            let world_vp = ctx.origin.world_view_proj(light_vp);
 
             let v2s = light_vp * inv_cam_view;
             let cols = v2s.cols;
@@ -1541,7 +1552,7 @@ impl Pass for ShadowPass {
             pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
             pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
 
-            let frustum = Frustum::new(light_vp);
+            let frustum = Frustum::new(world_vp);
             for batch in batches(&mut self.instances, visible(&opaque_casters, &frustum)) {
                 pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
             }
@@ -1576,7 +1587,7 @@ impl Pass for ShadowPass {
                 &self.glass_textures,
                 ctx.geometry,
                 &glass_casters,
-                light_vp,
+                world_vp,
             );
         }
 

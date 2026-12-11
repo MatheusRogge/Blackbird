@@ -694,13 +694,15 @@ impl Pass for ReflectionProbePass {
         }
         let center = self.cycle_center.unwrap_or(eye);
 
+        // The GPU's views are origin-relative; `center` and the culling below stay in world space.
+        let gpu_center = ctx.origin.point(center);
         let mut views = [CaptureView::zeroed(); 6];
         for (face, view) in views.iter_mut().enumerate() {
             let (forward, right, up) = FACES[face];
-            let cols = face_view_proj(center, FACES[face]).cols;
+            let cols = face_view_proj(gpu_center, FACES[face]).cols;
             *view = CaptureView {
                 view_proj: [cols[0].into(), cols[1].into(), cols[2].into(), cols[3].into()],
-                center: [center.x, center.y, center.z, 1.0],
+                center: [gpu_center.x, gpu_center.y, gpu_center.z, 1.0],
                 forward: [forward.x, forward.y, forward.z, 0.0],
                 right: [right.x, right.y, right.z, 0.0],
                 up: [up.x, up.y, up.z, 0.0],
@@ -827,7 +829,7 @@ impl Pass for ReflectionProbePass {
             Some(older) if Some(older) != self.published[self.newest] => (self.fade_frames as f32 / 6.0).min(1.0),
             _ => 1.0,
         };
-        let centers = self.published.map(|c| c.map_or([0.0; 4], |c| [c.x, c.y, c.z, 1.0]));
+        let centers = self.published.map(|c| c.map(|c| ctx.origin.point(c)).map_or([0.0; 4], |c| [c.x, c.y, c.z, 1.0]));
         let params = ReflectionProbeParams {
             centers,
             max_lod: (PREFILTER_MIPS - 1) as f32,

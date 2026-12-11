@@ -227,7 +227,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
 
     let ndc = in.current_clip / in.current_clip.w;
     let world_pos4 = camera.inv_view_proj * vec4f(ndc.xyz, 1.0);
-    let world_pos = world_pos4.xyz / world_pos4.w;
+    // The streaks and rings are laid out in absolute world space, so they hold still when the
+    // render origin moves.
+    let world_pos = world_pos4.xyz / world_pos4.w + camera.origin.xyz;
     let time = camera.time.x;
     let metallic = metallic_roughness.b * in.material.z;
     let wet = wetness(world_pos, in.wet, time) * (1.0 - metallic);

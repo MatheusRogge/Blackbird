@@ -1,4 +1,5 @@
 // Mirrors rendering::pass::camera::CameraUniform. Every matrix includes this frame's TAA jitter.
+// World positions are relative to the render origin (rendering::origin), `origin` below.
 struct CameraUniform {
     view_proj:      mat4x4<f32>,
     inv_view_proj:  mat4x4<f32>,
@@ -15,6 +16,8 @@ struct CameraUniform {
     fog:            vec4<f32>,
     // rgb: the fog's radiance (nits).
     fog_color:      vec4<f32>,
+    // xyz: the render origin, which world positions here are relative to (y = 0).
+    origin:         vec4<f32>,
 }
 
 fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {

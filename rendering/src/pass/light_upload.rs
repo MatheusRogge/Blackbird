@@ -280,10 +280,11 @@ impl Pass for LightUploadPass {
         let Some(camera) = camera else {
             return;
         };
-        let view = camera.view_matrix();
+        let view = camera.view_matrix_at(ctx.origin.offset);
         let exposure = camera_exposure(camera, &self.exposure);
 
         let to_vs = |p: ultraviolet::Vec3| -> [f32; 3] {
+            let p = ctx.origin.point(p);
             let v = view * Vec4::new(p.x, p.y, p.z, 1.0);
             [v.x, v.y, v.z]
         };

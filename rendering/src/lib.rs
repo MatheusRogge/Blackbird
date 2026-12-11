@@ -12,6 +12,7 @@ pub mod camera;
 pub mod graph;
 pub mod light;
 pub mod mesh;
+pub mod origin;
 pub mod particles;
 pub mod pass;
 pub mod profiler;

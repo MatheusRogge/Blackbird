@@ -55,6 +55,8 @@ pub struct PassContext<'a> {
     pub output: [u32; 4],
     pub geometry: &'a GeometryArena,
     pub frame: &'a FrameArena,
+    /// What every world-space position given to the GPU is relative to, this frame.
+    pub origin: crate::origin::RenderOrigin,
 }
 
 pub trait PassDesc {

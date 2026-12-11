@@ -11,6 +11,7 @@ use crate::{
         texture_pool::{self, AliasedTexture, AliasingReport, Lifetime},
     },
     debug_flags::RenderDebugFlags,
+    origin::RenderOrigin,
     pass::{Pass, PassContext},
     profiler::{FrameProfiler, FrameStats, GpuProfiler},
     resource::{AllocatedResource, GraphResource, ResourceDescriptor, ResourceId},
@@ -301,6 +302,7 @@ pub struct RenderGraph {
     output_size: (u32, u32),
     compiled: Option<CompiledGraph>,
     pub debug_flags: Arc<RwLock<RenderDebugFlags>>,
+    origin: RenderOrigin,
 }
 
 struct CompiledGraph {
@@ -321,6 +323,7 @@ impl Default for RenderGraph {
             output_size: (0, 0),
             compiled: None,
             debug_flags: Arc::new(RwLock::new(RenderDebugFlags::default())),
+            origin: RenderOrigin::default(),
         }
     }
 }
@@ -517,10 +520,14 @@ impl RenderGraph {
         if self.ctx.upload_arena.is_none() {
             self.ctx.build_upload_arena(device);
         }
+        if let Some(camera) = crate::camera::active(world) {
+            self.origin.follow(camera.eye);
+        }
+        let origin = self.origin;
         self.ctx
             .geometry
             .get_or_insert_with(|| GeometryArena::new(device))
-            .sync(device, queue, world);
+            .sync(device, queue, world, origin);
         self.ctx
             .frame
             .get_or_insert_with(|| FrameArena::new(device))
@@ -679,6 +686,7 @@ impl RenderGraph {
                 output: output_rect,
                 geometry,
                 frame,
+                origin,
             };
 
             if let Some(gpu) = &self.gpu_profiler {

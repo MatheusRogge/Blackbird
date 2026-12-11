@@ -13,6 +13,8 @@ struct ParticleParams {
     // Emitters, slots in use, spawns this frame, 0.
     counts:   vec4<u32>,
     screen:   vec4<f32>,
+    // xyz: the render origin's move since last frame (rendering::origin), which live particles undo.
+    shift:    vec4<f32>,
     emitters: array<GpuEmitter, MAX_EMITTERS>,
 }
 

@@ -8,7 +8,7 @@ use crate::{
     resource::{BindingResource, ResourceDescriptor, ResourceId},
 };
 use engine_core::{entity::EntityKey, world::World};
-use ultraviolet::Mat4;
+use ultraviolet::{Mat4, Vec3};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -31,6 +31,8 @@ struct CameraUniform {
     pub fog: [f32; 4],
     /// rgb: the fog's radiance (nits); w: unused.
     pub fog_color: [f32; 4],
+    /// xyz: the render origin (`crate::origin`), which every world position above is relative to.
+    pub origin: [f32; 4],
 }
 
 /// Halton(2, 3) offset `index` (from 1), in pixels within ±0.5.
@@ -57,24 +59,25 @@ const FRAME_PERIOD: u32 = 1024;
 const TIME_PERIOD: f32 = 3600.0;
 
 impl CameraUniform {
-    fn from_camera(camera: &Camera, (width, height): (u32, u32), prev: Option<&Self>, frame: u32, jittered: bool) -> Self {
+    fn from_camera(camera: &Camera, origin: Vec3, (width, height): (u32, u32), prev: Option<&Self>, frame: u32, jittered: bool) -> Self {
         let [x, y] = if jittered { halton_jitter(frame % JITTER_PERIOD + 1) } else { [0.0; 2] };
         let jitter = [2.0 * x / width as f32, 2.0 * y / height as f32];
         // Offsets clip xy by jitter × w, i.e. NDC by the jitter.
         let mut offset = Mat4::identity();
         offset.cols[3].x = jitter[0];
         offset.cols[3].y = jitter[1];
-        let view_proj = offset * camera.view_proj_matrix(width as f32 / height as f32);
+        let view_proj = offset * camera.view_proj_matrix_at(origin, width as f32 / height as f32);
         Self {
             view_proj: view_proj.into(),
             inv_view_proj: view_proj.inversed().into(),
-            inv_view: camera.view_matrix().inversed().into(),
+            inv_view: camera.view_matrix_at(origin).inversed().into(),
             depth_params: [camera.near, camera.far, (frame % FRAME_PERIOD) as f32, 0.0],
             prev_view_proj: prev.map_or(view_proj.into(), |p| p.view_proj),
             jitter: [jitter[0], jitter[1], prev.map_or(jitter[0], |p| p.jitter[0]), prev.map_or(jitter[1], |p| p.jitter[1])],
             time: [0.0; 4],
             fog: [0.0; 4],
             fog_color: [0.0; 4],
+            origin: [origin.x, origin.y, origin.z, 0.0],
         }
     }
 }
@@ -85,6 +88,8 @@ pub struct CameraPass {
     prev: Option<CameraUniform>,
     /// The camera `prev` came from: a cut to another one starts without motion.
     prev_camera: Option<EntityKey>,
+    /// The render origin `prev` is relative to.
+    prev_origin: Vec3,
     frame: u32,
     time: f32,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
@@ -103,6 +108,7 @@ impl CameraPass {
                 camera_buffer_id,
                 prev: None,
                 prev_camera: None,
+                prev_origin: Vec3::zero(),
                 frame: 0,
                 time: 0.0,
                 debug_flags,
@@ -174,7 +180,14 @@ impl Pass for CameraPass {
             let flags = self.debug_flags.read().expect("debug_flags RwLock poisoned");
             (flags.taa, flags.fog)
         };
-        let mut uniform = CameraUniform::from_camera(main_camera, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);
+        // Last frame's matrices, moved to this frame's origin: a point's old-origin position is its
+        // new one plus the origin's move.
+        let shift = ctx.origin.offset - std::mem::replace(&mut self.prev_origin, ctx.origin.offset);
+        if let Some(prev) = self.prev.as_mut().filter(|_| shift != Vec3::zero()) {
+            prev.view_proj = (Mat4::from(prev.view_proj) * Mat4::from_translation(shift)).into();
+        }
+        let mut uniform =
+            CameraUniform::from_camera(main_camera, ctx.origin.offset, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);
         // Upscaling (TAAU), textures are sampled as sharp as the output needs: TAA gathers the
         // detail over frames, which mips picked for the smaller frame would already have lost.
         let scale = ctx.surface_size.0 as f32 / ctx.output[2].max(1) as f32;

@@ -101,7 +101,8 @@ const TURBULENCE_EVOLUTION: f32 = 0.05;
 
 fn flow(e: GpuEmitter, pos: vec3<f32>, rand: f32) -> vec3<f32> {
     let t = e.step.y * TURBULENCE_EVOLUTION;
-    let turbulence = curl_noise(pos * TURBULENCE_SCALE + vec3f(0.0, t, t * 0.7)) * e.velocity.w;
+    // In absolute world space, so the field holds still when the render origin moves.
+    let turbulence = curl_noise((pos + camera.origin.xyz) * TURBULENCE_SCALE + vec3f(0.0, t, t * 0.7)) * e.velocity.w;
     return e.velocity.xyz * (0.6 + 0.8 * rand) + turbulence;
 }
 
@@ -242,6 +243,7 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3<u32>) {
 
     var p = particles[i];
     if p.age >= p.life { return; }
+    p.pos -= params.shift.xyz;
     p.age += dt;
     if (p.flags & PARTICLE_RESTING) == 0u {
         let previous = p.pos;

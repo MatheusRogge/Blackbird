@@ -398,7 +398,7 @@ impl Pass for ProbeTracePass {
 
         let camera = crate::camera::active(world);
         let inv_view = camera
-            .map(|c| c.view_matrix().inversed())
+            .map(|c| c.view_matrix_at(ctx.origin.offset).inversed())
             .unwrap_or(Mat4::identity());
 
         let frame_data = ProbeTraceFrame {

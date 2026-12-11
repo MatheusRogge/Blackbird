@@ -14,6 +14,7 @@ use crate::{
     arena::GrowableBuffer,
     bounds::Aabb,
     mesh::{Mesh, SkinWeights, Vertex},
+    origin::RenderOrigin,
 };
 
 const INITIAL_VERTICES: u32 = 256 * 1024;
@@ -256,6 +257,7 @@ pub struct GeometryArena {
     next_geometry: u32,
     meshes: HashMap<EntityKey, MeshSlot>,
     generation: u64,
+    origin: RenderOrigin,
 }
 
 impl GeometryArena {
@@ -313,13 +315,21 @@ impl GeometryArena {
             next_geometry: 0,
             meshes: HashMap::new(),
             generation: 0,
+            origin: RenderOrigin::default(),
         }
     }
 
     /// Uploads geometry that is new since the last call, frees what no mesh uses any more and
     /// rewrites every mesh's model. A mesh whose `vertices` / `indices` were replaced by new
-    /// `Arc`s moves to the new data; vertices edited in place keep their old GPU data.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+    /// `Arc`s moves to the new data; vertices edited in place keep their old GPU data. Models and
+    /// skinned vertices are relative to `origin`.
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, origin: RenderOrigin) {
+        if std::mem::replace(&mut self.origin, origin).generation != origin.generation {
+            // Last frame's skinned vertices are relative to the old origin: no motion this frame.
+            for skinned in self.meshes.values_mut().filter_map(|slot| slot.skin.as_mut()) {
+                skinned.posed = false;
+            }
+        }
         let meshes = world.get_entity_handles::<Mesh>();
         let live: HashMap<EntityKey, (GeometryKey, Option<usize>)> =
             meshes.iter().map(|h| (h.id, (geometry_key(h.entity), skin_key(h.entity)))).collect();
@@ -394,7 +404,7 @@ impl GeometryArena {
             let mut bounds = Aabb::empty();
             for m in joints {
                 bounds = bounds.union(&skinned.bind_bounds.transformed(m));
-                matrices.push(m.into());
+                matrices.push(self.origin.matrix(m).into());
             }
             slot.draw.bounds = bounds;
             widest = widest.max(skinned.count);
@@ -446,8 +456,8 @@ impl GeometryArena {
         let mut models = vec![GpuModel::zeroed(); self.next_instance as usize];
         for handle in meshes {
             if let Some(slot) = self.meshes.get_mut(&handle.id) {
-                let mut model = gpu_model(handle.entity);
-                model.prev_model = slot.transform.into();
+                let mut model = gpu_model(handle.entity, self.origin);
+                model.prev_model = self.origin.matrix(slot.transform).into();
                 model.motion[0] = slot.skin.as_ref().map_or(0, |s| s.previous.offset as i32 - s.output.offset as i32);
                 slot.transform = handle.entity.transform;
                 models[slot.draw.instance as usize] = model;
@@ -604,8 +614,8 @@ impl GeometryArena {
     }
 }
 
-fn gpu_model(mesh: &Mesh) -> GpuModel {
-    let transform = mesh.transform;
+fn gpu_model(mesh: &Mesh, origin: RenderOrigin) -> GpuModel {
+    let transform = origin.matrix(mesh.transform);
     let m = &mesh.material;
     let [er, eg, eb] = m.emissive.map(|c| c * m.emissive_strength);
     let [ar, ag, ab] = m.attenuation_color;

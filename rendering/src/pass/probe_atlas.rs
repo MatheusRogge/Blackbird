@@ -254,7 +254,9 @@ impl Pass for ProbeAtlasPass {
                 }
             })
         };
-        let grid_origin: [f32; 3] = std::array::from_fn(|i| anchor[i] + cell_origin[i] as f32 * probe_spacing);
+        // Origin-relative for the GPU; `cell_origin` stays in world cells, which pick atlas slots.
+        let grid_origin: [f32; 3] =
+            std::array::from_fn(|i| anchor[i] + cell_origin[i] as f32 * probe_spacing - ctx.origin.offset[i]);
 
         let params = ProbeGridParams {
             grid_dim: cfg.grid_dim,
