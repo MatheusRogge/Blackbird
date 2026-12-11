@@ -2402,9 +2402,16 @@ fn light_shadow_tap(slot: u32, pos: vec3<f32>, L: vec3<f32>, filtered: bool) -> 
     return opaque * local_glass_tint(at.xy, clip.w - texel0 * f32(1u << u32(at.z)));
 }
 
+// The share of light that crosses the height fog over `dist` m from `pos_ws` along `L` (world,
+// unit): the fog's shadow on itself and on what floats in it.
+fn fog_shadow(pos_ws: vec3<f32>, L: vec3<f32>, dist: f32) -> f32 {
+    if camera.fog.x <= 0.0 { return 1.0; }
+    return exp(-height_fog_depth(camera.fog, pos_ws.y, L, dist));
+}
+
 // Illuminance from every light at a particle, each weighted by the phase function toward the
 // camera (`view_dir`, world). Same lights and falloffs as `direct_lighting`; shadows from
-// `light_shadow_tap`.
+// `light_shadow_tap` and the fog on the way (`fog_shadow`).
 fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
     let V_vs = normalize(view_dir * rot);
@@ -2421,7 +2428,7 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         let dist = length(to_light);
         if dist >= light.radius { continue; }
         let L = to_light / dist;
-        let vis = light_shadow_tap(light.shadow_slot, pos_ws, rot * L, false);
+        let vis = light_shadow_tap(light.shadow_slot, pos_ws, rot * L, false) * fog_shadow(pos_ws, rot * L, dist);
         let falloff = range_attenuation(max(dist, light.source_radius), light.radius);
         color += light.color * vis * (light.intensity * falloff * particle_phase(dot(-L, V_vs)));
     }
@@ -2435,7 +2442,7 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         let cd = dot(-L, normalize(light.direction_vs));
         let t = clamp((cd - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4), 0.0, 1.0);
         if t <= 0.0 { continue; }
-        let vis = light_shadow_tap(light.shadow_slot, pos_ws, rot * L, false);
+        let vis = light_shadow_tap(light.shadow_slot, pos_ws, rot * L, false) * fog_shadow(pos_ws, rot * L, dist);
         let falloff = range_attenuation(max(dist, light.source_radius), light.radius);
         color += light.color * vis * (light.intensity * t * t * falloff * particle_phase(dot(-L, V_vs)));
     }
@@ -2458,7 +2465,7 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         let area = 4.0 * half_r * half_u;
         let facing = area_facing(light, -L, normalize(cross(r_dir, u_dir)));
         if facing <= 0.0 { continue; }
-        let vis = light_shadow_tap(light.shadow_slot, pos_ws, rot * L, false);
+        let vis = light_shadow_tap(light.shadow_slot, pos_ws, rot * L, false) * fog_shadow(pos_ws, rot * L, sqrt(dist2));
         color += light.color * vis * (light.intensity * facing * area / (dist2 + area)
             * area_range_fade(dist2, light.range) * particle_phase(dot(-L, V_vs)));
     }
@@ -2467,7 +2474,9 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         let sky = sky_lights[i];
         let L = normalize((camera.inv_view * vec4f(-sky.direction_vs, 0.0)).xyz);
         if L.y < 0.0 { continue; }
-        color += sky.color * particle_sky_shadow(pos_vs, depth_vs) * (sky.intensity * particle_phase(dot(-L, view_dir)));
+        // The whole layer above: 10 km stands in for infinity.
+        let vis = particle_sky_shadow(pos_vs, depth_vs) * fog_shadow(pos_ws, L, 1e4);
+        color += sky.color * vis * (sky.intensity * particle_phase(dot(-L, view_dir)));
     }
 
     return color;
