@@ -28,7 +28,8 @@ const LIGHT_WORKGROUP_SIZE: u32 = 64;
 /// its own target, lights every live particle once at its centre (`cs_particle_light`, with the
 /// same bindings as `lighting`, into a radiance per draw-list entry), then draws them (an indirect
 /// draw over `particle_sim`'s draw list, so expired slots cost nothing) as additive camera-facing
-/// discs (`lighting.wgsl`'s `vs_particle` / `fs_particle`).
+/// discs (`lighting.wgsl`'s `vs_particle` / `fs_particle`). The light is dimmed by the fog volume's
+/// transmittance to the particle; the scene behind already holds the fog's own light.
 /// No depth attachment: the fragment shader fades particles out against the G-buffer depth itself
 /// (soft particles). Particles draw over glass. Skipped in G-buffer debug views.
 pub struct ParticlesPass {
@@ -40,7 +41,8 @@ pub struct ParticlesPass {
     light_buffer: Option<wgpu::Buffer>,
     /// Keyed by the depth view address.
     particle_bg: Option<(usize, wgpu::BindGroup)>,
-    light_bg: Option<wgpu::BindGroup>,
+    /// Keyed by the fog volume view address.
+    light_bg: Option<(usize, wgpu::BindGroup)>,
     bindings: LightingBindings,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
     slots_in_use: Arc<AtomicU32>,
@@ -51,6 +53,7 @@ pub struct ParticlesPass {
     params_id: ResourceId,
     state_id: ResourceId,
     draw_list_id: ResourceId,
+    fog_volume_id: ResourceId,
     debug_flags_id: ResourceId,
     output_id: ResourceId,
 }
@@ -69,6 +72,7 @@ impl ParticlesPass {
         probe_atlas: &ProbeAtlasOutputs,
         camera_buffer_id: ResourceId,
         reflection: &ReflectionProbeOutputs,
+        fog_volume_id: ResourceId,
         lighting_shader: ShaderAsset,
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, ResourceId) {
@@ -104,6 +108,7 @@ impl ParticlesPass {
             params_id: particles.params_id,
             state_id: particles.state_id,
             draw_list_id: particles.draw_list_id,
+            fog_volume_id,
             debug_flags_id: lighting.debug_flags_id,
             output_id,
         };
@@ -207,6 +212,16 @@ impl ParticlesPass {
                 storage(14, compute, true),
                 storage(30, compute, true),
                 storage(31, compute, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 45,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
             ],
         });
         let [cluster, shadow, probe, debug_flags] = self.bindings.layouts(device);
@@ -253,6 +268,7 @@ impl PassDesc for ParticlesPass {
             self.params_id,
             self.state_id,
             self.draw_list_id,
+            self.fog_volume_id,
             self.debug_flags_id,
         ];
         reads.extend(self.bindings.reads());
@@ -315,6 +331,7 @@ impl Pass for ParticlesPass {
         ) else {
             return;
         };
+        let Some(&fog_volume) = ctx.views.get(&self.fog_volume_id) else { return };
 
         let light_buffer = self.light_buffer.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -341,8 +358,9 @@ impl Pass for ParticlesPass {
             });
             self.particle_bg = Some((depth_key, bind_group));
         }
-        let light_bg = self.light_bg.get_or_insert_with(|| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let fog_key = fog_volume as *const wgpu::TextureView as usize;
+        if self.light_bg.as_ref().is_none_or(|(key, _)| *key != fog_key) {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("particle_light_bg"),
                 layout: light_layout,
                 entries: &[
@@ -351,9 +369,12 @@ impl Pass for ParticlesPass {
                     wgpu::BindGroupEntry { binding: 14, resource: draw_list.binding() },
                     wgpu::BindGroupEntry { binding: 30, resource: state.binding() },
                     wgpu::BindGroupEntry { binding: 31, resource: light_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 45, resource: wgpu::BindingResource::TextureView(fog_volume) },
                 ],
-            })
-        });
+            });
+            self.light_bg = Some((fog_key, bind_group));
+        }
+        let Some((_, light_bg)) = &self.light_bg else { return };
         let Some((_, particle_bg)) = &self.particle_bg else { return };
         let Some(lighting_bgs) = self.bindings.bind_groups(device, ctx) else { return };
 
@@ -363,7 +384,7 @@ impl Pass for ParticlesPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(light_pipeline);
-            pass.set_bind_group(0, &*light_bg, &[]);
+            pass.set_bind_group(0, light_bg, &[]);
             for (i, bind_group) in lighting_bgs.iter().enumerate() {
                 pass.set_bind_group(i as u32 + 1, *bind_group, &[]);
             }

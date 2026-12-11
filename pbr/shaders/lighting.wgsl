@@ -1816,8 +1816,9 @@ fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
 // The deferred `lit` and `specular_weight` targets, for `glass_ssr` hits.
 @group(0) @binding(20) var t_scene_lit: texture_2d<f32>;
 @group(0) @binding(21) var t_scene_specular_weight: texture_2d<f32>;
-// The froxel fog volume (rendering::pass::fog_volume), for the fog in front of each surface.
-@group(0) @binding(45) var t_glass_fog: texture_3d<f32>;
+// The froxel fog volume (rendering::pass::fog_volume), for the fog in front of each surface (glass;
+// particles in `cs_particle_light`).
+@group(0) @binding(45) var t_fog_volume: texture_3d<f32>;
 
 @group(5) @binding(0) var m_albedo: texture_2d<f32>;
 @group(5) @binding(1) var m_normal: texture_2d<f32>;
@@ -2114,7 +2115,7 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
     if camera.fog.x > 0.0 {
         let to_surface = pos_ws - camera.inv_view[3].xyz;
         let uv = in.pos.xy / vec2f(textureDimensions(t_behind));
-        let fog = height_fog(t_glass_fog, s_linear, camera.fog, camera.fog_color.rgb, camera.inv_view[3].y, uv, normalize(to_surface), length(to_surface));
+        let fog = height_fog(t_fog_volume, s_linear, camera.fog, camera.fog_color.rgb, camera.inv_view[3].y, uv, normalize(to_surface), length(to_surface));
         surface = surface * fog.a + fog.rgb * cp.exposure * max(coverage - passed, vec3f(0.0));
     }
     return vec4f(surface + behind * passed, coverage);
@@ -2480,10 +2481,6 @@ fn cs_particle_light(@builtin(global_invocation_id) id: vec3<u32>) {
     if i >= particle_state[1] { return; }
     let p = particle_slots[particle_draw_list[i]];
     let e = particle_params.emitters[particle_emitter(particle_draw_list[i])];
-    if (e.info.y & PARTICLE_FLAG_UNLIT) != 0u {
-        particle_light_out[i] = vec4f(e.color.rgb, 0.0);
-        return;
-    }
 
     let clip = camera.view_proj * vec4f(p.pos, 1.0);
     let screen = particle_params.screen.xy;
@@ -2492,9 +2489,22 @@ fn cs_particle_light(@builtin(global_invocation_id) id: vec3<u32>) {
         particle_light_out[i] = vec4f(0.0);
         return;
     }
-    let pixel = clamp((clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * screen, vec2f(0.0), screen - 1.0);
+    let uv = saturate(clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5);
+    let pixel = min(uv * screen, screen - 1.0);
 
     let cam_pos = camera.inv_view[3].xyz;
+    // Additive over a scene already fogged: the particle's own light only loses what the fog in
+    // front of it absorbs.
+    var through = 1.0;
+    if camera.fog.x > 0.0 {
+        let to_particle = p.pos - cam_pos;
+        through = height_fog(t_fog_volume, probe_sampler, camera.fog, camera.fog_color.rgb, cam_pos.y, uv, normalize(to_particle), length(to_particle)).a;
+    }
+    if (e.info.y & PARTICLE_FLAG_UNLIT) != 0u {
+        particle_light_out[i] = vec4f(e.color.rgb * through, 0.0);
+        return;
+    }
+
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
     let pos_vs = (p.pos - cam_pos) * rot;
     let view_dir = normalize(cam_pos - p.pos);
@@ -2507,7 +2517,7 @@ fn cs_particle_light(@builtin(global_invocation_id) id: vec3<u32>) {
         light += 0.5 * (sample_probe_irradiance(p.pos, view_dir, view_dir, view_dir)
             + sample_probe_irradiance(p.pos, -view_dir, -view_dir, view_dir));
     }
-    particle_light_out[i] = vec4f(e.color.rgb * light, 0.0);
+    particle_light_out[i] = vec4f(e.color.rgb * light * through, 0.0);
 }
 
 // ---------------------------------------------------------------------------------------------

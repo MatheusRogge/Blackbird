@@ -306,6 +306,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &probe_atlas_outputs,
             camera_buffer_id,
             &reflection_outputs,
+            fog_volume_id,
             lighting,
             Arc::clone(&debug_flags),
         );
