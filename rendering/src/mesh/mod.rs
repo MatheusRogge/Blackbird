@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use engine_core::entity::Entity;
 
-pub use ultraviolet::{Mat4, Vec3};
+pub use ultraviolet::{DMat4, Mat4, Vec3};
 
 use crate::texture::TextureAsset;
 
@@ -171,9 +171,9 @@ pub struct Mesh {
     pub alpha_mode: AlphaMode,
     /// Rendered without back-face culling, with normals flipped on back faces.
     pub double_sided: bool,
-    /// Local-to-world transform, read every frame. Vertices stay in local space. Identity for a
-    /// skinned mesh, whose joint matrices place it.
-    pub transform: Mat4,
+    /// Local-to-world transform, read every frame, in f64 so it stays precise far from the world's
+    /// origin. Vertices stay in local space. Identity for a skinned mesh, whose joint matrices place it.
+    pub transform: DMat4,
     pub skin: Option<Skin>,
 }
 
@@ -193,7 +193,7 @@ pub struct Skin {
     /// One per vertex, shared like `Mesh::vertices`.
     pub weights: Arc<[SkinWeights]>,
     /// Each joint's world matrix times its inverse bind matrix, set by whatever animates it.
-    pub joint_matrices: Vec<Mat4>,
+    pub joint_matrices: Vec<DMat4>,
 }
 
 impl Default for Mesh {
@@ -210,7 +210,7 @@ impl Default for Mesh {
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
-            transform: Mat4::identity(),
+            transform: DMat4::identity(),
             skin: None,
         }
     }
@@ -235,7 +235,7 @@ impl Mesh {
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
-            transform: Mat4::identity(),
+            transform: DMat4::identity(),
             skin: None,
         }
     }
@@ -284,7 +284,7 @@ impl Mesh {
         self.alpha_cutoff().is_some() || self.double_sided
     }
 
-    pub fn with_transform(mut self, transform: Mat4) -> Self {
+    pub fn with_transform(mut self, transform: DMat4) -> Self {
         self.transform = transform;
         self
     }

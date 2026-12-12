@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use engine::EntityKey;
 use engine::rendering::camera::Camera;
+use engine::rendering::origin::{dvec3, vec3};
 use engine_core::input::{InputBuffer, InputEvent, Key, MouseButton};
 use engine_core::world::World;
 use ultraviolet::Vec3;
@@ -168,12 +169,13 @@ impl EditorCameraController {
     }
 
     fn apply(&self, camera: &mut Camera, settings: &CameraSettings, cursor: (f32, f32), scroll: f32, delta: f32) {
-        let offset = camera.target - camera.eye;
+        let offset = vec3(camera.target - camera.eye);
         let mut distance = offset.mag().max(MIN_PIVOT_DISTANCE);
         let forward = offset.normalized();
         let mut yaw = f32::atan2(forward.x, -forward.z);
         let mut pitch = forward.y.clamp(-1.0, 1.0).asin().clamp(-MAX_PITCH, MAX_PITCH);
-        let mut eye = camera.eye;
+        // Relative to where the camera was, so the math stays f32 however far it is.
+        let mut eye = Vec3::zero();
 
         match self.drag {
             Some(Drag::Look) | Some(Drag::Orbit) if cursor != (0.0, 0.0) => {
@@ -215,8 +217,8 @@ impl EditorCameraController {
             eye += movement.normalized() * speed * delta;
         }
 
-        camera.eye = eye;
-        camera.target = eye + forward * distance;
+        camera.eye += dvec3(eye);
+        camera.target = camera.eye + dvec3(forward * distance);
         camera.up = Vec3::unit_y();
     }
 }

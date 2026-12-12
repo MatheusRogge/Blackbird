@@ -56,7 +56,8 @@ use engine::rendering::mesh::Mesh;
 use engine::rendering::particles::ParticleEmitter;
 use engine::world::World;
 use engine::{Entity, EntityKey};
-use ultraviolet::Vec3;
+use engine::rendering::origin::{dmat4, dvec3, vec3};
+use ultraviolet::{DVec3, Vec3};
 
 /// Simulated time per rendered frame (particles), so a capture is the same on any machine.
 const CAPTURE_FRAME_TIME: f32 = 1.0 / 60.0;
@@ -67,8 +68,8 @@ struct Options {
     out: PathBuf,
     size: (u32, u32),
     frames: u32,
-    eye: Option<Vec3>,
-    target: Option<Vec3>,
+    eye: Option<DVec3>,
+    target: Option<DVec3>,
     exposure: Option<f32>,
     auto_exposure: bool,
     depth_of_field: Option<DepthOfField>,
@@ -77,7 +78,7 @@ struct Options {
     points: Vec<(Vec3, f32, f32)>,
     stats: bool,
     flags: RenderDebugFlags,
-    step: Vec3,
+    step: DVec3,
     turn: f32,
     move_frames: u32,
     hold: u32,
@@ -85,10 +86,10 @@ struct Options {
     animate: bool,
 }
 
-fn parse_vec3(s: &str) -> Result<Vec3> {
-    let v: Vec<f32> = s.split(',').map(str::parse).collect::<Result<_, _>>().context("expected x,y,z")?;
+fn parse_vec3(s: &str) -> Result<DVec3> {
+    let v: Vec<f64> = s.split(',').map(str::parse).collect::<Result<_, _>>().context("expected x,y,z")?;
     let [x, y, z] = v[..] else { bail!("expected x,y,z, got {s}") };
-    Ok(Vec3::new(x, y, z))
+    Ok(DVec3::new(x, y, z))
 }
 
 fn parse_args() -> Result<Options> {
@@ -113,7 +114,7 @@ fn parse_args() -> Result<Options> {
         points: Vec::new(),
         stats: false,
         flags: RenderDebugFlags::default(),
-        step: Vec3::zero(),
+        step: DVec3::zero(),
         turn: 0.0,
         move_frames: 0,
         hold: 0,
@@ -163,7 +164,7 @@ fn parse_args() -> Result<Options> {
                     bail!("--point x,y,z,intensity[,source_radius]");
                 };
                 let source_radius = rest.first().map_or(Ok(0.0), |r| r.parse())?;
-                options.points.push((parse_vec3(&format!("{x},{y},{z}"))?, intensity.parse()?, source_radius));
+                options.points.push((vec3(parse_vec3(&format!("{x},{y},{z}"))?), intensity.parse()?, source_radius));
             }
             "--quality" => {
                 let name = value()?;
@@ -254,13 +255,13 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
     for object in objects {
         match &object.kind {
             ObjectKind::Shape { shape, material } => {
-                world.add_entity(shape.mesh(material).with_transform(object.matrix()));
+                world.add_entity(shape.mesh(material).with_transform(dmat4(object.matrix())));
             }
             ObjectKind::Model { uri } => {
                 let uri = engine::gltf::external_uri(uri).map_or_else(|| uri.clone(), |u| u.into_owned());
                 let path = engine::assets::path::resolve_relative(Path::new(&options.scene), &uri);
                 let model: Arc<GLTFAsset> = assets.load_asset(path.to_string_lossy().replace('\\', "/"))?;
-                let mut placed = GltfScene::new(model).with_root(object.matrix());
+                let mut placed = GltfScene::new(model).with_root(dmat4(object.matrix()));
                 while placed.load_batch(world, 1000) {}
                 for &key in placed.node_cameras().values() {
                     world.remove_entity(key);
@@ -275,12 +276,12 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
         for key in cameras {
             world.remove_entity(key);
         }
-        let eye = Vec3::from(start.translation) + Vec3::unit_y() * PLAYER_EYE_HEIGHT;
-        let forward = start.matrix().transform_vec3(-Vec3::unit_z());
+        let eye = dvec3(Vec3::from(start.translation) + Vec3::unit_y() * PLAYER_EYE_HEIGHT);
+        let forward = dvec3(start.matrix().transform_vec3(-Vec3::unit_z()));
         world.add_entity(Camera {
             up: Vec3::unit_y(),
             eye,
-            target: eye + Vec3::new(forward.x, 0.0, forward.z),
+            target: eye + DVec3::new(forward.x, 0.0, forward.z),
             aspect: None,
             fovy: 60.0_f32.to_radians(),
             near: 0.01,
@@ -297,8 +298,8 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
     if world.get_entities::<Camera>().is_empty() {
         world.add_entity(Camera {
             up: Vec3::unit_y(),
-            eye: Vec3::new(0.0, 2.0, 8.0),
-            target: Vec3::zero(),
+            eye: DVec3::new(0.0, 2.0, 8.0),
+            target: DVec3::zero(),
             aspect: None,
             fovy: 45.0_f32.to_radians(),
             near: 0.01,
@@ -349,13 +350,13 @@ fn clear_scene(world: &mut World) {
     remove::<ParticleEmitter>(world);
 }
 
-fn move_camera(world: &mut World, step: Vec3, turn: f32) {
+fn move_camera(world: &mut World, step: DVec3, turn: f32) {
     let Some(camera) = engine::rendering::camera::active_key(world).and_then(|key| world.get_entity_mut::<Camera>(key)) else {
         return;
     };
     let forward = camera.target - camera.eye;
-    let (sin, cos) = turn.sin_cos();
-    let forward = Vec3::new(forward.x * cos + forward.z * sin, forward.y, forward.z * cos - forward.x * sin);
+    let (sin, cos) = f64::from(turn).sin_cos();
+    let forward = DVec3::new(forward.x * cos + forward.z * sin, forward.y, forward.z * cos - forward.x * sin);
     camera.eye += step;
     camera.target = camera.eye + forward;
 }

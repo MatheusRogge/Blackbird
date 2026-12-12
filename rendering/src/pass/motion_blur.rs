@@ -303,8 +303,8 @@ mod tests {
     fn camera(shutter_speed: Option<f32>) -> Camera {
         Camera {
             up: ultraviolet::Vec3::unit_y(),
-            eye: ultraviolet::Vec3::zero(),
-            target: -ultraviolet::Vec3::unit_z(),
+            eye: ultraviolet::DVec3::zero(),
+            target: -ultraviolet::DVec3::unit_z(),
             fovy: 1.0,
             aspect: None,
             near: 0.1,

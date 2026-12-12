@@ -127,7 +127,7 @@ pub struct ParticleSimPass {
     /// Free-list lengths must be zeroed before the next prewarm.
     reset_free_lists: bool,
     /// The render origin live particles are relative to.
-    origin: ultraviolet::Vec3,
+    origin: ultraviolet::DVec3,
 
     particles_id: ResourceId,
     params_id: ResourceId,
@@ -180,7 +180,7 @@ impl ParticleSimPass {
             states: Vec::new(),
             warned_full: false,
             reset_free_lists: true,
-            origin: ultraviolet::Vec3::zero(),
+            origin: ultraviolet::DVec3::zero(),
             particles_id,
             params_id,
             state_id,
@@ -282,7 +282,7 @@ impl ParticleSimPass {
 
 /// The emitter's GPU parameters for this frame, with `spawn_start` as its first spawn thread and
 /// `eye` the camera position a `follow_camera` emitter moves with.
-fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start: u32, eye: ultraviolet::Vec3, origin: RenderOrigin) -> GpuEmitter {
+fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start: u32, eye: ultraviolet::DVec3, origin: RenderOrigin) -> GpuEmitter {
     let step = (emitter.time - state.last_time).clamp(0.0, MAX_STEP);
     state.last_time = emitter.time;
     let bursts = emitter.bursts.saturating_sub(state.bursts_seen);
@@ -311,10 +311,11 @@ fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start:
         ParticleRender::Streak => RENDER_STREAK,
         ParticleRender::Splash => RENDER_SPLASH,
     };
+    let local = crate::origin::dmat4(emitter.transform);
     let transform = origin.matrix(if emitter.follow_camera {
-        ultraviolet::Mat4::from_translation(ultraviolet::Vec3::new(eye.x, 0.0, eye.z)) * emitter.transform
+        ultraviolet::DMat4::from_translation(ultraviolet::DVec3::new(eye.x, 0.0, eye.z)) * local
     } else {
-        emitter.transform
+        local
     });
     if emitter.light_only {
         flags |= FLAG_LIGHT_ONLY;
@@ -403,7 +404,7 @@ impl Pass for ParticleSimPass {
 
         let mut params = ParticleParams::zeroed();
         let mut spawns = 0;
-        let eye = crate::camera::active(world).map_or(ultraviolet::Vec3::zero(), |c| c.eye);
+        let eye = crate::camera::active(world).map_or(ultraviolet::DVec3::zero(), |c| c.eye);
         for (gpu, state) in params.emitters.iter_mut().zip(&mut self.states) {
             let Some(emitter) = world.get_entity::<ParticleEmitter>(state.key) else { continue };
             *gpu = gpu_emitter(emitter, state, spawns, eye, ctx.origin);
@@ -415,7 +416,7 @@ impl Pass for ParticleSimPass {
         params.counts = [self.states.len() as u32, total, spawns, 0];
         params.screen = [w as f32, h as f32, 1.0 / (fovy * 0.5).tan(), 0.0];
         let shift = ctx.origin.offset - std::mem::replace(&mut self.origin, ctx.origin.offset);
-        params.shift = [shift.x, shift.y, shift.z, 0.0];
+        params.shift = [shift.x as f32, shift.y as f32, shift.z as f32, 0.0];
         params_buf.write(queue, bytemuck::bytes_of(&params));
         self.slots_in_use.store(total, Ordering::Relaxed);
         if total == 0 {
@@ -483,7 +484,7 @@ mod tests {
     }
 
     fn spawns(emitter: &ParticleEmitter, state: &mut EmitterState) -> u32 {
-        gpu_emitter(emitter, state, 0, ultraviolet::Vec3::zero(), RenderOrigin::default()).slots[3]
+        gpu_emitter(emitter, state, 0, ultraviolet::DVec3::zero(), RenderOrigin::default()).slots[3]
     }
 
     #[test]
@@ -514,7 +515,7 @@ mod tests {
     fn prewarm_spawns_nothing_and_a_stall_is_clamped() {
         let mut emitter = ParticleEmitter { spawn_rate: 100.0, count: 1000, ..Default::default() };
         let mut s = EmitterState { prewarm: true, ..state(1000) };
-        let first = gpu_emitter(&emitter, &mut s, 0, ultraviolet::Vec3::zero(), RenderOrigin::default());
+        let first = gpu_emitter(&emitter, &mut s, 0, ultraviolet::DVec3::zero(), RenderOrigin::default());
         assert_eq!(first.info[1] & FLAG_PREWARM, FLAG_PREWARM);
         assert_eq!(first.slots[3], 0);
         emitter.time = 10.0;

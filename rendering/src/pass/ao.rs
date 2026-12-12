@@ -402,7 +402,7 @@ impl Pass for AoPass {
             .filter(|h| draw_glass && h.entity.is_blended())
             .filter_map(|h| {
                 let draw = ctx.geometry.get(h.id)?;
-                (!draw.bounds.outside_clip(view_proj? * h.entity.transform)).then_some(draw)
+                (!draw.bounds.outside_clip(view_proj? * crate::origin::mat4(h.entity.transform))).then_some(draw)
             })
             .collect();
         let ao_pipeline = if glass.is_empty() { &pipelines.ao_no_glass } else { &pipelines.ao };

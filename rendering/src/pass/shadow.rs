@@ -309,7 +309,7 @@ pub struct ShadowPass {
     /// What each slot's pages are rendered for.
     rendered: [Option<ShadowCaster>; MAX_SHADOWED_LIGHTS],
     /// Every caster's transform and world bounds last frame, to find what moved.
-    last_casters: HashMap<EntityKey, (Mat4, Aabb)>,
+    last_casters: HashMap<EntityKey, (ultraviolet::DMat4, Aabb)>,
     /// When each moving caster last moved; one still for `SETTLE_FRAMES` leaves.
     last_moved: HashMap<EntityKey, u64>,
     /// Pages moving casters changed under while nobody was looking them up: redrawn once asked for.
@@ -466,7 +466,7 @@ impl ShadowPass {
         glass: &[Caster<'_>],
         pixel_per_depth: f32,
     ) {
-        let offset = ctx.origin.offset;
+        let offset = ctx.origin.offset_f32();
         let (Some(&vp_buf), Some(&params_buf), Some(&table_buf)) = (
             ctx.buffers.get(&self.local_vp_id),
             ctx.buffers.get(&self.local_params_id),
@@ -943,7 +943,7 @@ struct Caster<'d> {
     draw: &'d MeshDraw,
     /// The albedo texture (`albedo_key`) for masked meshes and glass, 0 for opaque ones.
     key: u64,
-    transform: Mat4,
+    transform: ultraviolet::DMat4,
 }
 
 impl<'d> Caster<'d> {
@@ -951,7 +951,7 @@ impl<'d> Caster<'d> {
         let draw = geometry.get(handle.id)?;
         Some(Self {
             id: handle.id,
-            bounds: draw.bounds.transformed(handle.entity.transform),
+            bounds: draw.bounds.transformed(crate::origin::mat4(handle.entity.transform)),
             draw,
             key: if textured { albedo_key(handle.entity) } else { 0 },
             transform: handle.entity.transform,
@@ -988,7 +988,7 @@ fn ortho_rh_wgpu(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> Mat4 {
 /// texel steps during camera translation. `depth_range` is the light-space
 /// near/far of the whole scene, so every caster lands in every cascade.
 /// `light_view` and the result take positions relative to `origin`.
-fn cascade_vp(camera: &Camera, origin: Vec3, aspect: f32, light_view: &Mat4, near_z: f32, far_z: f32, depth_range: (f32, f32)) -> Mat4 {
+fn cascade_vp(camera: &Camera, origin: ultraviolet::DVec3, aspect: f32, light_view: &Mat4, near_z: f32, far_z: f32, depth_range: (f32, f32)) -> Mat4 {
     let th = (camera.fovy * 0.5).tan();
     let nh = near_z * th;
     let nw = nh * aspect;
@@ -1400,8 +1400,8 @@ impl Pass for ShadowPass {
             Vec3::unit_y()
         };
         // Origin-relative, like everything given to the GPU.
-        let offset = ctx.origin.offset;
-        let eye = camera.eye - offset;
+        let offset = ctx.origin.offset_f32();
+        let eye = ctx.origin.point(camera.eye);
         let light_view = Mat4::look_at(eye - dir, eye, up);
 
         // Glass and other blended surfaces stay out of the depth maps; they tint the light that
@@ -1428,7 +1428,7 @@ impl Pass for ShadowPass {
         // Cascades only need to reach the farthest scene point, and their depth
         // range only needs to span the scene, so precision and bias follow the
         // scene's scale rather than the camera's far plane.
-        let view = camera.view_matrix_at(offset);
+        let view = camera.view_matrix_at(ctx.origin.offset);
         let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
         let mut shadow_far = 0f32;
         for corner in scene.corners().map(|c| c - offset) {
@@ -1505,7 +1505,7 @@ impl Pass for ShadowPass {
         else {
             return;
         };
-        let inv_cam_view = camera.view_matrix_at(offset).inversed();
+        let inv_cam_view = camera.view_matrix_at(ctx.origin.offset).inversed();
         let (w, h) = ctx.surface_size;
         let aspect = camera.aspect_or(w as f32 / h as f32);
 
@@ -1514,7 +1514,7 @@ impl Pass for ShadowPass {
         for i in 0..NUM_CASCADES {
             let near_z = if i == 0 { camera.near } else { splits[i - 1] };
             let far_z  = splits[i];
-            let light_vp = cascade_vp(camera, offset, aspect, &light_view, near_z, far_z, depth_range);
+            let light_vp = cascade_vp(camera, ctx.origin.offset, aspect, &light_view, near_z, far_z, depth_range);
             let world_vp = ctx.origin.world_view_proj(light_vp);
 
             let v2s = light_vp * inv_cam_view;

@@ -670,7 +670,7 @@ impl Pass for ReflectionProbePass {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
             (flags.reflection_probe && flags.reflections && flags.specular && flags.indirect, flags.to_gpu())
         };
-        let camera = crate::camera::active(world).map(|c| c.eye);
+        let camera = crate::camera::active(world).map(|c| crate::origin::vec3(c.eye));
         let (true, Some(eye)) = (enabled, camera) else {
             self.cycle_center = None;
             self.published = [None; 2];
@@ -695,7 +695,7 @@ impl Pass for ReflectionProbePass {
         let center = self.cycle_center.unwrap_or(eye);
 
         // The GPU's views are origin-relative; `center` and the culling below stay in world space.
-        let gpu_center = ctx.origin.point(center);
+        let gpu_center = ctx.origin.point(crate::origin::dvec3(center));
         let mut views = [CaptureView::zeroed(); 6];
         for (face, view) in views.iter_mut().enumerate() {
             let (forward, right, up) = FACES[face];
@@ -744,10 +744,10 @@ impl Pass for ReflectionProbePass {
             .iter()
             .filter_map(|handle| {
                 let draw = ctx.geometry.get(handle.id)?;
-                if draw.bounds.outside_clip(view_proj * handle.entity.transform) {
+                if draw.bounds.outside_clip(view_proj * crate::origin::mat4(handle.entity.transform)) {
                     return None;
                 }
-                let bounds = draw.bounds.transformed(handle.entity.transform);
+                let bounds = draw.bounds.transformed(crate::origin::mat4(handle.entity.transform));
                 let distance = ((bounds.min + bounds.max) * 0.5 - center).mag_sq();
                 Some(((handle.entity.is_masked(), material_key(handle.entity)), distance, draw))
             })
@@ -829,7 +829,7 @@ impl Pass for ReflectionProbePass {
             Some(older) if Some(older) != self.published[self.newest] => (self.fade_frames as f32 / 6.0).min(1.0),
             _ => 1.0,
         };
-        let centers = self.published.map(|c| c.map(|c| ctx.origin.point(c)).map_or([0.0; 4], |c| [c.x, c.y, c.z, 1.0]));
+        let centers = self.published.map(|c| c.map(|c| ctx.origin.point(crate::origin::dvec3(c))).map_or([0.0; 4], |c| [c.x, c.y, c.z, 1.0]));
         let params = ReflectionProbeParams {
             centers,
             max_lod: (PREFILTER_MIPS - 1) as f32,

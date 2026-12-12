@@ -16,7 +16,8 @@ use engine::rendering::mesh::Mesh;
 use engine::gltf::animation::ClipData;
 use engine::gltf::particles::ParticleData;
 use engine::rendering::particles::ParticleEmitter;
-use ultraviolet::{Mat4, Vec3};
+use engine::rendering::origin::{dmat4, dvec3};
+use ultraviolet::{DMat4, DVec3, Mat4, Vec3};
 
 use build_tool::{BuildKind, BuildOptions, BuildOutput};
 use project::Project;
@@ -76,7 +77,7 @@ impl ObjectSource {
 struct ObjectEntities {
     source: ObjectSource,
     /// Each mesh entity with its transform relative to the object.
-    meshes: Vec<(EntityKey, Mat4)>,
+    meshes: Vec<(EntityKey, DMat4)>,
     /// A model's particle emitters, each with its transform relative to the object.
     emitters: Vec<(EntityKey, Mat4)>,
     /// Streams a model's meshes in.
@@ -91,7 +92,7 @@ impl ObjectEntities {
     }
 
     fn despawn(&self, world: &mut engine::world::World) {
-        for &(key, _) in self.meshes.iter().chain(&self.emitters) {
+        for key in self.meshes.iter().map(|m| m.0).chain(self.emitters.iter().map(|e| e.0)) {
             world.remove_entity(key);
         }
     }
@@ -855,7 +856,7 @@ impl EditorPlugin {
             match &object.data.kind {
                 ObjectKind::Shape { shape, material } if entities.meshes.is_empty() => {
                     let key = world.add_entity(shape.mesh(material));
-                    entities.meshes.push((key, Mat4::identity()));
+                    entities.meshes.push((key, DMat4::identity()));
                 }
                 ObjectKind::Model { uri } => {
                     if entities.scene.is_none()
@@ -905,7 +906,7 @@ impl EditorPlugin {
             };
             for &(key, base) in &entities.meshes {
                 if let Some(mesh) = world.get_entity_mut::<Mesh>(key) {
-                    mesh.transform = matrix * base;
+                    mesh.transform = dmat4(matrix) * base;
                     if let Some(material) = material {
                         mesh.material = material;
                     }
@@ -954,8 +955,8 @@ impl EditorPlugin {
         let Some(cam) = world.get_entity_mut::<Camera>(cam_key) else { return };
         match preview {
             Some((node_world, edit)) => {
-                cam.eye = node_world.extract_translation();
-                cam.target = cam.eye + node_world.transform_vec3(-Vec3::unit_z()).normalized();
+                cam.eye = dvec3(node_world.extract_translation());
+                cam.target = cam.eye + dvec3(node_world.transform_vec3(-Vec3::unit_z()).normalized());
                 cam.up = node_world.transform_vec3(Vec3::unit_y()).normalized();
                 cam.fovy = edit.fov_y_deg.to_radians();
                 cam.near = edit.near;
@@ -1131,7 +1132,8 @@ impl EditorPlugin {
         for (node, keys) in scene.node_entities() {
             for &key in keys {
                 if let Some(mesh) = world.get_entity_mut::<Mesh>(key) {
-                    mesh.transform = worlds[node];
+                    // shortcut: the editor composes node worlds in f32, so edited scenes far from the world's origin lose precision; compose in f64 when that matters.
+                    mesh.transform = dmat4(worlds[node]);
                 }
             }
         }
@@ -1362,12 +1364,12 @@ impl EditorPlugin {
         self.unsaved_since = None;
     }
 
-    fn editor_camera_pose(&self, engine: &mut Engine) -> Option<(Vec3, Vec3)> {
+    fn editor_camera_pose(&self, engine: &mut Engine) -> Option<(DVec3, DVec3)> {
         let key = self.state.lock().expect("editor state mutex poisoned").editor_camera_key?;
         engine.world().get_entity::<Camera>(key).map(|cam| (cam.eye, cam.target))
     }
 
-    fn restore_editor_camera_pose(&self, engine: &mut Engine, pose: Option<(Vec3, Vec3)>) {
+    fn restore_editor_camera_pose(&self, engine: &mut Engine, pose: Option<(DVec3, DVec3)>) {
         let Some((eye, target)) = pose else { return };
         let Some(key) = self.state.lock().expect("editor state mutex poisoned").editor_camera_key else { return };
         if let Some(cam) = engine.world().get_entity_mut::<Camera>(key) {

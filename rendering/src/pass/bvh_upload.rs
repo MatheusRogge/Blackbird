@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use bytemuck::bytes_of;
 use engine_core::world::World;
-use ultraviolet::{Mat4, Vec3, Vec4};
+use ultraviolet::{DMat4, DVec4, Mat4, Vec3};
 
 use engine_core::entity::EntityKey;
 
@@ -90,7 +90,7 @@ struct Own {
 struct Pose {
     /// The BLAS's id on the `bvh_skin` thread, new for every build.
     id: u64,
-    joints: Vec<Mat4>,
+    joints: Vec<DMat4>,
     refit_frame: u64,
     /// A refit was sent to the `bvh_skin` thread and hasn't come back.
     in_flight: bool,
@@ -102,7 +102,7 @@ enum SkinJob {
     /// A new BLAS: its tree and each triangle's vertex indices, in BLAS order.
     Register { id: u64, corners: Vec<[u32; 3]>, nodes: Vec<BvhNode> },
     Forget(u64),
-    Pose { id: u64, key: EntityKey, vertices: Arc<[Vertex]>, weights: Arc<[SkinWeights]>, joints: Vec<Mat4> },
+    Pose { id: u64, key: EntityKey, vertices: Arc<[Vertex]>, weights: Arc<[SkinWeights]>, joints: Vec<DMat4> },
 }
 
 /// A BLAS refit to `joints`: each triangle's corners in BLAS order, and its nodes.
@@ -111,11 +111,11 @@ struct SkinResult {
     key: EntityKey,
     corners: Vec<[[f32; 3]; 3]>,
     nodes: Vec<BvhNode>,
-    joints: Vec<Mat4>,
+    joints: Vec<DMat4>,
 }
 
 struct Tracked {
-    transform: Mat4,
+    transform: DMat4,
     geometry: Geometry,
     still_frames: u32,
     emissive: u32,
@@ -126,7 +126,7 @@ struct Tracked {
 
 /// A mesh in the static BLAS, as it was built.
 struct StaticMember {
-    transform: Mat4,
+    transform: DMat4,
     geometry: Geometry,
     emissive: u32,
     /// Its triangles' indices in the static BLAS.
@@ -419,11 +419,11 @@ impl Pass for BvhUploadPass {
         // Origin-relative, like the rest of the GPU's world: the static BLAS (built in world space)
         // moves with the origin through its instance, so it isn't rebuilt when the origin moves.
         let instance =
-            |blas: &Blas, transform: Mat4| blas.root().map(|root| Instance { root, bounds: blas.bounds, transform: ctx.origin.matrix(transform) });
+            |blas: &Blas, transform: DMat4| blas.root().map(|root| Instance { root, bounds: blas.bounds, transform: ctx.origin.matrix(transform) });
         let mut instances: Vec<Instance> = self
             .static_blas
             .iter()
-            .filter_map(|s| instance(&s.blas, Mat4::identity()))
+            .filter_map(|s| instance(&s.blas, DMat4::identity()))
             .chain(self.tracked.values().filter_map(|t| t.own.as_ref().and_then(|o| instance(&o.blas, t.transform))))
             .collect();
         if instances.len() as u64 > MAX_BVH_INSTANCES {
@@ -737,7 +737,7 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
     let verts = &mesh.vertices;
     let position = |i: usize| -> [f32; 3] {
         match space {
-            Space::World => mesh.transform.transform_point3(Vec3::from(verts[i].position)).into(),
+            Space::World => crate::origin::vec3(mesh.transform.transform_point3(crate::origin::dvec3(Vec3::from(verts[i].position)))).into(),
             Space::Local => verts[i].position,
             Space::Posed(positions) => positions[i],
         }
@@ -778,18 +778,18 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
 /// `vertices` as `skinning.wgsl` poses them with `skin` (weights, joint matrices): each blended
 /// from its joints' matrices by its weights (a joint the skin doesn't supply stays at its bind
 /// pose). A skin without a weight per vertex isn't applied, as in the geometry arena.
-fn skinned_positions(vertices: &[Vertex], skin: Option<(&[SkinWeights], &[Mat4])>) -> Vec<[f32; 3]> {
+fn skinned_positions(vertices: &[Vertex], skin: Option<(&[SkinWeights], &[DMat4])>) -> Vec<[f32; 3]> {
     let Some((weights, joints)) = skin.filter(|(w, _)| w.len() == vertices.len()) else {
         return vertices.iter().map(|v| v.position).collect();
     };
-    let joint = |j: u32| joints.get(j as usize).copied().unwrap_or_else(Mat4::identity);
+    let joint = |j: u32| joints.get(j as usize).copied().unwrap_or_else(DMat4::identity);
     vertices
         .iter()
         .zip(weights.iter())
         .map(|(v, w)| {
-            let p = Vec4::new(v.position[0], v.position[1], v.position[2], 1.0);
-            let blended = (0..4).filter(|&k| w.weights[k] != 0.0).fold(Vec4::zero(), |sum, k| sum + joint(w.joints[k]) * p * w.weights[k]);
-            blended.truncated().into()
+            let p = DVec4::new(v.position[0] as f64, v.position[1] as f64, v.position[2] as f64, 1.0);
+            let blended = (0..4).filter(|&k| w.weights[k] != 0.0).fold(DVec4::zero(), |sum, k| sum + joint(w.joints[k]) * p * w.weights[k] as f64);
+            crate::origin::vec3(blended.truncated()).into()
         })
         .collect()
 }
@@ -824,7 +824,7 @@ mod tests {
             vertices: Arc::new([vertex(1.0), vertex(2.0)]),
             skin: Some(Skin {
                 weights: Arc::new(weights),
-                joint_matrices: vec![Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)), Mat4::from_translation(Vec3::new(0.0, 0.0, 4.0))],
+                joint_matrices: vec![DMat4::from_translation(ultraviolet::DVec3::new(0.0, 2.0, 0.0)), DMat4::from_translation(ultraviolet::DVec3::new(0.0, 0.0, 4.0))],
             }),
             ..Mesh::default()
         };

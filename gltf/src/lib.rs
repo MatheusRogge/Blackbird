@@ -15,7 +15,8 @@ use rayon::prelude::*;
 use rendering::{
     TextureAsset,
     camera::Camera,
-    mesh::{AlphaMode, Mat4, MaterialFactors, Mesh, Skin, SkinWeights, Vertex},
+    mesh::{AlphaMode, DMat4, Mat4, MaterialFactors, Mesh, Skin, SkinWeights, Vertex},
+    origin::{dmat4, dvec3, mat4},
 };
 use std::{
     borrow::Cow,
@@ -375,10 +376,11 @@ pub fn local_matrix(node: &gltf::Node<'_>) -> Mat4 {
 }
 
 /// Calls `f` with every node of the default scene (or of all root nodes if there is none)
-/// and its world matrix, in depth-first order.
-fn visit_scene<'a>(document: &'a gltf::Document, mut f: impl FnMut(gltf::Node<'a>, Mat4)) {
-    fn visit<'a>(node: gltf::Node<'a>, parent: Mat4, f: &mut impl FnMut(gltf::Node<'a>, Mat4)) {
-        let world = parent * local_matrix(&node);
+/// and its world matrix (composed in f64, so nodes far from the world's origin stay precise), in
+/// depth-first order.
+fn visit_scene<'a>(document: &'a gltf::Document, mut f: impl FnMut(gltf::Node<'a>, DMat4)) {
+    fn visit<'a>(node: gltf::Node<'a>, parent: DMat4, f: &mut impl FnMut(gltf::Node<'a>, DMat4)) {
+        let world = parent * dmat4(local_matrix(&node));
         f(node.clone(), world);
         for child in node.children() {
             visit(child, world, f);
@@ -397,7 +399,7 @@ fn visit_scene<'a>(document: &'a gltf::Document, mut f: impl FnMut(gltf::Node<'a
     };
 
     for root in roots {
-        visit(root, Mat4::identity(), &mut f);
+        visit(root, DMat4::identity(), &mut f);
     }
 }
 
@@ -419,12 +421,12 @@ impl SkinData {
 
     /// Each joint's world matrix (by node, identity for a node it can't place) times its inverse
     /// bind matrix: the matrices `Skin::joint_matrices` holds.
-    pub(crate) fn joint_matrices(&self, world: impl Fn(usize) -> Option<Mat4>) -> Vec<Mat4> {
-        self.joints.iter().zip(&self.inverse_binds).map(|(&j, &ib)| world(j).unwrap_or_else(Mat4::identity) * ib).collect()
+    pub(crate) fn joint_matrices(&self, world: impl Fn(usize) -> Option<DMat4>) -> Vec<DMat4> {
+        self.joints.iter().zip(&self.inverse_binds).map(|(&j, &ib)| world(j).unwrap_or_else(DMat4::identity) * dmat4(ib)).collect()
     }
 }
 
-fn mesh_nodes(document: &gltf::Document) -> Vec<(usize, Mat4)> {
+fn mesh_nodes(document: &gltf::Document) -> Vec<(usize, DMat4)> {
     let mut out = Vec::new();
     visit_scene(document, |node, world| {
         if node.mesh().is_some() {
@@ -437,8 +439,8 @@ fn mesh_nodes(document: &gltf::Document) -> Vec<(usize, Mat4)> {
 pub struct GltfScene {
     asset: Arc<GLTFAsset>,
     /// Applied on top of every node's world transform (`with_root`).
-    root: Mat4,
-    pending: Vec<(usize, Mat4)>,
+    root: DMat4,
+    pending: Vec<(usize, DMat4)>,
     next_node: usize,
     cameras_loaded: bool,
     textures: TextureCache,
@@ -464,7 +466,7 @@ pub struct GltfScene {
     /// Skinned mesh entities and their skin's index.
     skinned: Vec<(EntityKey, usize)>,
     /// Every node's world matrix in the glTF's rest pose, to place skins while loading.
-    rest_worlds: HashMap<usize, Mat4>,
+    rest_worlds: HashMap<usize, DMat4>,
 }
 
 impl GltfScene {
@@ -487,7 +489,7 @@ impl GltfScene {
                 });
                 worlds
             },
-            root: Mat4::identity(),
+            root: DMat4::identity(),
             asset,
             next_node: 0,
             cameras_loaded: false,
@@ -500,7 +502,7 @@ impl GltfScene {
     }
 
     /// Places the whole scene under `root`, e.g. a model placed by a scene object.
-    pub fn with_root(mut self, root: Mat4) -> Self {
+    pub fn with_root(mut self, root: DMat4) -> Self {
         self.root = root;
         self
     }
@@ -597,26 +599,27 @@ impl GltfScene {
     }
 }
 
-fn load_emitters(document: &gltf::Document, root: Mat4, world: &mut World) -> HashMap<usize, EntityKey> {
+fn load_emitters(document: &gltf::Document, root: DMat4, world: &mut World) -> HashMap<usize, EntityKey> {
     let mut emitters = HashMap::new();
     visit_scene(document, |node, transform| {
         let Some(data) = particles::ParticleData::read(&node) else { return };
         let seed = node.index() as u32;
-        emitters.insert(node.index(), world.add_entity(data.emitter(root * transform, seed)));
+        emitters.insert(node.index(), world.add_entity(data.emitter(mat4(root * transform), seed)));
     });
     emitters
 }
 
 /// Each perspective camera node becomes a `Camera` looking down the node's −Z. Exposure is
 /// 1 unless the camera has physical settings.
-fn load_cameras(document: &gltf::Document, root: Mat4, world: &mut World) -> HashMap<usize, EntityKey> {
+fn load_cameras(document: &gltf::Document, root: DMat4, world: &mut World) -> HashMap<usize, EntityKey> {
     let mut cameras = HashMap::new();
     visit_scene(document, |node, transform| {
         let transform = root * transform;
         let Some(camera) = node.camera() else { return };
         let gltf::camera::Projection::Perspective(perspective) = camera.projection() else { return };
         let eye = transform.cols[3].xyz();
-        let forward = (transform * Vec4::new(0.0, 0.0, -1.0, 0.0)).xyz().normalized();
+        let transform = mat4(transform);
+        let forward = dvec3((transform * Vec4::new(0.0, 0.0, -1.0, 0.0)).xyz().normalized());
         let up = (transform * Vec4::new(0.0, 1.0, 0.0, 0.0)).xyz().normalized();
         let physical = crate::camera::PhysicalCamera::read(&camera);
         let key = world.add_entity(Camera {

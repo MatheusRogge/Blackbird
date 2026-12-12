@@ -11,7 +11,8 @@ use engine_core::{
 use rendering::{
     camera::Camera,
     light::{AreaLight, PointLight, SkyLight, SpotLight},
-    mesh::{Mat4, Mesh},
+    mesh::{DMat4, Mat4, Mesh},
+    origin::{dmat4, dvec3, mat4, vec3},
     particles::ParticleEmitter,
 };
 use serde::{Deserialize, Serialize};
@@ -637,7 +638,7 @@ impl GltfScene {
     fn update_transforms(&self, world: &mut World, also: &HashSet<usize>) {
         let document = &self.asset.document;
         let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) else { return };
-        let mut stack: Vec<(gltf::Node<'_>, Mat4, bool)> = scene.nodes().map(|n| (n, self.root, false)).collect();
+        let mut stack: Vec<(gltf::Node<'_>, DMat4, bool)> = scene.nodes().map(|n| (n, self.root, false)).collect();
         let mut worlds = HashMap::new();
         while let Some((node, parent, parent_moved)) = stack.pop() {
             let animated = self.animated_nodes.get(&node.index());
@@ -647,7 +648,7 @@ impl GltfScene {
                 }
                 None => node.transform().matrix(),
             };
-            let transform = parent * Mat4::from(local);
+            let transform = parent * dmat4(Mat4::from(local));
             let moved = parent_moved || animated.is_some() || also.contains(&node.index());
             stack.extend(node.children().map(|child| (child, transform, moved)));
             if moved {
@@ -671,24 +672,25 @@ impl GltfScene {
             .filter_map(|n| self.node_cameras.get(&n.index()).copied())
     }
 
-    fn place_node(&self, world: &mut World, node: usize, transform: Mat4) {
+    fn place_node(&self, world: &mut World, node: usize, world_transform: DMat4) {
         for &key in self.node_entities.get(&node).into_iter().flatten() {
             if let Some(mesh) = world.get_entity_mut::<Mesh>(key)
                 && mesh.skin.is_none()
             {
-                mesh.transform = transform;
+                mesh.transform = world_transform;
             }
         }
+        let transform = mat4(world_transform);
         if let Some(emitter) = self.node_emitters.get(&node).and_then(|&k| world.get_entity_mut::<ParticleEmitter>(k)) {
             emitter.transform = transform;
         }
         if let Some(camera) = self.node_cameras.get(&node).and_then(|&k| world.get_entity_mut::<Camera>(k)) {
-            camera.eye = transform.cols[3].xyz();
-            camera.target = camera.eye + (transform * Vec4::new(0.0, 0.0, -1.0, 0.0)).xyz().normalized();
+            camera.eye = world_transform.cols[3].xyz();
+            camera.target = camera.eye + dvec3((transform * Vec4::new(0.0, 0.0, -1.0, 0.0)).xyz().normalized());
             camera.up = (transform * Vec4::new(0.0, 1.0, 0.0, 0.0)).xyz().normalized();
         }
         let Some(&light) = self.node_lights.get(&node) else { return };
-        let position = transform.cols[3].xyz();
+        let position = vec3(world_transform.cols[3].xyz());
         let direction = (transform * Vec4::new(0.0, 0.0, -1.0, 0.0)).xyz().normalized();
         if let Some(l) = world.get_entity_mut::<PointLight>(light) {
             l.position = position;

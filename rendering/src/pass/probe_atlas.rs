@@ -227,11 +227,11 @@ impl Pass for ProbeAtlasPass {
         // indirect light, until the camera walked towards them.
         let cell_origin: [i32; 3] = {
             let camera = crate::camera::active(world);
-            let eye = camera.map(|c| c.eye).unwrap_or_default();
+            let eye = camera.map(|c| crate::origin::vec3(c.eye)).unwrap_or_default();
             let mut scene = Aabb::empty();
             for handle in world.get_entity_handles::<Mesh>() {
                 if let Some(draw) = ctx.geometry.get(handle.id) {
-                    let bounds = draw.bounds.transformed(handle.entity.transform);
+                    let bounds = draw.bounds.transformed(crate::origin::mat4(handle.entity.transform));
                     if !bounds.is_empty() {
                         scene.extend(bounds.min);
                         scene.extend(bounds.max);
@@ -256,7 +256,7 @@ impl Pass for ProbeAtlasPass {
         };
         // Origin-relative for the GPU; `cell_origin` stays in world cells, which pick atlas slots.
         let grid_origin: [f32; 3] =
-            std::array::from_fn(|i| anchor[i] + cell_origin[i] as f32 * probe_spacing - ctx.origin.offset[i]);
+            std::array::from_fn(|i| (f64::from(anchor[i]) + f64::from(cell_origin[i]) * f64::from(probe_spacing) - ctx.origin.offset[i]) as f32);
 
         let params = ProbeGridParams {
             grid_dim: cfg.grid_dim,

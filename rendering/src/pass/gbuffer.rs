@@ -521,7 +521,7 @@ impl Pass for GBufferPass {
         let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
         let visible = meshes.iter().filter_map(|handle| {
             let draw = ctx.geometry.get(handle.id)?;
-            let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * handle.entity.transform));
+            let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
             in_view.then_some(((handle.entity.double_sided, material_key(handle.entity)), 0.0, draw))
         });
         let batches = self.instances.batch(visible.collect());

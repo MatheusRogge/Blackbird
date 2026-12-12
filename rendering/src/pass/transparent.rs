@@ -646,7 +646,7 @@ impl Pass for TransparentPass {
             )
         };
         let (w, h) = ctx.surface_size;
-        let camera = crate::camera::active(world).map(|c| (c.eye, c.view_proj_matrix(w as f32 / h as f32)));
+        let camera = crate::camera::active(world).map(|c| (crate::origin::vec3(c.eye), c.view_proj_matrix(w as f32 / h as f32)));
         let mut meshes: Vec<_> = world
             .get_entity_handles::<Mesh>()
             .into_iter()
@@ -654,10 +654,10 @@ impl Pass for TransparentPass {
             .filter_map(|h| {
                 let draw = ctx.geometry.get(h.id)?;
                 let (eye, view_proj) = camera?;
-                if draw.bounds.outside_clip(view_proj * h.entity.transform) {
+                if draw.bounds.outside_clip(view_proj * crate::origin::mat4(h.entity.transform)) {
                     return None;
                 }
-                let bounds = draw.bounds.transformed(h.entity.transform);
+                let bounds = draw.bounds.transformed(crate::origin::mat4(h.entity.transform));
                 let distance = ((bounds.min + bounds.max) * 0.5 - eye).mag_sq();
                 let rect = ScreenRect::of_bounds(&bounds, view_proj, ctx.surface_size);
                 Some((distance, h, draw, rect))

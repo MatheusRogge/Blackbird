@@ -6,6 +6,7 @@ use engine_core::{
 use ultraviolet::Vec3;
 
 use rendering::camera::Camera;
+use rendering::origin::{dvec3, vec3};
 
 pub struct CameraController {
     pub camera_key: EntityKey,
@@ -94,12 +95,12 @@ impl CameraController {
     fn apply_zoom(camera: &mut Camera, scroll: f32, speed: f32, min_dist: f32) {
         let forward = (camera.target - camera.eye).normalized();
         let distance = (camera.target - camera.eye).mag();
-        let new_distance = (distance - scroll * speed).max(min_dist);
+        let new_distance = (distance - f64::from(scroll * speed)).max(f64::from(min_dist));
         camera.eye = camera.target - forward * new_distance;
     }
 
     fn apply_look(camera: &mut Camera, delta_x: f32, delta_y: f32, speed: f32) {
-        let offset = camera.target - camera.eye;
+        let offset = vec3(camera.target - camera.eye);
         let dist = offset.mag();
 
         let yaw = f32::atan2(offset.x, -offset.z);
@@ -114,7 +115,7 @@ impl CameraController {
             dist * new_pitch.sin(),
             -dist * new_pitch.cos() * new_yaw.cos(),
         );
-        camera.target = camera.eye + new_offset;
+        camera.target = camera.eye + dvec3(new_offset);
         camera.up = Vec3::unit_y();
     }
 }

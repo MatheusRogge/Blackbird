@@ -10,6 +10,7 @@ use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
 use engine::camera_controller::CameraController;
 use engine::{Engine, EntityKey};
+use engine::rendering::origin::{dmat4, dvec3};
 use ultraviolet::{Mat4, Vec3};
 #[cfg(feature = "dev")]
 use engine::{InputEvent, Key};
@@ -35,11 +36,11 @@ struct Walker {
     camera: EntityKey,
     look: CameraController,
     movement: PlayerController,
-    eye_height: f32,
+    eye_height: f64,
 }
 
 impl Walker {
-    fn new(camera: EntityKey, move_speed: f32, eye_height: f32) -> Self {
+    fn new(camera: EntityKey, move_speed: f32, eye_height: f64) -> Self {
         let mut movement = PlayerController::new(move_speed);
         movement.attach(camera);
         Self { camera, look: CameraController::new(camera), movement, eye_height }
@@ -127,7 +128,7 @@ impl Game {
         for object in scene_objects {
             match &object.kind {
                 ObjectKind::Shape { shape, material } => {
-                    engine.world().add_entity(shape.mesh(material).with_transform(object.matrix()));
+                    engine.world().add_entity(shape.mesh(material).with_transform(dmat4(object.matrix())));
                 }
                 ObjectKind::Model { uri } => {
                     let uri = engine::gltf::external_uri(uri).map_or_else(|| uri.clone(), |u| u.into_owned());
@@ -151,7 +152,7 @@ impl Game {
             if let Some(result) = model.pending.as_ref().and_then(AssetLoadHandle::try_get) {
                 model.pending = None;
                 match result {
-                    Ok(asset) => model.scene = Some(GltfScene::new(asset).with_root(model.root)),
+                    Ok(asset) => model.scene = Some(GltfScene::new(asset).with_root(dmat4(model.root))),
                     Err(e) => log::error!("Loading model {} failed: {e}", model.path),
                 }
             }
@@ -175,14 +176,14 @@ impl Game {
         for key in cameras {
             world.remove_entity(key);
         }
-        let eye = Vec3::from(start.translation) + Vec3::unit_y() * PLAYER_EYE_HEIGHT;
+        let eye = dvec3(Vec3::from(start.translation) + Vec3::unit_y() * PLAYER_EYE_HEIGHT);
         let forward = start.matrix().transform_vec3(-Vec3::unit_z());
         let heading = Vec3::new(forward.x, 0.0, forward.z);
         let heading = if heading.mag_sq() > 1e-6 { heading.normalized() } else { -Vec3::unit_z() };
         let key = world.add_entity(Camera {
             up: Vec3::unit_y(),
             eye,
-            target: eye + heading,
+            target: eye + dvec3(heading),
             aspect: None,
             fovy: PLAYER_FOV_Y_DEG.to_radians(),
             near: 0.01,

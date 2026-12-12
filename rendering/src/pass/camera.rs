@@ -8,7 +8,7 @@ use crate::{
     resource::{BindingResource, ResourceDescriptor, ResourceId},
 };
 use engine_core::{entity::EntityKey, world::World};
-use ultraviolet::{Mat4, Vec3};
+use ultraviolet::Mat4;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -59,7 +59,7 @@ const FRAME_PERIOD: u32 = 1024;
 const TIME_PERIOD: f32 = 3600.0;
 
 impl CameraUniform {
-    fn from_camera(camera: &Camera, origin: Vec3, (width, height): (u32, u32), prev: Option<&Self>, frame: u32, jittered: bool) -> Self {
+    fn from_camera(camera: &Camera, origin: ultraviolet::DVec3, (width, height): (u32, u32), prev: Option<&Self>, frame: u32, jittered: bool) -> Self {
         let [x, y] = if jittered { halton_jitter(frame % JITTER_PERIOD + 1) } else { [0.0; 2] };
         let jitter = [2.0 * x / width as f32, 2.0 * y / height as f32];
         // Offsets clip xy by jitter × w, i.e. NDC by the jitter.
@@ -77,7 +77,7 @@ impl CameraUniform {
             time: [0.0; 4],
             fog: [0.0; 4],
             fog_color: [0.0; 4],
-            origin: [origin.x, origin.y, origin.z, 0.0],
+            origin: [origin.x as f32, origin.y as f32, origin.z as f32, 0.0],
         }
     }
 }
@@ -89,7 +89,7 @@ pub struct CameraPass {
     /// The camera `prev` came from: a cut to another one starts without motion.
     prev_camera: Option<EntityKey>,
     /// The render origin `prev` is relative to.
-    prev_origin: Vec3,
+    prev_origin: ultraviolet::DVec3,
     frame: u32,
     time: f32,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
@@ -108,7 +108,7 @@ impl CameraPass {
                 camera_buffer_id,
                 prev: None,
                 prev_camera: None,
-                prev_origin: Vec3::zero(),
+                prev_origin: ultraviolet::DVec3::zero(),
                 frame: 0,
                 time: 0.0,
                 debug_flags,
@@ -183,8 +183,8 @@ impl Pass for CameraPass {
         // Last frame's matrices, moved to this frame's origin: a point's old-origin position is its
         // new one plus the origin's move.
         let shift = ctx.origin.offset - std::mem::replace(&mut self.prev_origin, ctx.origin.offset);
-        if let Some(prev) = self.prev.as_mut().filter(|_| shift != Vec3::zero()) {
-            prev.view_proj = (Mat4::from(prev.view_proj) * Mat4::from_translation(shift)).into();
+        if let Some(prev) = self.prev.as_mut().filter(|_| shift != ultraviolet::DVec3::zero()) {
+            prev.view_proj = (Mat4::from(prev.view_proj) * Mat4::from_translation(crate::origin::vec3(shift))).into();
         }
         let mut uniform =
             CameraUniform::from_camera(main_camera, ctx.origin.offset, ctx.surface_size, self.prev.as_ref(), self.frame, jittered);

@@ -1,10 +1,13 @@
 use engine_core::entity::{Controllable, Entity};
-use ultraviolet::{Mat4, Vec3, projection};
+use ultraviolet::{DVec3, Mat4, Vec3, projection};
+
+use crate::origin::{dvec3, vec3};
 
 pub struct Camera {
     pub up: Vec3,
-    pub eye: Vec3,
-    pub target: Vec3,
+    /// World position, in f64 so it stays precise far from the world's origin.
+    pub eye: DVec3,
+    pub target: DVec3,
     pub fovy: f32,
     /// Width / height. `None` follows the viewport.
     pub aspect: Option<f32>,
@@ -75,12 +78,13 @@ impl DepthOfField {
 
 impl Camera {
     pub fn view_matrix(&self) -> Mat4 {
-        self.view_matrix_at(Vec3::zero())
+        self.view_matrix_at(DVec3::zero())
     }
 
     /// The view from world space relative to `origin` (`crate::origin::RenderOrigin::offset`).
-    pub fn view_matrix_at(&self, origin: Vec3) -> Mat4 {
-        Mat4::look_at(self.eye - origin, self.target - origin, self.up)
+    pub fn view_matrix_at(&self, origin: DVec3) -> Mat4 {
+        let eye = vec3(self.eye - origin);
+        Mat4::look_at(eye, eye + self.forward(), self.up)
     }
 
     pub fn aspect_or(&self, viewport_aspect: f32) -> f32 {
@@ -88,10 +92,10 @@ impl Camera {
     }
 
     pub fn view_proj_matrix(&self, viewport_aspect: f32) -> Mat4 {
-        self.view_proj_matrix_at(Vec3::zero(), viewport_aspect)
+        self.view_proj_matrix_at(DVec3::zero(), viewport_aspect)
     }
 
-    pub fn view_proj_matrix_at(&self, origin: Vec3, viewport_aspect: f32) -> Mat4 {
+    pub fn view_proj_matrix_at(&self, origin: DVec3, viewport_aspect: f32) -> Mat4 {
         // Reversed-Z for better depth precision — near/far swapped,
         // clip depth maps to [1, 0] instead of [0, 1].
         let proj = projection::perspective_reversed_z_wgpu_dx_gl(
@@ -113,16 +117,15 @@ impl Entity for Camera {
 
 impl Controllable for Camera {
     fn translate(&mut self, delta: Vec3) {
-        self.eye += delta;
-        self.target += delta;
+        self.eye += dvec3(delta);
+        self.target += dvec3(delta);
     }
 
     fn forward(&self) -> Vec3 {
-        (self.target - self.eye).normalized()
+        vec3((self.target - self.eye).normalized())
     }
 
     fn right(&self) -> Vec3 {
-        let f = (self.target - self.eye).normalized();
-        f.cross(self.up).normalized()
+        self.forward().cross(self.up).normalized()
     }
 }

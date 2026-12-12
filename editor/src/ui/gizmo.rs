@@ -120,8 +120,8 @@ impl View {
         Self {
             inv_view_proj: view_proj.inversed(),
             view_proj,
-            eye: camera.eye,
-            forward: (camera.target - camera.eye).normalized(),
+            eye: engine::rendering::origin::vec3(camera.eye),
+            forward: engine::rendering::origin::vec3((camera.target - camera.eye).normalized()),
             fovy: camera.fovy,
             screen,
         }
@@ -1028,10 +1028,11 @@ fn raycast(world: &World, state: &EditorState, (origin, dir): (Vec3, Vec3)) -> O
             },
         };
         let mesh = handle.entity;
-        if mesh.vertices.is_empty() || mesh.transform.determinant().abs() < 1e-12 {
+        let transform = engine::rendering::origin::mat4(mesh.transform);
+        if mesh.vertices.is_empty() || transform.determinant().abs() < 1e-12 {
             continue;
         }
-        let to_local = mesh.transform.inversed();
+        let to_local = transform.inversed();
         // Same ray parameter in both spaces: t along `dir` in world is t along `local_dir` here.
         let (local_origin, local_dir) = (to_local.transform_point3(origin), to_local.transform_vec3(dir));
 
@@ -1052,7 +1053,7 @@ fn raycast(world: &World, state: &EditorState, (origin, dir): (Vec3, Vec3)) -> O
             if best.as_ref().is_some_and(|b| t >= b.t) {
                 continue;
             }
-            let normal = mesh.transform.transform_vec3(b - a).cross(mesh.transform.transform_vec3(c - a)).normalized();
+            let normal = transform.transform_vec3(b - a).cross(transform.transform_vec3(c - a)).normalized();
             let normal = if normal.dot(dir) > 0.0 { -normal } else { normal };
             best = Some(Hit { t, point: origin + dir * t, normal, owner: Some(owner.clone()) });
         }

@@ -214,7 +214,7 @@ impl LightUploadPass {
             });
             let radiance: [f32; 3] = std::array::from_fn(|c| factors.emissive[c] * factors.emissive_strength * mean[c]);
             let intensity = radiance.iter().copied().fold(0.0, f32::max);
-            let rect = rect.transformed(mesh.transform);
+            let rect = rect.transformed(crate::origin::mat4(mesh.transform));
             let flux = std::f32::consts::PI * intensity * rect.area();
             if flux < MIN_EMISSIVE_FLUX {
                 continue;
@@ -284,7 +284,7 @@ impl Pass for LightUploadPass {
         let exposure = camera_exposure(camera, &self.exposure);
 
         let to_vs = |p: ultraviolet::Vec3| -> [f32; 3] {
-            let p = ctx.origin.point(p);
+            let p = ctx.origin.point(crate::origin::dvec3(p));
             let v = view * Vec4::new(p.x, p.y, p.z, 1.0);
             [v.x, v.y, v.z]
         };
@@ -308,7 +308,7 @@ impl Pass for LightUploadPass {
         };
         let scene_areas = areas.len();
         let free = if emissive_lights { (MAX_AREA_LIGHTS - areas.len()).min(max_emissive) } else { 0 };
-        let ranked = if free > 0 { self.emissive_lights(world, camera.eye) } else { Vec::new() };
+        let ranked = if free > 0 { self.emissive_lights(world, crate::origin::vec3(camera.eye)) } else { Vec::new() };
         let keys: Vec<EntityKey> = ranked.iter().map(|(key, _)| *key).collect();
         fade_emissive(&mut self.emissive_fades, &keys, free, camera.frame_time / EMISSIVE_FADE_TIME);
         for (key, mut light) in ranked {
@@ -368,7 +368,7 @@ impl Pass for LightUploadPass {
 
         // The lights most likely to matter on screen: flux over squared distance to the camera.
         let candidate = |kind: u32, i: usize, position: ultraviolet::Vec3, origin, range: f32, flux: f32, half_size, spot, front| {
-            let distance = (position - camera.eye).mag();
+            let distance = (position - crate::origin::vec3(camera.eye)).mag();
             ShadowCandidate {
                 score: flux / (distance * distance + 1.0),
                 entry: kind << 16 | i as u32,

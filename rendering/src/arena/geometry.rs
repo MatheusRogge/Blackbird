@@ -8,7 +8,7 @@ use engine_core::{
 };
 use bytemuck::Zeroable;
 use offset_allocator::{Allocation, Allocator};
-use ultraviolet::Mat4;
+use ultraviolet::DMat4;
 
 use crate::{
     arena::GrowableBuffer,
@@ -137,7 +137,7 @@ struct MeshSlot {
     skin: Option<Skinned>,
     draw: MeshDraw,
     /// Its transform last frame.
-    transform: Mat4,
+    transform: DMat4,
 }
 
 /// Mirrors `Job` in skinning.wgsl.
@@ -400,10 +400,10 @@ impl GeometryArena {
             let weights = &self.skin_weights[&skinned.weights];
             let first = matrices.len() as u32;
             // Joints a skin doesn't supply stay at their bind pose.
-            let joints = (0..weights.joint_count as usize).map(|j| skin.joint_matrices.get(j).copied().unwrap_or_else(Mat4::identity));
+            let joints = (0..weights.joint_count as usize).map(|j| skin.joint_matrices.get(j).copied().unwrap_or_else(DMat4::identity));
             let mut bounds = Aabb::empty();
             for m in joints {
-                bounds = bounds.union(&skinned.bind_bounds.transformed(m));
+                bounds = bounds.union(&skinned.bind_bounds.transformed(crate::origin::mat4(m)));
                 matrices.push(self.origin.matrix(m).into());
             }
             slot.draw.bounds = bounds;
