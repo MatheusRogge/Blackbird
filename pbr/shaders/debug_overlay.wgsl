@@ -134,22 +134,28 @@ fn vs_probe(
     @builtin(instance_index) ii: u32,
 ) -> ProbeVertOut {
     let dim = probe_params.grid_dim;
-    let ix = ii % dim.x;
-    let iy = (ii / dim.x) % dim.y;
-    let iz = ii / (dim.x * dim.y);
-    let probe_pos = probe_params.grid_origin
-        + vec3<f32>(f32(ix), f32(iy), f32(iz)) * probe_params.probe_spacing;
+    let c = ii / probe_params.probe_count;
+    let i = ii % probe_params.probe_count;
+    let ix = i % dim.x;
+    let iy = (i / dim.x) % dim.y;
+    let iz = i / (dim.x * dim.y);
+    let grid = probe_params.cascades[min(c, PROBE_CASCADES - 1u)];
+    let probe_pos = grid.grid_origin
+        + vec3<f32>(f32(ix), f32(iy), f32(iz)) * grid.probe_spacing;
 
     // Camera right and up from the inverse-view matrix columns.
     let right = camera.inv_view[0].xyz;
     let up    = camera.inv_view[1].xyz;
 
-    let size   = 0.15; // world-space radius
+    // World-space radius, larger for coarser cascades.
+    let size   = 0.15 * grid.probe_spacing / probe_params.cascades[0].probe_spacing;
     let offset = QUAD_OFFSETS[vi];
     let world_pos = probe_pos + right * offset.x * size + up * offset.y * size;
 
     var out: ProbeVertOut;
     out.pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    // Cascades not in use: outside the clip volume.
+    out.pos = select(out.pos, vec4f(0.0, 0.0, -1.0, 1.0), c >= probe_params.cascade_count);
     out.uv  = offset;
     return out;
 }

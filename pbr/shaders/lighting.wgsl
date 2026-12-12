@@ -446,13 +446,35 @@ fn probe_offset(slot: u32) -> vec3<f32> {
     );
 }
 
+// Cells over which a cascade fades into the next, coarser one toward its edge.
+const CASCADE_BLEND_CELLS: f32 = 1.0;
+
 // `dir` is the direction the irradiance is looked up in: the normal for diffuse, or near the
 // reflection vector as a stand-in for glossy reflections. Bias and visibility always follow `N_ws`.
+// The finest cascade holding the point lights it, fading into the next one over its last cell; the
+// coarsest takes whatever is left, even outside its grid.
 fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
-    let biased_pos = pos_ws
-        + N_ws    * probe_params.normal_bias
-        + view_dir * probe_params.view_bias;
-    let grid_pos = (biased_pos - probe_params.grid_origin) / probe_params.probe_spacing;
+    var irradiance = vec3f(0.0);
+    var remaining = 1.0;
+    for (var c = 0u; c < probe_params.cascade_count; c++) {
+        let grid = probe_params.cascades[c];
+        // The bias grows with the spacing, as the visibility it steps around is coarser.
+        let scale = grid.probe_spacing / probe_params.cascades[0].probe_spacing;
+        let biased_pos = pos_ws + (N_ws * probe_params.normal_bias + view_dir * probe_params.view_bias) * scale;
+        let grid_pos = (biased_pos - grid.grid_origin) / grid.probe_spacing;
+        let last = c + 1u == probe_params.cascade_count;
+        let w = select(saturate(grid_inset(grid_pos, probe_params.grid_dim) / CASCADE_BLEND_CELLS), 1.0, last);
+        if w <= 0.0 { continue; }
+        irradiance += remaining * w * sample_cascade(c, grid_pos, biased_pos, pos_ws, N_ws, dir);
+        remaining *= 1.0 - w;
+        if remaining <= 0.0 { break; }
+    }
+    return irradiance * probe_params.indirect_intensity;
+}
+
+// Cascade `c`'s probes around `grid_pos` (`biased_pos` in its cells), trilinear and weighted.
+fn sample_cascade(c: u32, grid_pos: vec3<f32>, biased_pos: vec3<f32>, pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let grid     = probe_params.cascades[c];
     let base_f   = floor(grid_pos);
     let base_i   = vec3<i32>(base_f);
     let frac     = grid_pos - base_f;
@@ -461,7 +483,8 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
     // A probe's atlas slot is its world cell modulo the grid, so it keeps its history while the
     // grid slides with the camera (mirrors probe_update.wgsl). The base corner's is wrapped once and
     // stepped per neighbour: integer modulo by a uniform is slow, and eight probes did six each.
-    let base_s   = ((probe_params.cell_origin + base_i) % dim + dim) % dim;
+    let base_s   = ((grid.cell_origin + base_i) % dim + dim) % dim;
+    let first    = c * probe_params.probe_count;
 
     var irradiance   = vec3f(0.0);
     var weight_total = 0.0;
@@ -474,15 +497,15 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
 
                 var s = base_s + vec3<i32>(dx, dy, dz);
                 s = select(s, vec3<i32>(0), s >= dim);
-                let probe_index = u32(s.x + dim.x * (s.y + dim.y * s.z));
+                let probe_index = first + u32(s.x + dim.x * (s.y + dim.y * s.z));
 
                 let wx = select(1.0 - frac.x, frac.x, dx == 1);
                 let wy = select(1.0 - frac.y, frac.y, dy == 1);
                 let wz = select(1.0 - frac.z, frac.z, dz == 1);
                 let w_tri = wx * wy * wz;
 
-                let probe_ws = probe_params.grid_origin
-                    + vec3f(f32(ci.x), f32(ci.y), f32(ci.z)) * probe_params.probe_spacing
+                let probe_ws = grid.grid_origin
+                    + vec3f(f32(ci.x), f32(ci.y), f32(ci.z)) * grid.probe_spacing
                     + probe_offset(probe_index);
                 let from_probe = biased_pos - probe_ws;
                 let probe_dist = length(from_probe);
@@ -500,7 +523,7 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
         }
     }
 
-    return irradiance / max(weight_total, 1e-5) * probe_params.indirect_intensity;
+    return irradiance / max(weight_total, 1e-5);
 }
 
 // Keeps the GGX peak finite so point lights don't turn into single-pixel fireflies.

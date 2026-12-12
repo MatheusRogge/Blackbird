@@ -8,7 +8,7 @@ use crate::{
     graph::{NodeId, RenderGraph},
     pass::{
         Pass, PassContext, PassDesc,
-        probe_atlas::{ProbeAtlasOutputs, ProbeSlice, PROBE_COUNT},
+        probe_atlas::{ProbeAtlasOutputs, ProbeSlice, IRRADIANCE_TEXEL_SIZE, PROBES_PER_ROW, PROBE_COUNT, VISIBILITY_TEXEL_SIZE},
         probe_trace::ProbeTraceOutputs,
     },
     resource::ResourceId,
@@ -265,15 +265,19 @@ impl Pass for ProbeUpdatePass {
         let bg = self.bind_groups[read_idx].as_ref().unwrap();
         let slice = *self.update_slice.lock().expect("update_slice poisoned");
 
-        if slice.interval > 1 {
+        // Probes the slice skips carry over.
+        if slice.rows() < slice.cascades * PROBE_COUNT {
             let (Some(irr_textures), Some(vis_textures)) = (
                 ctx.textures.get(&self.irradiance_atlas_ids[read_idx]).zip(ctx.textures.get(&self.irradiance_atlas_ids[write_idx])),
                 ctx.textures.get(&self.visibility_atlas_ids[read_idx]).zip(ctx.textures.get(&self.visibility_atlas_ids[write_idx])),
             ) else {
                 return;
             };
-            for (from, to) in [irr_textures, vis_textures] {
-                encoder.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
+            // Only the tile rows of the cascades in use.
+            let rows = (slice.cascades * PROBE_COUNT).div_ceil(PROBES_PER_ROW);
+            for ((from, to), texels) in [irr_textures, vis_textures].into_iter().zip([IRRADIANCE_TEXEL_SIZE, VISIBILITY_TEXEL_SIZE]) {
+                let size = wgpu::Extent3d { height: rows * (texels + 2), ..from.size() };
+                encoder.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), size);
             }
         }
 
@@ -284,7 +288,7 @@ impl Pass for ProbeUpdatePass {
             });
             pass.set_pipeline(irr_pipeline);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(1, 1, PROBE_COUNT.div_ceil(slice.interval));
+            pass.dispatch_workgroups(1, 1, slice.rows());
         }
 
         {
@@ -294,7 +298,7 @@ impl Pass for ProbeUpdatePass {
             });
             pass.set_pipeline(vis_pipeline);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(1, 1, PROBE_COUNT.div_ceil(slice.interval));
+            pass.dispatch_workgroups(1, 1, slice.rows());
         }
 
         // Flip: write_idx is now the freshly-written atlas.

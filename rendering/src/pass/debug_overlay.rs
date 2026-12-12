@@ -9,7 +9,7 @@ use crate::{
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     pass::{Pass, PassContext, PassDesc},
-    pass::probe_atlas::PROBE_GRID_DIM,
+    pass::probe_atlas::{PROBE_CASCADES, PROBE_COUNT},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
 };
@@ -341,9 +341,9 @@ impl Pass for DebugOverlayPass {
         }
 
         if show_probes {
-            let probe_count = PROBE_GRID_DIM[0] * PROBE_GRID_DIM[1] * PROBE_GRID_DIM[2];
+            // Every cascade's; `vs_probe` drops the unused ones.
             pass.set_pipeline(self.probe_pipeline.as_ref().unwrap());
-            pass.draw(0..6, 0..probe_count);
+            pass.draw(0..6, 0..PROBE_CASCADES * PROBE_COUNT);
         }
     }
 }

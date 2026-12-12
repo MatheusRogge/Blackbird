@@ -28,16 +28,18 @@ fn octahedral_decode(uv: vec2<f32>) -> vec3<f32> {
 // The slot's visibility texels carry a tag of the world cell they hold (blue channel); a slot
 // whose tag doesn't match was just handed to a probe entering the grid, and starts over instead
 // of blending a probe ~60 m away into it.
+// Each cascade does this in its own part of the atlas, by its own cells.
 fn probe_cell(probe_index: u32) -> vec3<i32> {
     let dim = probe_params.grid_dim;
-    let local = vec3<u32>(probe_index % dim.x, (probe_index / dim.x) % dim.y, probe_index / (dim.x * dim.y));
-    return probe_params.cell_origin + vec3<i32>(local);
+    let i = probe_index % probe_params.probe_count;
+    let local = vec3<u32>(i % dim.x, (i / dim.x) % dim.y, i / (dim.x * dim.y));
+    return probe_params.cascades[probe_index / probe_params.probe_count].cell_origin + vec3<i32>(local);
 }
 
-fn probe_slot(cell: vec3<i32>) -> u32 {
+fn probe_slot(probe_index: u32, cell: vec3<i32>) -> u32 {
     let dim = vec3<i32>(probe_params.grid_dim);
     let s = (cell % dim + dim) % dim;
-    return u32(s.x + dim.x * (s.y + dim.y * s.z));
+    return probe_index / probe_params.probe_count * probe_params.probe_count + u32(s.x + dim.x * (s.y + dim.y * s.z));
 }
 
 // Which wrap of the grid the cell is in, packed into an integer f16 holds exactly; 0 = empty.
@@ -115,8 +117,7 @@ const RELOCATE_MIN_DISTANCE: f32 = 0.2;
 const RELOCATE_MAX_OFFSET: f32 = 0.45;
 const RELOCATE_BACKFACE_SHARE: f32 = 0.25;
 
-fn relocate(base: u32, offset: vec3<f32>) -> vec3<f32> {
-    let spacing  = probe_params.probe_spacing;
+fn relocate(base: u32, offset: vec3<f32>, spacing: f32) -> vec3<f32> {
     let min_dist = RELOCATE_MIN_DISTANCE * spacing;
 
     var backfaces = 0u;
@@ -152,11 +153,11 @@ fn relocate(base: u32, offset: vec3<f32>) -> vec3<f32> {
 fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tx          = gid.x;
     let ty          = gid.y;
-    let probe_index = gid.z * frame.interval + frame.phase;
+    let probe_index = slice_probe(gid.z, probe_params.probe_count, probe_params.cascade_count, frame.interval, frame.phase);
 
-    if probe_index >= probe_params.probe_count      { return; }
+    if probe_index == NO_PROBE                      { return; }
     let cell = probe_cell(probe_index);
-    let slot = probe_slot(cell);
+    let slot = probe_slot(probe_index, cell);
     let hysteresis = select(probe_params.hysteresis, 0.0, slot_is_fresh(slot, probe_tag(cell)));
     if tx          >= probe_params.irradiance_texel_size { return; }
     if ty          >= probe_params.irradiance_texel_size { return; }
@@ -194,11 +195,11 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn update_visibility(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tx          = gid.x;
     let ty          = gid.y;
-    let probe_index = gid.z * frame.interval + frame.phase;
+    let probe_index = slice_probe(gid.z, probe_params.probe_count, probe_params.cascade_count, frame.interval, frame.phase);
 
-    if probe_index >= probe_params.probe_count       { return; }
+    if probe_index == NO_PROBE                       { return; }
     let cell = probe_cell(probe_index);
-    let slot = probe_slot(cell);
+    let slot = probe_slot(probe_index, cell);
     let tag = probe_tag(cell);
     let fresh = slot_is_fresh(slot, tag);
     let hysteresis = select(probe_params.hysteresis, 0.0, fresh);
@@ -214,7 +215,8 @@ fn update_visibility(@builtin(global_invocation_id) gid: vec3<u32>) {
     var alpha = 0.0;
     if ty == 0u && tx < 3u {
         let prev_offset = select(probe_offset(slot), vec3f(0.0), fresh);
-        alpha = relocate(base, prev_offset)[tx];
+        let spacing = probe_params.cascades[probe_index / probe_params.probe_count].probe_spacing;
+        alpha = relocate(base, prev_offset, spacing)[tx];
     }
 
     var mean_d  = 0.0;

@@ -202,10 +202,15 @@ fn spherical_fibonacci(idx: u32, total: u32) -> vec3<f32> {
     return frame.frame_rotation * vec3<f32>(cos(theta) * sin_phi, sin(theta) * sin_phi, cos_phi);
 }
 
+// The cascade of the probe being traced (`main`).
+var<private> cascade: u32;
+
 fn probe_world_position(probe_index: u32) -> vec3<f32> {
     let dim = probe_params.grid_dim;
-    let ci  = vec3<i32>(vec3<u32>(probe_index % dim.x, (probe_index / dim.x) % dim.y, probe_index / (dim.x * dim.y)));
-    return probe_params.grid_origin + vec3<f32>(ci) * probe_params.probe_spacing + probe_offset(probe_slot(ci));
+    let local = probe_index % probe_params.probe_count;
+    let ci  = vec3<i32>(vec3<u32>(local % dim.x, (local / dim.x) % dim.y, local / (dim.x * dim.y)));
+    let grid = probe_params.cascades[cascade];
+    return grid.grid_origin + vec3<f32>(ci) * grid.probe_spacing + probe_offset(probe_slot(ci));
 }
 
 // ── Shading helpers ───────────────────────────────────────────────────────────
@@ -240,10 +245,11 @@ fn atlas_uv(probe_index: u32, oct_uv: vec2<f32>, texel_size: u32) -> vec2<f32> {
     return vec2f((col * tile + px.x) / (f32(PROBES_PER_ROW) * tile), (row * tile + px.y) / (f32(PROBES_PER_COL) * tile));
 }
 
+// Atlas slot of the probe at `ci` in `cascade`'s grid.
 fn probe_slot(ci: vec3<i32>) -> u32 {
     let dim = vec3<i32>(probe_params.grid_dim);
-    let s = ((probe_params.cell_origin + ci) % dim + dim) % dim;
-    return u32(s.x + dim.x * (s.y + dim.y * s.z));
+    let s = ((probe_params.cascades[cascade].cell_origin + ci) % dim + dim) % dim;
+    return cascade * probe_params.probe_count + u32(s.x + dim.x * (s.y + dim.y * s.z));
 }
 
 // How far `probe_update` moved the probe in `slot` off its grid point, kept in the alpha of its
@@ -258,18 +264,22 @@ fn probe_offset(slot: u32) -> vec3<f32> {
     );
 }
 
-// Irradiance (/ π, as the atlas stores it) the probes saw last update around the hit, biased
-// toward the probe that traced it as lighting.wgsl biases toward the camera.
+// Irradiance (/ π, as the atlas stores it) the probes of the tracing probe's cascade saw last
+// update around the hit, biased toward the probe that traced it as lighting.wgsl biases toward the
+// camera (by as much more as the cascade is coarser).
 fn probe_irradiance(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>) -> vec3<f32> {
-    let biased_pos = pos + normal * probe_params.normal_bias + to_probe * probe_params.view_bias;
-    let grid_pos = (biased_pos - probe_params.grid_origin) / probe_params.probe_spacing;
+    let grid = probe_params.cascades[cascade];
+    let scale = grid.probe_spacing / probe_params.cascades[0].probe_spacing;
+    let biased_pos = pos + (normal * probe_params.normal_bias + to_probe * probe_params.view_bias) * scale;
+    let grid_pos = (biased_pos - grid.grid_origin) / grid.probe_spacing;
     let base_f   = floor(grid_pos);
     let base_i   = vec3<i32>(base_f);
     let frac     = grid_pos - base_f;
     let dim      = vec3<i32>(probe_params.grid_dim);
     let oct_uv   = octahedral_encode(normal);
     // `probe_slot` of the base corner, stepped per neighbour (as in lighting.wgsl).
-    let base_s   = ((probe_params.cell_origin + base_i) % dim + dim) % dim;
+    let base_s   = ((grid.cell_origin + base_i) % dim + dim) % dim;
+    let first    = cascade * probe_params.probe_count;
 
     var irradiance   = vec3f(0.0);
     var weight_total = 0.0;
@@ -279,9 +289,9 @@ fn probe_irradiance(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>) -> v
         if any(ci < vec3<i32>(0)) || any(ci >= dim) { continue; }
         var s = base_s + offset;
         s = select(s, vec3<i32>(0), s >= dim);
-        let slot = u32(s.x + dim.x * (s.y + dim.y * s.z));
+        let slot = first + u32(s.x + dim.x * (s.y + dim.y * s.z));
         let w3 = select(1.0 - frac, frac, offset == vec3<i32>(1));
-        let probe_ws = probe_params.grid_origin + vec3f(ci) * probe_params.probe_spacing + probe_offset(slot);
+        let probe_ws = grid.grid_origin + vec3f(ci) * grid.probe_spacing + probe_offset(slot);
         let from_probe = biased_pos - probe_ws;
         let probe_dist = length(from_probe);
         let vis_uv = octahedral_encode(from_probe / max(probe_dist, 1e-4));
@@ -387,7 +397,7 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
     let transmits = through > 0.0;
     // Local-light shadow rays also stop `bias` short, so a light touching its fixture or emitter
     // mesh doesn't shadow itself.
-    let bias      = SHADOW_BIAS * probe_params.probe_spacing;
+    let bias      = SHADOW_BIAS * probe_params.cascades[cascade].probe_spacing;
     let origin    = pos + normal * bias;
     let back      = pos - normal * bias;
 
@@ -468,10 +478,12 @@ fn sample_sky(ray_dir: vec3<f32>) -> vec3<f32> {
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ray_index   = gid.x;
-    let probe_index = gid.y * frame.interval + frame.phase;
+    let probe_index = slice_probe(gid.y, probe_params.probe_count, probe_params.cascade_count, frame.interval, frame.phase);
 
     if ray_index   >= probe_params.rays_per_probe { return; }
-    if probe_index >= probe_params.probe_count    { return; }
+    if probe_index == NO_PROBE                    { return; }
+    cascade = probe_index / probe_params.probe_count;
+    let max_ray_distance = probe_params.cascades[cascade].max_ray_distance;
 
     let out_idx = probe_index * probe_params.rays_per_probe + ray_index;
     rng_state = out_idx * 1973u + frame.frame_index * 9277u + 26699u;
@@ -479,7 +491,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ray_seed = rng_state;
 
     if bvh_info.enabled == 0u {
-        ray_radiance[out_idx]  = vec4f(0.0, 0.0, 0.0, probe_params.max_ray_distance);
+        ray_radiance[out_idx]  = vec4f(0.0, 0.0, 0.0, max_ray_distance);
         ray_direction[out_idx] = vec4f(0.0, 1.0, 0.0, 0.0);
         return;
     }
@@ -488,7 +500,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ray_dir   = spherical_fibonacci(ray_index, probe_params.rays_per_probe);
     // Starts a millimetre behind the probe, so a probe lying exactly in a wall still hits it and
     // `probe_update` moves it out.
-    let result    = bvh_trace(probe_pos - ray_dir * 1e-3, ray_dir, probe_params.max_ray_distance, false);
+    let result    = bvh_trace(probe_pos - ray_dir * 1e-3, ray_dir, max_ray_distance, false);
 
     var radiance: vec3<f32>;
     var hit_dist: f32;
@@ -498,7 +510,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         hit_dist = select(result.dist, -result.dist, result.backface);
         radiance = shade_hit(result.pos, result.normal, -ray_dir, bvh_tris[result.tri]);
     } else {
-        hit_dist = probe_params.max_ray_distance;
+        hit_dist = max_ray_distance;
         radiance = sample_sky(ray_dir);
     }
 

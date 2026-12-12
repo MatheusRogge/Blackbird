@@ -10,14 +10,14 @@ use crate::{
     pass::{
         Pass, PassContext, PassDesc,
         bvh_upload::BvhOutputs,
-        probe_atlas::{ProbeAtlasOutputs, ProbeSlice, PROBE_COUNT, RAYS_PER_PROBE},
+        probe_atlas::{ProbeAtlasOutputs, ProbeSlice, PROBE_CASCADES, PROBE_COUNT, RAYS_PER_PROBE},
         light_upload::LightBuffers,
     },
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
 };
 
-const RAY_BUFFER_SIZE: u64 = (PROBE_COUNT * RAYS_PER_PROBE * 16) as u64;
+const RAY_BUFFER_SIZE: u64 = (PROBE_CASCADES * PROBE_COUNT * RAYS_PER_PROBE * 16) as u64;
 /// Mirrors `@workgroup_size` of `probe_trace.wgsl`'s `main`.
 const WORKGROUP_SIZE: u32 = 64;
 
@@ -446,7 +446,7 @@ impl Pass for ProbeTracePass {
         });
         compute_pass.set_pipeline(pipeline);
         compute_pass.set_bind_group(0, bg, &[]);
-        compute_pass.dispatch_workgroups(slice.rays.div_ceil(WORKGROUP_SIZE), PROBE_COUNT.div_ceil(slice.interval), 1);
+        compute_pass.dispatch_workgroups(slice.rays.div_ceil(WORKGROUP_SIZE), slice.rows(), 1);
         self.update_slice.lock().expect("update_slice poisoned").traced = true;
     }
 }
