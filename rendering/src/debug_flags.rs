@@ -358,6 +358,8 @@ mod tests {
             max_shadowed_lights: f.max_shadowed_lights as u32,
             max_emissive_lights: f.max_emissive_lights as u32,
             skin_refit_triangles: f.skin_refit_triangles as u32,
+            // Not a render flag: the player reads it from the preset.
+            ..*f.presets.get(f.quality)
         }
     }
 

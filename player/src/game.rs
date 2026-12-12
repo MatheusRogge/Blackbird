@@ -112,7 +112,9 @@ impl Game {
                     Ok(scene_objects) => self.spawn_objects(engine, scene_objects),
                     Err(e) => log::error!("{}: invalid objects: {e}", self.scene_path),
                 }
-                let mut scene = GltfScene::new(Arc::clone(&asset));
+                let quality = &self.project.quality;
+                let budget_mb = quality.presets.get(quality.tier).streaming_memory_mb;
+                let mut scene = GltfScene::new(Arc::clone(&asset)).with_budget(u64::from(budget_mb) << 20);
                 scene.bind_lights(lights);
                 self.scene = Some(scene);
                 log::info!("Loaded {}", self.scene_path);

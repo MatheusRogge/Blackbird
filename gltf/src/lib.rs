@@ -455,6 +455,14 @@ pub struct GltfScene {
     build_queue: Arc<Mutex<VecDeque<usize>>>,
     /// The cell `set_focus` last sorted the remaining nodes around.
     focus: Option<Cell>,
+    /// Most bytes of geometry and textures the loaded nodes may hold (`with_budget`).
+    budget: Option<u64>,
+    /// What the loaded nodes hold, each counted once however many nodes share it: its bytes and
+    /// how many loaded nodes use it.
+    resident: HashMap<Resource, (u64, u32)>,
+    resident_bytes: u64,
+    /// Loading stopped at the budget with nothing farther to evict; waits for the focus to move.
+    full: bool,
     node_entities: HashMap<usize, Vec<EntityKey>>,
     node_cameras: HashMap<usize, EntityKey>,
     node_emitters: HashMap<usize, EntityKey>,
@@ -478,6 +486,42 @@ pub struct GltfScene {
 }
 
 type BuiltMesh = (usize, Vec<(Mesh, Option<usize>)>);
+
+/// GPU memory a loaded node holds: its glTF mesh's geometry and each texture it samples.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Resource {
+    Mesh(usize),
+    Texture(u64),
+}
+
+/// The resources of glTF mesh `mesh` built as `primitives`, each once, with their bytes on the GPU.
+fn resources(mesh: usize, primitives: &[(Mesh, Option<usize>)]) -> HashMap<Resource, u64> {
+    let mut out = HashMap::new();
+    let geometry = primitives.iter().map(|(m, _)| size_of_val(&*m.vertices) + size_of_val(&*m.indices)).sum::<usize>();
+    out.insert(Resource::Mesh(mesh), geometry as u64);
+    for (m, _) in primitives {
+        let textures = [
+            &m.albedo_texture,
+            &m.normal_texture,
+            &m.metallic_roughness_texture,
+            &m.emissive_texture,
+            &m.diffuse_transmission_texture,
+            &m.diffuse_transmission_color_texture,
+        ];
+        for t in textures.into_iter().flatten() {
+            // RGBA8 plus a third for the mips.
+            out.insert(Resource::Texture(t.id()), t.width as u64 * t.height as u64 * 4 * 4 / 3);
+        }
+    }
+    out
+}
+
+/// Chebyshev distance in streaming cells between `focus` and a node at `world` under `root`.
+fn cell_distance(root: DMat4, focus: Option<Cell>, world: DMat4) -> i32 {
+    let Some(focus) = focus else { return 0 };
+    let (x, z) = cell_of((root * world).cols[3].xyz());
+    (x - focus.0).abs().max((z - focus.1).abs())
+}
 
 /// The meshes of `pending`'s nodes, each once, in the nodes' order.
 fn mesh_order(document: &gltf::Document, pending: &[(usize, DMat4)]) -> Vec<usize> {
@@ -517,6 +561,10 @@ impl GltfScene {
             builds: Some(spawn_builder(&asset, Arc::clone(&build_queue))),
             build_queue,
             focus: None,
+            budget: None,
+            resident: HashMap::new(),
+            resident_bytes: 0,
+            full: false,
             clips: animation::load_clips(&asset.document, &asset.buffers),
             material_meshes: HashMap::new(),
             punctual_lights: HashMap::new(),
@@ -551,6 +599,20 @@ impl GltfScene {
         self
     }
 
+    /// Caps the GPU memory (bytes of geometry and textures, each counted once) the loaded nodes
+    /// hold. A node that doesn't fit unloads the cells farther from the focus than it, farthest
+    /// first; with none left, loading waits until the focus enters another cell. Skinned nodes and
+    /// nodes at or under an animated one stay loaded.
+    pub fn with_budget(mut self, bytes: u64) -> Self {
+        self.budget = Some(bytes);
+        self
+    }
+
+    /// Bytes of geometry and textures the loaded nodes hold (see `with_budget`).
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes
+    }
+
     /// Loads the nodes still to come nearest `eye` first, by streaming cell (`origin::CELL_SIZE`;
     /// ties keep their glTF order), and has their meshes built in that order. Cheap unless `eye`
     /// entered another cell.
@@ -560,11 +622,8 @@ impl GltfScene {
             return;
         }
         self.focus = Some(cell);
-        let root = self.root;
-        self.pending[self.next_node..].sort_by_cached_key(|(_, world)| {
-            let (x, z) = cell_of((root * *world).cols[3].xyz());
-            (x - cell.0).abs().max((z - cell.1).abs())
-        });
+        self.full = false;
+        self.sort_pending();
         let order = mesh_order(&self.asset.document, &self.pending[self.next_node..]);
         let mut queue = self.build_queue.lock().expect("gltf build queue poisoned");
         let mut queued: HashSet<usize> = queue.drain(..).collect();
@@ -604,8 +663,8 @@ impl GltfScene {
     }
 
     /// Inserts the meshes of up to `count` nodes into `world`, each placed at its node's world
-    /// transform, in order and as far as the `gltf_build` thread has built their meshes. Returns
-    /// `true` if more remain.
+    /// transform, in order and as far as the `gltf_build` thread has built their meshes and the
+    /// budget allows (`with_budget`). Returns `true` if more remain.
     pub fn load_batch(&mut self, world: &mut World, count: usize) -> bool {
         if !self.cameras_loaded {
             self.node_cameras = load_cameras(&self.asset.document, self.root, world);
@@ -622,17 +681,35 @@ impl GltfScene {
         if let Some(builds) = &self.builds {
             self.built_meshes.extend(builds.try_iter());
         }
-        let document = &self.asset.document;
-        let mesh_of = |node_index: usize| document.nodes().nth(node_index).and_then(|n| n.mesh()).map(|m| m.index());
-        let limit = (self.next_node + count).min(self.pending.len());
-        let end = (self.next_node..limit)
-            .find(|&i| mesh_of(self.pending[i].0).is_some_and(|m| !self.built_meshes.contains_key(&m)))
-            .unwrap_or(limit);
-        for &(node_index, transform) in &self.pending[self.next_node..end] {
-            let Some(node) = self.asset.document.nodes().nth(node_index) else { continue };
-            let Some(mesh) = node.mesh() else { continue };
+        let asset = Arc::clone(&self.asset);
+        for _ in 0..count {
+            if self.full {
+                break;
+            }
+            let Some(&(node_index, transform)) = self.pending.get(self.next_node) else { break };
+            let Some(node) = asset.document.nodes().nth(node_index) else {
+                self.next_node += 1;
+                continue;
+            };
+            let Some(mesh) = node.mesh() else {
+                self.next_node += 1;
+                continue;
+            };
+            let Some(primitives) = self.built_meshes.get(&mesh.index()) else { break };
+            let needs = resources(mesh.index(), primitives);
+            if !self.make_room(world, &needs, cell_distance(self.root, self.focus, transform)) {
+                self.full = true;
+                break;
+            }
+            for (resource, bytes) in needs {
+                let (bytes, users) = self.resident.entry(resource).or_insert((bytes, 0));
+                if *users == 0 {
+                    self.resident_bytes += *bytes;
+                }
+                *users += 1;
+            }
+            let primitives = &self.built_meshes[&mesh.index()];
             let skin = node.skin().map(|s| s.index()).filter(|&s| s < self.skins.len());
-            let Some(primitives) = self.built_meshes.get(&mesh.index()) else { continue };
             let keys = self.node_entities.entry(node_index).or_default();
             for (entity, material) in primitives.iter() {
                 let mut entity = entity.clone();
@@ -657,8 +734,8 @@ impl GltfScene {
                     self.material_meshes.entry(material).or_default().push(key);
                 }
             }
+            self.next_node += 1;
         }
-        self.next_node = end;
         if self.next_node >= self.pending.len() {
             self.built_meshes.clear();
             self.builds = None;
@@ -666,6 +743,88 @@ impl GltfScene {
         }
 
         !self.is_complete()
+    }
+
+    /// Sorts the nodes still to come by their distance to the focus, keeping ties in order.
+    fn sort_pending(&mut self) {
+        let (root, focus) = (self.root, self.focus);
+        self.pending[self.next_node..].sort_by_cached_key(|&(_, world)| cell_distance(root, focus, world));
+    }
+
+    /// Bytes of `needs` no loaded node holds yet.
+    fn missing(&self, needs: &HashMap<Resource, u64>) -> u64 {
+        needs.iter().filter(|(r, _)| !self.resident.contains_key(r)).map(|(_, &b)| b).sum()
+    }
+
+    /// Unloads the cells farther than `distance` from the focus, farthest first, until `needs`
+    /// fits in the budget, and puts their nodes back to load. False if it still doesn't fit.
+    fn make_room(&mut self, world: &mut World, needs: &HashMap<Resource, u64>, distance: i32) -> bool {
+        let Some(budget) = self.budget else { return true };
+        if self.resident_bytes + self.missing(needs) <= budget {
+            return true;
+        }
+        let pinned = self.pinned_nodes();
+        let mut cells: HashMap<Cell, (i32, Vec<usize>)> = HashMap::new();
+        for &(node, transform) in &self.pending[..self.next_node] {
+            let d = cell_distance(self.root, self.focus, transform);
+            if d > distance && !pinned.contains(&node) {
+                let cell = cell_of((self.root * transform).cols[3].xyz());
+                cells.entry(cell).or_insert((d, Vec::new())).1.push(node);
+            }
+        }
+        let mut cells: Vec<_> = cells.into_values().collect();
+        cells.sort_by_key(|&(d, _)| std::cmp::Reverse(d));
+
+        let nodes: Vec<_> = self.asset.document.nodes().collect();
+        let mut evicted = HashSet::new();
+        let mut removed = HashSet::new();
+        for (_, cell_nodes) in cells {
+            if self.resident_bytes + self.missing(needs) <= budget {
+                break;
+            }
+            for node in cell_nodes {
+                evicted.insert(node);
+                for key in self.node_entities.remove(&node).into_iter().flatten() {
+                    world.remove_entity(key);
+                    removed.insert(key);
+                }
+                let Some(mesh) = nodes[node].mesh().map(|m| m.index()) else { continue };
+                for resource in resources(mesh, &self.built_meshes[&mesh]).into_keys() {
+                    let Some((bytes, users)) = self.resident.get_mut(&resource) else { continue };
+                    *users -= 1;
+                    if *users == 0 {
+                        self.resident_bytes -= *bytes;
+                        self.resident.remove(&resource);
+                    }
+                }
+            }
+        }
+        for keys in self.material_meshes.values_mut() {
+            keys.retain(|k| !removed.contains(k));
+        }
+        let (gone, kept): (Vec<_>, Vec<_>) = self.pending.drain(..self.next_node).partition(|(n, _)| evicted.contains(n));
+        self.next_node = kept.len();
+        self.pending.splice(0..0, kept);
+        self.pending.extend(gone);
+        self.sort_pending();
+        self.resident_bytes + self.missing(needs) <= budget
+    }
+
+    /// Nodes eviction leaves loaded: skinned ones, and those at or under a node animation moved
+    /// (put back at their glTF transform, they would jump).
+    fn pinned_nodes(&self) -> HashSet<usize> {
+        let document = &self.asset.document;
+        let mut pinned: HashSet<usize> = document.nodes().filter(|n| n.skin().is_some()).map(|n| n.index()).collect();
+        let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) else { return pinned };
+        let mut stack: Vec<_> = scene.nodes().map(|n| (n, false)).collect();
+        while let Some((node, moved)) = stack.pop() {
+            let moved = moved || self.animated_nodes.contains_key(&node.index());
+            if moved {
+                pinned.insert(node.index());
+            }
+            stack.extend(node.children().map(|child| (child, moved)));
+        }
+        pinned
     }
 }
 
@@ -738,6 +897,40 @@ mod tests {
             loaded.extend(new);
         }
         assert_eq!(loaded, [2, 1, 0]);
+    }
+
+    #[test]
+    fn unloads_the_farthest_cells_to_stay_in_budget() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }, { "primitives": [{ "attributes": { "POSITION": 0 } }] }, { "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2] }],
+            "nodes": [{ "mesh": 0 }, { "mesh": 1, "translation": [300, 0, 0] }, { "mesh": 2, "translation": [600, 0, 0] }]
+        }"#;
+        let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mesh_bytes = (3 * size_of::<rendering::mesh::Vertex>() + 3 * 4) as u64;
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images })).with_budget(2 * mesh_bytes);
+        let mut world = World::default();
+        let load_until_settled = |scene: &mut GltfScene, world: &mut World| {
+            for _ in 0..10_000 {
+                scene.load_batch(world, 10);
+                std::thread::yield_now();
+            }
+            let mut nodes: Vec<usize> = scene.node_entities().keys().copied().collect();
+            nodes.sort();
+            (nodes, world.get_entities::<Mesh>().len(), scene.resident_bytes())
+        };
+
+        scene.set_focus(DVec3::new(610.0, 0.0, 0.0));
+        assert_eq!(load_until_settled(&mut scene, &mut world), (vec![1, 2], 2, 2 * mesh_bytes));
+        assert!(!scene.is_complete());
+
+        scene.set_focus(DVec3::new(-10.0, 0.0, 0.0));
+        assert_eq!(load_until_settled(&mut scene, &mut world), (vec![0, 1], 2, 2 * mesh_bytes));
     }
 
     #[test]

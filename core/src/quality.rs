@@ -66,6 +66,9 @@ pub struct QualityPreset {
     pub max_emissive_lights: u32,
     /// Skinned mesh triangles re-posed in the GI BVH per frame; 0 keeps their first pose.
     pub skin_refit_triangles: u32,
+    /// GPU memory (MiB) the streamed scene's geometry and textures may hold; past it the cells
+    /// farthest from the camera unload. Read by the player, not the renderer.
+    pub streaming_memory_mb: u32,
 }
 
 impl QualityPreset {
@@ -83,11 +86,11 @@ impl QualityPreset {
             QualityTier::Medium => (90, 96, 20, 24),
             QualityTier::High | QualityTier::Ultra => (100, 128, 32, 32),
         };
-        let skin_refit_triangles = match tier {
-            QualityTier::Low => 10_000,
-            QualityTier::Medium => 20_000,
-            QualityTier::High => 35_000,
-            QualityTier::Ultra => 50_000,
+        let (skin_refit_triangles, streaming_memory_mb) = match tier {
+            QualityTier::Low => (10_000, 1024),
+            QualityTier::Medium => (20_000, 1536),
+            QualityTier::High => (35_000, 2048),
+            QualityTier::Ultra => (50_000, 3072),
         };
         Self {
             ssr: true,
@@ -108,6 +111,7 @@ impl QualityPreset {
             max_shadowed_lights,
             max_emissive_lights,
             skin_refit_triangles,
+            streaming_memory_mb,
         }
     }
 }
