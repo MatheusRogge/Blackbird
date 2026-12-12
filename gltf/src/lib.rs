@@ -22,7 +22,10 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
 };
 use thiserror::Error;
 use ultraviolet::Vec4;
@@ -443,10 +446,11 @@ pub struct GltfScene {
     pending: Vec<(usize, DMat4)>,
     next_node: usize,
     cameras_loaded: bool,
-    textures: TextureCache,
     /// Primitives by glTF mesh, built once and cloned for each node using the mesh, so the nodes
     /// share their geometry (`Mesh::vertices` / `indices`). Dropped once loading is done.
     built_meshes: HashMap<usize, Vec<(Mesh, Option<usize>)>>,
+    /// Meshes the `gltf_build` thread has built (`spawn_builder`).
+    builds: Option<Receiver<BuiltMesh>>,
     node_entities: HashMap<usize, Vec<EntityKey>>,
     node_cameras: HashMap<usize, EntityKey>,
     node_emitters: HashMap<usize, EntityKey>,
@@ -469,9 +473,37 @@ pub struct GltfScene {
     rest_worlds: HashMap<usize, DMat4>,
 }
 
+type BuiltMesh = (usize, Vec<(Mesh, Option<usize>)>);
+
+/// A `gltf_build` thread building the meshes of `pending`'s nodes in that order, each once, off
+/// the game thread. It stops when the receiver is dropped.
+fn spawn_builder(asset: &Arc<GLTFAsset>, pending: &[(usize, DMat4)]) -> Receiver<BuiltMesh> {
+    let nodes: Vec<_> = asset.document.nodes().collect();
+    let mut seen = HashSet::new();
+    let order: Vec<usize> = pending.iter().filter_map(|&(n, _)| nodes.get(n)?.mesh()).map(|m| m.index()).filter(|&m| seen.insert(m)).collect();
+    let (tx, rx) = mpsc::channel();
+    let asset = Arc::clone(asset);
+    std::thread::Builder::new()
+        .name("gltf_build".into())
+        .spawn(move || {
+            let meshes: Vec<_> = asset.document.meshes().collect();
+            let mut textures = TextureCache::default();
+            for index in order {
+                let built = build_mesh_primitives(&asset.document, &meshes[index], &asset.buffers, &asset.images, &mut textures);
+                if tx.send((index, built)).is_err() {
+                    return;
+                }
+            }
+        })
+        .expect("failed to spawn the gltf_build thread");
+    rx
+}
+
 impl GltfScene {
     pub fn new(asset: Arc<GLTFAsset>) -> Self {
+        let pending = mesh_nodes(&asset.document);
         Self {
+            builds: Some(spawn_builder(&asset, &pending)),
             clips: animation::load_clips(&asset.document, &asset.buffers),
             material_meshes: HashMap::new(),
             punctual_lights: HashMap::new(),
@@ -479,7 +511,7 @@ impl GltfScene {
             node_lights: HashMap::new(),
             animated_nodes: HashMap::new(),
             originals: HashMap::new(),
-            pending: mesh_nodes(&asset.document),
+            pending,
             skins: asset.document.skins().map(|s| SkinData::read(&s, &asset.buffers)).collect(),
             skinned: Vec::new(),
             rest_worlds: {
@@ -493,7 +525,6 @@ impl GltfScene {
             asset,
             next_node: 0,
             cameras_loaded: false,
-            textures: TextureCache::default(),
             built_meshes: HashMap::new(),
             node_entities: HashMap::new(),
             node_cameras: HashMap::new(),
@@ -539,8 +570,9 @@ impl GltfScene {
         self.node_cameras.get(&camera::main_camera(&scene)?).copied()
     }
 
-    /// Inserts the meshes of up to `count` nodes into `world`, each placed at its
-    /// node's world transform. Returns `true` if more remain.
+    /// Inserts the meshes of up to `count` nodes into `world`, each placed at its node's world
+    /// transform, in order and as far as the `gltf_build` thread has built their meshes. Returns
+    /// `true` if more remain.
     pub fn load_batch(&mut self, world: &mut World, count: usize) -> bool {
         if !self.cameras_loaded {
             self.node_cameras = load_cameras(&self.asset.document, self.root, world);
@@ -554,16 +586,20 @@ impl GltfScene {
             self.cameras_loaded = true;
         }
 
-        let end = (self.next_node + count).min(self.pending.len());
+        if let Some(builds) = &self.builds {
+            self.built_meshes.extend(builds.try_iter());
+        }
+        let document = &self.asset.document;
+        let mesh_of = |node_index: usize| document.nodes().nth(node_index).and_then(|n| n.mesh()).map(|m| m.index());
+        let limit = (self.next_node + count).min(self.pending.len());
+        let end = (self.next_node..limit)
+            .find(|&i| mesh_of(self.pending[i].0).is_some_and(|m| !self.built_meshes.contains_key(&m)))
+            .unwrap_or(limit);
         for &(node_index, transform) in &self.pending[self.next_node..end] {
             let Some(node) = self.asset.document.nodes().nth(node_index) else { continue };
             let Some(mesh) = node.mesh() else { continue };
             let skin = node.skin().map(|s| s.index()).filter(|&s| s < self.skins.len());
-            let (document, buffers, images, textures) = (&self.asset.document, &self.asset.buffers, &self.asset.images, &mut self.textures);
-            let primitives = self
-                .built_meshes
-                .entry(mesh.index())
-                .or_insert_with(|| build_mesh_primitives(document, &mesh, buffers, images, textures));
+            let Some(primitives) = self.built_meshes.get(&mesh.index()) else { continue };
             let keys = self.node_entities.entry(node_index).or_default();
             for (entity, material) in primitives.iter() {
                 let mut entity = entity.clone();
@@ -592,6 +628,7 @@ impl GltfScene {
         self.next_node = end;
         if self.next_node >= self.pending.len() {
             self.built_meshes.clear();
+            self.builds = None;
             self.rest_worlds.clear();
         }
 

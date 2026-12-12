@@ -17,7 +17,7 @@ gltf::external_uri(uri) -> Option<Cow<str>>   // percent-decoded relative URI, N
 pub struct GltfScene;
 GltfScene::new(Arc<GLTFAsset>)
 scene.with_root(DMat4) -> GltfScene       // place the whole scene under a transform (a placed model)
-scene.load_batch(&mut World, count) -> bool   // true while more mesh nodes remain
+scene.load_batch(&mut World, count) -> bool   // true while more mesh nodes remain; spawns only nodes whose meshes the gltf_build thread has built
                                               // each glTF mesh is built once and cloned per node, so nodes share geometry (instanced draws)
 scene.is_complete() -> bool
 scene.node_entities() -> &HashMap<usize, Vec<EntityKey>>   // glTF node index → its mesh entities
@@ -68,7 +68,7 @@ Objects the editor places besides glTF nodes, as root `extras.blackbird_objects`
 `GltfScene` spreads the work across frames so a large scene doesn't stall the game thread:
 1. On the first `load_batch`, every node with `blackbird_particles` becomes a `ParticleEmitter` at its world transform (× the root; seeded by node index), and every perspective camera node in the scene becomes a `rendering::camera::Camera` at the node's world transform, looking down its −Z with +Y up. A missing aspect ratio follows the viewport, a missing `zfar` becomes `camera::INFINITE_FAR`, and exposure comes from the camera's physical settings (else 1). `node_cameras()` maps node index → camera entity, and `main_camera()` resolves the scene's marked camera, which starts `active`.
 2. `GltfScene::new` walks the default scene (or the first scene, or every root node if there are no scenes) depth-first and records each node that has a mesh, together with its **world matrix** (parent × local).
-3. Each call converts the meshes of up to `count` of those nodes. **Each primitive becomes one `rendering::mesh::Mesh` entity** with `transform` set to the node's world matrix. Vertices stay in mesh-local space. A mesh used by several nodes is created once per node.
+3. `GltfScene::new` also starts a `gltf_build` thread (`spawn_builder`, a plain `std::thread`: a panic in `rayon::spawn` aborts) that builds each glTF mesh's primitives once, in the order of those nodes, and sends them back over an mpsc channel; it stops when the scene is dropped. Each `load_batch` spawns up to `count` of the nodes, in order, stopping at the first whose mesh isn't built yet, so the game thread only clones built meshes into entities. **Each primitive becomes one `rendering::mesh::Mesh` entity** with `transform` set to the node's world matrix. Vertices stay in mesh-local space. A mesh used by several nodes is created once per node. A loop like `while scene.load_batch(..) {}` spins until the thread catches up.
 
 Primitive conversion (`build_mesh_primitives`):
 - Reads positions (a primitive without them is skipped), normals, `COLOR_0`, `TEXCOORD_0`, tangents. Missing attributes get defaults: color white, normal zero, tangent `+X`.
