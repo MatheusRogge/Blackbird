@@ -21,6 +21,9 @@ const INITIAL_VERTICES: u32 = 256 * 1024;
 const INITIAL_INDICES: u32 = 1024 * 1024;
 const INITIAL_INSTANCES: u32 = 1024;
 const INITIAL_WEIGHTS: u32 = 64 * 1024;
+/// New geometry uploaded per `sync` (bytes); meshes past it wait for the next frame, so a burst of
+/// loading doesn't stall one. A single larger mesh still goes up alone.
+const UPLOAD_BUDGET: u64 = 16 << 20;
 
 const SKINNING_SHADER: &str = include_str!("skinning.wgsl");
 const SKINNING_WORKGROUP: u32 = 64;
@@ -73,7 +76,7 @@ pub struct MeshDraw {
     pub instance: u32,
     /// Local-space bounds of the vertices.
     pub bounds: Aabb,
-    /// Equal for meshes sharing vertex and index data (until the arena grows), so draws can be
+    /// Equal for meshes sharing vertex and index data, so draws can be
     /// grouped into one instanced call.
     pub geometry: u32,
 }
@@ -99,8 +102,8 @@ fn skin_key(mesh: &Mesh) -> Option<usize> {
 }
 
 struct Geometry {
-    vertex: Allocation,
-    index: Allocation,
+    vertex: Slot,
+    index: Slot,
     id: u32,
     base_vertex: i32,
     indices: Range<u32>,
@@ -112,7 +115,7 @@ struct Geometry {
 
 /// A skin's per-vertex weights, by the address of their `Arc`, shared like `Geometry`.
 struct Weights {
-    allocation: Allocation,
+    allocation: Slot,
     /// Joints the weights reference: the matrices a skin must supply.
     joint_count: u32,
     users: u32,
@@ -122,8 +125,8 @@ struct Weights {
 /// A skinned mesh's own vertex range, which `skin` writes from its bind pose every frame, and a
 /// second one holding last frame's positions there.
 struct Skinned {
-    output: Allocation,
-    previous: Allocation,
+    output: Slot,
+    previous: Slot,
     /// `output` holds a pose (the first skinning has nothing to move to `previous`).
     posed: bool,
     weights: usize,
@@ -195,52 +198,101 @@ impl Skinning {
     }
 }
 
+/// An element range in a `Pool`.
+#[derive(Clone, Copy)]
+struct Slot {
+    offset: u32,
+    region: usize,
+    allocation: Allocation,
+}
+
+/// A buffer sub-allocated in regions: growing copies the buffer into a bigger one on the GPU and
+/// adds a region for the new space, so live data keeps its offsets.
 struct Pool {
+    label: &'static str,
+    usage: wgpu::BufferUsages,
     buffer: wgpu::Buffer,
-    allocator: Allocator,
+    /// Each region's first element and its allocator.
+    regions: Vec<(u32, Allocator)>,
     capacity: u32,
     used: u32,
     stride: u64,
+    /// Times the buffer was replaced.
+    grows: u64,
 }
 
 impl Pool {
-    fn new(device: &wgpu::Device, label: &str, usage: wgpu::BufferUsages, stride: u64, capacity: u32) -> Self {
+    fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages, stride: u64, capacity: u32) -> Self {
+        let usage = usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         Self {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: capacity as u64 * stride,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            allocator: Allocator::new(capacity),
+            buffer: Self::create(device, label, usage, stride, capacity),
+            label,
+            usage,
+            regions: vec![(0, Allocator::new(capacity))],
             capacity,
             used: 0,
             stride,
+            grows: 0,
         }
     }
 
-    fn alloc(&mut self, queue: &wgpu::Queue, data: &[u8]) -> Option<Allocation> {
-        let allocation = self.reserve((data.len() as u64 / self.stride) as u32)?;
-        queue.write_buffer(&self.buffer, allocation.offset as u64 * self.stride, data);
-        Some(allocation)
+    fn create(device: &wgpu::Device, label: &str, usage: wgpu::BufferUsages, stride: u64, capacity: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: capacity as u64 * stride, usage, mapped_at_creation: false })
     }
 
-    /// Room for `count` elements, left as it is.
-    fn reserve(&mut self, count: u32) -> Option<Allocation> {
-        let allocation = self.allocator.allocate(count)?;
-        self.used += self.allocator.allocation_size(allocation);
-        Some(allocation)
+    fn alloc(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> Option<Slot> {
+        let slot = self.reserve(device, queue, (data.len() as u64 / self.stride) as u32)?;
+        queue.write_buffer(&self.buffer, slot.offset as u64 * self.stride, data);
+        Some(slot)
     }
 
-    fn free(&mut self, allocation: Allocation) {
-        self.used -= self.allocator.allocation_size(allocation);
-        self.allocator.free(allocation);
+    /// Room for `count` elements, left as it is; grows the pool if none is free.
+    fn reserve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, count: u32) -> Option<Slot> {
+        loop {
+            for (region, (base, allocator)) in self.regions.iter_mut().enumerate() {
+                if let Some(allocation) = allocator.allocate(count) {
+                    self.used += allocator.allocation_size(allocation);
+                    return Some(Slot { offset: *base + allocation.offset, region, allocation });
+                }
+            }
+            if !self.grow(device, queue, count) {
+                log::error!("{} cannot fit {count} more elements", self.label);
+                return None;
+            }
+        }
+    }
+
+    /// Adds room for at least `count` elements (and at least doubles), copying the old buffer
+    /// over in a submission of its own, so the frame's earlier writes to it land first.
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, count: u32) -> bool {
+        // The allocator rounds sizes up to its bins, by up to an eighth.
+        let added = self.capacity.max(count.saturating_add(count / 8 + 64));
+        let capacity = self.capacity.saturating_add(added);
+        if capacity == self.capacity {
+            return false;
+        }
+        let buffer = Self::create(device, self.label, self.usage, self.stride, capacity);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(self.label) });
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &buffer, 0, self.capacity as u64 * self.stride);
+        queue.submit([encoder.finish()]);
+        self.regions.push((self.capacity, Allocator::new(capacity - self.capacity)));
+        self.buffer = buffer;
+        self.capacity = capacity;
+        self.grows += 1;
+        true
+    }
+
+    fn free(&mut self, slot: Slot) {
+        let allocator = &mut self.regions[slot.region].1;
+        self.used -= allocator.allocation_size(slot.allocation);
+        allocator.free(slot.allocation);
     }
 }
 
 /// Vertex and index data for every `Mesh` in the world, sub-allocated from one vertex buffer and
-/// one index buffer that grow on demand, plus a storage buffer of per-mesh models rewritten every
-/// frame. Meshes sharing their `vertices` and `indices` `Arc`s share one upload. Draw with
+/// one index buffer that grow on demand (`Pool`), plus a storage buffer of per-mesh models
+/// rewritten every frame. Meshes sharing their `vertices` and `indices` `Arc`s share one upload,
+/// and each `sync` uploads at most `UPLOAD_BUDGET` of new geometry. Draw with
 /// `draw_indexed(draw.indices, draw.base_vertex, draw.instances())` after binding both buffers and
 /// the instance buffer.
 pub struct GeometryArena {
@@ -354,14 +406,15 @@ impl GeometryArena {
             keep
         });
 
+        let mut uploaded = 0;
         for handle in &meshes {
+            if uploaded >= UPLOAD_BUDGET {
+                break;
+            }
             if self.meshes.contains_key(&handle.id) || handle.entity.indices.is_empty() {
                 continue;
             }
-            if !self.insert(queue, handle.id, handle.entity) {
-                self.grow(device, queue, &meshes);
-                break;
-            }
+            uploaded += self.insert(device, queue, handle.id, handle.entity).unwrap_or(0);
         }
 
         let (vertices, indices) = (&mut self.vertices, &mut self.indices);
@@ -469,18 +522,19 @@ impl GeometryArena {
         }
     }
 
-    /// Gives `key` an instance slot on `mesh`'s geometry, uploading it if it's new. `false` if it
-    /// doesn't fit.
-    fn insert(&mut self, queue: &wgpu::Queue, key: EntityKey, mesh: &Mesh) -> bool {
+    /// Gives `key` an instance slot on `mesh`'s geometry, uploading it if it's new. The bytes
+    /// uploaded, or `None` if it doesn't fit.
+    fn insert(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: EntityKey, mesh: &Mesh) -> Option<u64> {
         let geometry_key = geometry_key(mesh);
+        let mut uploaded = 0;
         if !self.geometries.contains_key(&geometry_key) {
-            let Some(vertex) = self.vertices.alloc(queue, mesh.get_vertex_buffer_content()) else {
-                return false;
-            };
-            let Some(index) = self.indices.alloc(queue, mesh.get_indices_buffer_content()) else {
+            let (vertices, indices) = (mesh.get_vertex_buffer_content(), mesh.get_indices_buffer_content());
+            let vertex = self.vertices.alloc(device, queue, vertices)?;
+            let Some(index) = self.indices.alloc(device, queue, indices) else {
                 self.vertices.free(vertex);
-                return false;
+                return None;
             };
+            uploaded += (vertices.len() + indices.len()) as u64;
             self.next_geometry += 1;
             self.geometries.insert(
                 geometry_key,
@@ -499,14 +553,16 @@ impl GeometryArena {
         let skin = match (&mesh.skin, skin_key(mesh)) {
             (Some(skin), Some(weights_key)) => {
                 if !self.skin_weights.contains_key(&weights_key) {
-                    let Some(allocation) = self.weights.alloc(queue, bytemuck::cast_slice(&skin.weights)) else { return false };
+                    let data = bytemuck::cast_slice(&skin.weights);
+                    let allocation = self.weights.alloc(device, queue, data)?;
+                    uploaded += data.len() as u64;
                     let joint_count = skin.weights.iter().flat_map(|w| w.joints).max().map_or(0, |j| j + 1);
                     self.skin_weights.insert(weights_key, Weights { allocation, joint_count, users: 0, _data: Arc::clone(&skin.weights) });
                 }
-                let Some(output) = self.vertices.reserve(mesh.vertices.len() as u32) else { return false };
-                let Some(previous) = self.vertices.reserve(mesh.vertices.len() as u32) else {
+                let output = self.vertices.reserve(device, queue, mesh.vertices.len() as u32)?;
+                let Some(previous) = self.vertices.reserve(device, queue, mesh.vertices.len() as u32) else {
                     self.vertices.free(output);
-                    return false;
+                    return None;
                 };
                 self.skin_weights.get_mut(&weights_key).expect("inserted above").users += 1;
                 self.next_geometry += 1;
@@ -541,46 +597,7 @@ impl GeometryArena {
             ),
         };
         self.meshes.insert(key, MeshSlot { geometry: geometry_key, skin, draw, transform: mesh.transform });
-        true
-    }
-
-    /// Rebuilds both buffers bigger and re-uploads every live mesh's geometry, which also
-    /// compacts away fragmentation.
-    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[EntityHandle<'_, Mesh>]) {
-        let unique: HashMap<GeometryKey, &Mesh> = meshes.iter().map(|h| (geometry_key(h.entity), h.entity)).collect();
-        let skinned = meshes.iter().filter_map(|h| h.entity.skin.as_ref().map(|s| (h.entity.vertices.len() as u64, s)));
-        // Skinned meshes take two ranges: this frame's pose and last frame's.
-        let needed_vertices: u64 = unique.values().map(|m| m.vertices.len() as u64).sum::<u64>() + 2 * skinned.clone().map(|(n, _)| n).sum::<u64>();
-        let needed_indices: u64 = unique.values().map(|m| m.indices.len() as u64).sum();
-        let unique_weights: HashMap<usize, u64> = skinned.map(|(_, s)| (Arc::as_ptr(&s.weights) as *const () as usize, s.weights.len() as u64)).collect();
-        let needed_weights: u64 = unique_weights.values().sum();
-
-        let mut vertex_cap = grown_capacity(self.vertices.capacity, needed_vertices);
-        let mut index_cap = grown_capacity(self.indices.capacity, needed_indices);
-        let mut weight_cap = grown_capacity(self.weights.capacity, needed_weights);
-        let generation = self.generation + 1;
-        let instance_cap = self.instance_capacity;
-
-        loop {
-            *self = Self::with_capacity(device, vertex_cap, index_cap, weight_cap, instance_cap);
-            self.generation = generation;
-
-            let fits = meshes
-                .iter()
-                .filter(|h| !h.entity.indices.is_empty())
-                .all(|h| self.insert(queue, h.id, h.entity));
-            if fits {
-                return;
-            }
-
-            if vertex_cap == u32::MAX && index_cap == u32::MAX {
-                log::error!("geometry arena cannot fit the scene; some meshes are not drawn");
-                return;
-            }
-            vertex_cap = vertex_cap.saturating_mul(2);
-            index_cap = index_cap.saturating_mul(2);
-            weight_cap = weight_cap.saturating_mul(2);
-        }
+        Some(uploaded)
     }
 
     pub fn get(&self, key: EntityKey) -> Option<&MeshDraw> {
@@ -602,7 +619,7 @@ impl GeometryArena {
     /// Bumped every time a backing buffer is replaced. Rebuild bind groups that
     /// reference `instance_buffer()` when it changes.
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.generation + self.vertices.grows + self.indices.grows
     }
 
     pub fn vertex_usage(&self) -> (u32, u32) {
@@ -638,31 +655,5 @@ fn gpu_model(mesh: &Mesh, origin: RenderOrigin) -> GpuModel {
         sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],
         subsurface: [m.subsurface_color[0], m.subsurface_color[1], m.subsurface_color[2], m.subsurface_radius],
         hair: m.hair.map_or([0.0; 4], |h| [1.0, h.direction, h.shift, 0.0]),
-    }
-}
-
-/// Doubles, or jumps straight to `needed` plus allocator rounding slack.
-fn grown_capacity(current: u32, needed: u64) -> u32 {
-    let with_slack = needed + needed / 8;
-    (current as u64 * 2).max(with_slack).min(u32::MAX as u64) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grows_at_least_double() {
-        assert_eq!(grown_capacity(1024, 100), 2048);
-    }
-
-    #[test]
-    fn grows_to_fit_large_request() {
-        assert_eq!(grown_capacity(1024, 8000), 9000);
-    }
-
-    #[test]
-    fn clamps_to_u32() {
-        assert_eq!(grown_capacity(u32::MAX, 1), u32::MAX);
     }
 }
