@@ -10,7 +10,7 @@ struct BvhInfo {
     node_count: u32,
     tri_count:  u32,
     enabled:    u32,
-    static_root: u32,
+    _pad: u32,
 }
 
 struct BvhTriangle {

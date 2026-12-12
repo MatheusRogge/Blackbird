@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use bytemuck::bytes_of;
 use engine_core::world::World;
-use ultraviolet::{DMat4, DVec4, Mat4, Vec3};
+use ultraviolet::{DMat4, DVec3, DVec4, Mat4, Vec3};
 
 use engine_core::entity::EntityKey;
 
@@ -25,6 +25,28 @@ use crate::{
 
 /// Frames a mesh that moved must stay still before it goes back into the static BLAS.
 const SETTLE_FRAMES: u32 = 120;
+/// Still meshes are merged into one static BLAS per cell of this grid (m, in XZ), by the centre of
+/// their bounds, so a change rebuilds its cell alone. A divisor of `ORIGIN_CELL`.
+const CELL_SIZE: f64 = 128.0;
+
+type Cell = (i32, i32);
+
+fn cell_of(transform: DMat4, center: Vec3) -> Cell {
+    let p = transform.transform_point3(crate::origin::dvec3(center));
+    ((p.x / CELL_SIZE).floor() as i32, (p.z / CELL_SIZE).floor() as i32)
+}
+
+/// A cell's corner: its static BLAS is built relative to it, so f32 keeps its precision however
+/// far the cell is from the world's origin.
+fn cell_origin((x, z): Cell) -> DVec3 {
+    DVec3::new(x as f64 * CELL_SIZE, 0.0, z as f64 * CELL_SIZE)
+}
+
+/// The centre of the mesh's local bounds.
+fn local_center(mesh: &Mesh) -> Vec3 {
+    let bounds = Aabb::from_points(mesh.vertices.iter().map(|v| Vec3::from(v.position)));
+    (bounds.min + bounds.max) * 0.5
+}
 
 const NODE_SIZE: u64 = std::mem::size_of::<BvhNode>() as u64;
 const TRI_SIZE: u64 = std::mem::size_of::<GpuTriangle>() as u64;
@@ -117,6 +139,9 @@ struct SkinResult {
 struct Tracked {
     transform: DMat4,
     geometry: Geometry,
+    center: Vec3,
+    /// The cell whose static BLAS should hold it: set while it is still.
+    cell: Option<Cell>,
     still_frames: u32,
     emissive: u32,
     /// The frame it was last seen in, to drop meshes that went.
@@ -133,8 +158,9 @@ struct StaticMember {
     triangles: Vec<u32>,
 }
 
-/// Every still mesh, merged in world space: tracing it costs what a flat BVH does, which a TLAS
-/// over overlapping per-mesh BLASes didn't (the corridor's `reflection_trace` 4.4 → 7.0 ms).
+/// A cell's still meshes, merged relative to its corner: tracing it costs what a flat BVH does,
+/// which a TLAS over overlapping per-mesh BLASes didn't (the corridor's `reflection_trace`
+/// 4.4 → 7.0 ms).
 struct StaticBlas {
     blas: Blas,
     members: HashMap<EntityKey, StaticMember>,
@@ -148,15 +174,26 @@ struct Instance {
     transform: Mat4,
 }
 
-/// Snapshots of the still meshes (with their packed emissive) for the `bvh_build` thread.
-struct StaticRequest(Vec<(EntityKey, Mesh, u32)>);
+/// Snapshots of a cell's still meshes (with their packed emissive) for the `bvh_build` thread,
+/// numbered to match the build that answers it.
+struct StaticRequest {
+    cell: Cell,
+    serial: u64,
+    meshes: Vec<(EntityKey, Mesh, u32)>,
+}
+
+struct StaticBuild {
+    cell: Cell,
+    serial: u64,
+    blas: StaticBlas,
+}
 
 pub struct BvhOutputs {
     pub nodes_id: ResourceId,
     pub tris_id: ResourceId,
     pub info_id: ResourceId,
     pub instances_id: ResourceId,
-    /// Nodes of the static BLAS, which the debug overlay draws from `BvhInfo::static_root`.
+    /// Nodes of the TLAS, which the debug overlay draws.
     pub node_count: Arc<AtomicU32>,
     /// Whether the TLAS has any instance to trace.
     pub ready: Arc<AtomicBool>,
@@ -170,14 +207,18 @@ pub struct BvhUploadPass {
     instances_id: ResourceId,
     tracked: HashMap<EntityKey, Tracked>,
     frame: u64,
-    static_blas: Option<StaticBlas>,
-    /// Whether the set of still meshes changed since the last request to the builder.
-    still_changed: bool,
-    /// A static build was requested and hasn't arrived.
-    awaiting_build: bool,
+    /// Static BLASes by cell; a cell without still meshes has none.
+    static_blases: HashMap<Cell, StaticBlas>,
+    /// Cells whose still meshes changed since the last requests to the builder.
+    dirty: HashSet<Cell>,
+    /// The latest request per cell whose build hasn't arrived.
+    awaiting: HashMap<Cell, u64>,
+    next_serial: u64,
+    /// A static build arrived.
+    built_once: bool,
     requests: Sender<StaticRequest>,
     /// In a mutex only because passes must be `Sync`: the render thread alone takes from it.
-    builds: Mutex<Receiver<StaticBlas>>,
+    builds: Mutex<Receiver<StaticBuild>>,
     /// Next free BLAS node (relative to `TLAS_NODES`) and triangle in the buffers.
     cursor: (u32, u32),
     /// The uploaded TLAS and its instances.
@@ -234,9 +275,11 @@ impl BvhUploadPass {
                 instances_id,
                 tracked: HashMap::new(),
                 frame: 0,
-                static_blas: None,
-                still_changed: false,
-                awaiting_build: false,
+                static_blases: HashMap::new(),
+                dirty: HashSet::new(),
+                awaiting: HashMap::new(),
+                next_serial: 0,
+                built_once: false,
                 requests,
                 builds: Mutex::new(builds),
                 cursor: (0, 0),
@@ -298,32 +341,35 @@ impl Pass for BvhUploadPass {
         for handle in &handles {
             let mesh = handle.entity;
             let emissive = emissive_of(handle.id, mesh, &emitters, &mut self.texture_means);
-            let tracked = self.tracked.entry(handle.id).or_insert_with(|| {
-                self.still_changed = true;
-                Tracked {
-                    transform: mesh.transform,
-                    geometry: geometry_of(mesh),
-                    // Skinned meshes never go into the static BLAS: their pose changes it.
-                    still_frames: if mesh.skin.is_some() { 0 } else { SETTLE_FRAMES },
-                    emissive,
-                    seen: frame,
-                    own: None,
-                }
+            let tracked = self.tracked.entry(handle.id).or_insert_with(|| Tracked {
+                transform: mesh.transform,
+                geometry: geometry_of(mesh),
+                center: local_center(mesh),
+                cell: None,
+                // Skinned meshes never go into the static BLAS: their pose changes it.
+                still_frames: if mesh.skin.is_some() { 0 } else { SETTLE_FRAMES },
+                emissive,
+                seen: frame,
+                own: None,
             });
             tracked.seen = frame;
-            let was_still = tracked.still_frames >= SETTLE_FRAMES;
             if tracked.transform == mesh.transform && mesh.skin.is_none() {
                 tracked.still_frames = tracked.still_frames.saturating_add(1);
             } else {
                 tracked.transform = mesh.transform;
                 tracked.still_frames = 0;
             }
-            let still = tracked.still_frames >= SETTLE_FRAMES;
             if !same_geometry(&tracked.geometry, mesh) {
                 tracked.geometry = geometry_of(mesh);
-                self.still_changed |= still;
+                tracked.center = local_center(mesh);
+                self.dirty.extend(tracked.cell);
             }
-            self.still_changed |= still != was_still;
+            let cell = (tracked.still_frames >= SETTLE_FRAMES).then(|| cell_of(mesh.transform, tracked.center));
+            if cell != tracked.cell {
+                self.dirty.extend(tracked.cell);
+                self.dirty.extend(cell);
+                tracked.cell = cell;
+            }
             if tracked.emissive != emissive {
                 tracked.emissive = emissive;
                 emissive_changed.push(handle.id);
@@ -335,8 +381,8 @@ impl Pass for BvhUploadPass {
                     let _ = self.skin_jobs.send(SkinJob::Forget(pose.id));
                 }
             }
+            self.dirty.extend(self.tracked.values().filter(|t| t.seen != frame).filter_map(|t| t.cell));
             self.tracked.retain(|_, t| t.seen == frame);
-            self.still_changed = true;
             let textures: HashSet<u64> = handles
                 .iter()
                 .flat_map(|h| [&h.entity.albedo_texture, &h.entity.metallic_roughness_texture, &h.entity.emissive_texture])
@@ -345,31 +391,46 @@ impl Pass for BvhUploadPass {
             self.texture_means.retain(|(id, _), _| textures.contains(id));
         }
 
-        if std::mem::take(&mut self.still_changed) {
-            let snapshot = handles
-                .iter()
-                .filter_map(|h| {
-                    let tracked = &self.tracked[&h.id];
-                    (tracked.still_frames >= SETTLE_FRAMES).then(|| (h.id, h.entity.clone(), tracked.emissive))
-                })
-                .collect();
-            if self.requests.send(StaticRequest(snapshot)).is_err() {
-                log::error!("bvh_upload: the bvh_build thread is gone");
-            } else {
-                self.awaiting_build = true;
+        if !self.dirty.is_empty() {
+            let mut snapshots: HashMap<Cell, Vec<(EntityKey, Mesh, u32)>> = self.dirty.drain().map(|c| (c, Vec::new())).collect();
+            for h in &handles {
+                let tracked = &self.tracked[&h.id];
+                if let Some(meshes) = tracked.cell.and_then(|c| snapshots.get_mut(&c)) {
+                    meshes.push((h.id, h.entity.clone(), tracked.emissive));
+                }
+            }
+            for (cell, meshes) in snapshots {
+                self.next_serial += 1;
+                if self.requests.send(StaticRequest { cell, serial: self.next_serial, meshes }).is_err() {
+                    log::error!("bvh_upload: the bvh_build thread is gone");
+                    break;
+                }
+                self.awaiting.insert(cell, self.next_serial);
             }
         }
-        // The first build is waited for: DDGI started on an empty BVH and settled elsewhere
-        // (Sponza's indirect light darker for good). Later ones replace it when they're done.
+        // The first builds are waited for: DDGI started on an empty BVH and settled elsewhere
+        // (Sponza's indirect light darker for good). Later ones replace theirs when they're done.
         let builds = self.builds.lock().expect("bvh builds poisoned");
-        let built = if self.static_blas.is_none() && self.awaiting_build { builds.recv().ok() } else { builds.try_iter().last() };
-        drop(builds);
-        if built.is_some() {
-            self.awaiting_build = false;
+        let mut built: Vec<StaticBuild> = builds.try_iter().collect();
+        let answered = |built: &[StaticBuild], (cell, serial): (&Cell, &u64)| built.iter().any(|b| b.cell == *cell && b.serial == *serial);
+        while !self.built_once && !self.awaiting.iter().all(|a| answered(&built, a)) {
+            let Ok(build) = builds.recv() else { break };
+            built.push(build);
         }
-        let new_static = built.is_some();
-        if let Some(built) = built {
-            self.static_blas = Some(built);
+        drop(builds);
+        let mut refresh = emissive_changed;
+        for StaticBuild { cell, serial, blas } in built {
+            self.built_once = true;
+            if self.awaiting.get(&cell) == Some(&serial) {
+                self.awaiting.remove(&cell);
+            }
+            // A new static BLAS carries the emissives of when it was requested.
+            refresh.extend(blas.members.keys().copied());
+            if blas.members.is_empty() {
+                self.static_blases.remove(&cell);
+            } else {
+                self.static_blases.insert(cell, blas);
+            }
         }
 
         for handle in &handles {
@@ -380,9 +441,9 @@ impl Pass for BvhUploadPass {
             if !moving && tracked.own.is_none() {
                 continue;
             }
-            let in_static = self
-                .static_blas
-                .as_ref()
+            let in_static = tracked
+                .cell
+                .and_then(|c| self.static_blases.get(&c))
                 .and_then(|s| s.members.get(&handle.id))
                 .is_some_and(|m| m.transform == mesh.transform && same_geometry(&m.geometry, mesh));
             if in_static {
@@ -412,18 +473,16 @@ impl Pass for BvhUploadPass {
         self.refit_skins(queue, nodes_buf, tris_buf, &handles);
 
         self.place(queue, nodes_buf, tris_buf);
-        // A new static BLAS carries the emissives of when it was requested.
-        let refresh = if new_static { self.static_blas.iter().flat_map(|s| s.members.keys().copied()).collect() } else { emissive_changed };
         self.refresh_emissive(queue, tris_buf, &refresh);
 
-        // Origin-relative, like the rest of the GPU's world: the static BLAS (built in world space)
-        // moves with the origin through its instance, so it isn't rebuilt when the origin moves.
+        // Origin-relative, like the rest of the GPU's world: each static BLAS (built relative to its
+        // cell) moves with the origin through its instance, so it isn't rebuilt when the origin moves.
         let instance =
             |blas: &Blas, transform: DMat4| blas.root().map(|root| Instance { root, bounds: blas.bounds, transform: ctx.origin.matrix(transform) });
         let mut instances: Vec<Instance> = self
-            .static_blas
+            .static_blases
             .iter()
-            .filter_map(|s| instance(&s.blas, DMat4::identity()))
+            .filter_map(|(&cell, s)| instance(&s.blas, DMat4::from_translation(cell_origin(cell))))
             .chain(self.tracked.values().filter_map(|t| t.own.as_ref().and_then(|o| instance(&o.blas, t.transform))))
             .collect();
         if instances.len() as u64 > MAX_BVH_INSTANCES {
@@ -438,7 +497,7 @@ impl Pass for BvhUploadPass {
 
 impl BvhUploadPass {
     fn blases(&mut self) -> impl Iterator<Item = &mut Blas> {
-        self.static_blas.iter_mut().map(|s| &mut s.blas).chain(self.tracked.values_mut().filter_map(|t| t.own.as_mut().map(|o| &mut o.blas)))
+        self.static_blases.values_mut().map(|s| &mut s.blas).chain(self.tracked.values_mut().filter_map(|t| t.own.as_mut().map(|o| &mut o.blas)))
     }
 
     /// Applies the refits the `bvh_skin` thread finished, writing each BLAS in place if it is placed,
@@ -537,7 +596,7 @@ impl BvhUploadPass {
         for key in keys {
             let Some(tracked) = self.tracked.get_mut(key) else { continue };
             let emissive = tracked.emissive;
-            if let Some(s) = &mut self.static_blas
+            if let Some(s) = tracked.cell.and_then(|c| self.static_blases.get_mut(&c))
                 && let Some(member) = s.members.get_mut(key)
                 && member.emissive != emissive
             {
@@ -591,10 +650,9 @@ impl BvhUploadPass {
             .collect();
         nodes.write(queue, bytemuck::cast_slice(&tree.nodes));
         instances.write(queue, bytemuck::cast_slice(&ordered));
-        let static_blas = self.static_blas.as_ref().map(|s| &s.blas);
         let tri_count = self
-            .static_blas
-            .iter()
+            .static_blases
+            .values()
             .map(|s| &s.blas)
             .chain(self.tracked.values().filter_map(|t| t.own.as_ref().map(|o| &o.blas)))
             .filter(|b| b.root().is_some())
@@ -606,10 +664,10 @@ impl BvhUploadPass {
                 node_count: tree.nodes.len() as u32,
                 tri_count,
                 enabled: u32::from(!ordered.is_empty()),
-                static_root: static_blas.and_then(Blas::root).unwrap_or(0),
+                _pad: 0,
             }),
         );
-        self.node_count.store(static_blas.filter(|b| b.root().is_some()).map_or(0, |b| b.nodes.len() as u32), Ordering::Relaxed);
+        self.node_count.store(tree.nodes.len() as u32, Ordering::Relaxed);
         self.ready.store(!ordered.is_empty(), Ordering::Relaxed);
         self.tlas = Some((tree, state));
     }
@@ -648,20 +706,24 @@ fn spawn_skinner() -> (Sender<SkinJob>, Receiver<SkinResult>) {
     (job_tx, result_rx)
 }
 
-/// The `bvh_build` thread: builds the static BLAS of the latest request, skipping older ones.
-fn spawn_builder() -> (Sender<StaticRequest>, Receiver<StaticBlas>) {
+/// The `bvh_build` thread: builds each cell's static BLAS from its latest request, skipping older
+/// ones.
+fn spawn_builder() -> (Sender<StaticRequest>, Receiver<StaticBuild>) {
     let (request_tx, request_rx) = mpsc::channel::<StaticRequest>();
     let (build_tx, build_rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("bvh_build".into())
         .spawn(move || {
             let mut means = TextureMeans::new();
-            while let Ok(mut request) = request_rx.recv() {
-                while let Ok(newer) = request_rx.try_recv() {
-                    request = newer;
+            while let Ok(first) = request_rx.recv() {
+                let mut latest: HashMap<Cell, StaticRequest> = HashMap::new();
+                for request in std::iter::once(first).chain(request_rx.try_iter()) {
+                    latest.insert(request.cell, request);
                 }
-                if build_tx.send(build_static(request, &mut means)).is_err() {
-                    break;
+                for request in latest.into_values() {
+                    if build_tx.send(build_static(request, &mut means)).is_err() {
+                        return;
+                    }
                 }
             }
         })
@@ -669,14 +731,9 @@ fn spawn_builder() -> (Sender<StaticRequest>, Receiver<StaticBlas>) {
     (request_tx, build_rx)
 }
 
-fn build_static(StaticRequest(meshes): StaticRequest, means: &mut TextureMeans) -> StaticBlas {
+fn build_static(StaticRequest { cell, serial, meshes }: StaticRequest, means: &mut TextureMeans) -> StaticBuild {
     let start = Instant::now();
-    let textures: HashSet<u64> = meshes
-        .iter()
-        .flat_map(|(_, m, _)| [&m.albedo_texture, &m.metallic_roughness_texture])
-        .filter_map(|t| t.as_ref().map(|t| t.id()))
-        .collect();
-    means.retain(|(id, _), _| textures.contains(id));
+    let origin = cell_origin(cell);
 
     let mut triangles = Vec::new();
     // The member each triangle belongs to.
@@ -684,21 +741,21 @@ fn build_static(StaticRequest(meshes): StaticRequest, means: &mut TextureMeans) 
     let mut members = Vec::with_capacity(meshes.len());
     for (key, mesh, emissive) in meshes {
         let first = triangles.len();
-        triangles.extend(mesh_triangles(&mesh, means, emissive, Space::World).0);
+        triangles.extend(mesh_triangles(&mesh, means, emissive, Space::World(origin)).0);
         owner.resize(triangles.len(), members.len());
         members.push((key, StaticMember { transform: mesh.transform, geometry: geometry_of(&mesh), emissive, triangles: Vec::with_capacity(triangles.len() - first) }));
     }
     if triangles.len() as u64 > MAX_BVH_TRIS {
-        log::warn!("bvh_build: {} static triangles exceed the limit ({MAX_BVH_TRIS}), skipping", triangles.len());
-        return StaticBlas { blas: Blas::new(bvh::build(Vec::new())), members: HashMap::new() };
+        log::warn!("bvh_build: {} static triangles in cell {cell:?} exceed the limit ({MAX_BVH_TRIS}), skipping", triangles.len());
+        return StaticBuild { cell, serial, blas: StaticBlas { blas: Blas::new(bvh::build(Vec::new())), members: HashMap::new() } };
     }
     let count = triangles.len();
     let built = bvh::build(triangles);
     for (index, &source) in built.order.iter().enumerate() {
         members[owner[source as usize]].1.triangles.push(index as u32);
     }
-    log::info!("bvh_build: static BVH of {count} triangles, {} nodes, in {:.0} ms", built.nodes.len(), start.elapsed().as_secs_f64() * 1000.0);
-    StaticBlas { blas: Blas::new(built), members: members.into_iter().collect() }
+    log::debug!("bvh_build: cell {cell:?} of {count} triangles, {} nodes, in {:.0} ms", built.nodes.len(), start.elapsed().as_secs_f64() * 1000.0);
+    StaticBuild { cell, serial, blas: StaticBlas { blas: Blas::new(built), members: members.into_iter().collect() } }
 }
 
 fn texture_mean(texture: &Option<Arc<TextureAsset>>, srgb: bool, means: &mut TextureMeans) -> [f32; 4] {
@@ -707,7 +764,8 @@ fn texture_mean(texture: &Option<Arc<TextureAsset>>, srgb: bool, means: &mut Tex
 
 /// Where `mesh_triangles` puts the vertices.
 enum Space<'a> {
-    World,
+    /// World space less this point.
+    World(DVec3),
     Local,
     /// These positions, one per vertex (a skinned pose).
     Posed(&'a [[f32; 3]]),
@@ -733,11 +791,11 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
     // Cut-out texels pass `alpha × base color alpha >= cutoff`.
     let cutout = mesh.alpha_cutoff().map(|cutoff| (cutoff, factors.base_color[3]));
     let double_sided = if mesh.double_sided { 1.0 } else { 0.0 };
-    let mirrored = matches!(space, Space::World) && mesh.transform.determinant() < 0.0;
+    let mirrored = matches!(space, Space::World(_)) && mesh.transform.determinant() < 0.0;
     let verts = &mesh.vertices;
     let position = |i: usize| -> [f32; 3] {
         match space {
-            Space::World => crate::origin::vec3(mesh.transform.transform_point3(crate::origin::dvec3(Vec3::from(verts[i].position)))).into(),
+            Space::World(origin) => crate::origin::vec3(mesh.transform.transform_point3(crate::origin::dvec3(Vec3::from(verts[i].position))) - origin).into(),
             Space::Local => verts[i].position,
             Space::Posed(positions) => positions[i],
         }
@@ -811,6 +869,24 @@ fn emissive_of(key: EntityKey, mesh: &Mesh, emitters: &HashSet<EntityKey>, textu
 mod tests {
     use super::*;
     use crate::mesh::Skin;
+
+    #[test]
+    fn far_cells_build_near_their_corner() {
+        let at = |x, z| DMat4::from_translation(DVec3::new(x, 1.0, z));
+        assert_eq!(cell_of(at(-0.5, 127.9), Vec3::zero()), (-1, 0));
+        let vertex = |x: f32| Vertex { position: [x, 0.0, 0.0], normal: [0.0; 3], color: [1.0; 3], uv: [0.0; 2], tangent: [0.0; 4] };
+        let mesh = Mesh {
+            vertices: Arc::new([vertex(0.0), vertex(0.001), vertex(0.002)]),
+            indices: Arc::new([0, 1, 2]),
+            transform: at(100_000.3, -100_000.3),
+            ..Mesh::default()
+        };
+        let cell = cell_of(mesh.transform, local_center(&mesh));
+        let (triangles, _) = mesh_triangles(&mesh, &mut TextureMeans::new(), 0, Space::World(cell_origin(cell)));
+        // 1 mm apart, which world-space f32 at 100 km (8 mm steps) would merge.
+        assert!((triangles[0].v1[0] - triangles[0].v0[0] - 0.001).abs() < 1e-5);
+        assert!(triangles[0].v0[0] >= 0.0 && triangles[0].v0[0] < CELL_SIZE as f32);
+    }
 
     #[test]
     fn skinned_positions_blend_joints_like_the_shader() {

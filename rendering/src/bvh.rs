@@ -197,8 +197,7 @@ pub struct BvhInfo {
     pub node_count: u32,
     pub tri_count: u32,
     pub enabled: u32,
-    /// The static BLAS's root, where the debug overlay draws from.
-    pub static_root: u32,
+    pub _pad: u32,
 }
 
 /// A mesh in the TLAS: rays are moved into its space to traverse its BLAS.

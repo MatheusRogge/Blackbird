@@ -90,7 +90,8 @@ fn vs_bvh(
         return behind;
     }
 
-    let node = bvh_nodes[bvh_info.static_root + ii];
+    // The TLAS: a box per cell's static BLAS and per moving mesh.
+    let node = bvh_nodes[ii];
     let is_leaf = (node.right_or_prim_count & 0x80000000u) != 0u;
 
     if overlay.bvh_leaves_only == 1u && !is_leaf {
