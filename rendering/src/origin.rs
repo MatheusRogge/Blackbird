@@ -25,6 +25,20 @@ pub fn mat4(m: DMat4) -> Mat4 {
     Mat4::new(c(m.cols[0]), c(m.cols[1]), c(m.cols[2]), c(m.cols[3]))
 }
 
+/// The streaming grid (m, in XZ): the BVH keeps a static BLAS per cell and `GltfScene` loads the
+/// cells nearest its focus first. A divisor of `ORIGIN_CELL`.
+pub const CELL_SIZE: f64 = 128.0;
+
+pub type Cell = (i32, i32);
+
+pub fn cell_of(p: DVec3) -> Cell {
+    ((p.x / CELL_SIZE).floor() as i32, (p.z / CELL_SIZE).floor() as i32)
+}
+
+pub fn cell_origin((x, z): Cell) -> DVec3 {
+    DVec3::new(x as f64 * CELL_SIZE, 0.0, z as f64 * CELL_SIZE)
+}
+
 /// The origin's grid (m). A power of two, so it is a whole number of every power-of-two texel or
 /// page the passes snap to.
 pub const ORIGIN_CELL: f32 = 512.0;

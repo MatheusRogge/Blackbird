@@ -11,7 +11,7 @@ use engine::rendering::camera::Camera;
 use engine::camera_controller::CameraController;
 use engine::{Engine, EntityKey};
 use engine::rendering::origin::{dmat4, dvec3};
-use ultraviolet::{Mat4, Vec3};
+use ultraviolet::{DVec3, Mat4, Vec3};
 #[cfg(feature = "dev")]
 use engine::{InputEvent, Key};
 use project::Project;
@@ -146,8 +146,19 @@ impl Game {
         }
     }
 
-    /// Streams placed models in, a few nodes per tick like the scene. Their cameras are dropped.
+    /// Where loading starts: the active camera's eye, else the player start's.
+    fn focus(&self, engine: &mut Engine) -> Option<DVec3> {
+        let world = engine.world();
+        engine::rendering::camera::active_key(&world)
+            .and_then(|key| world.get_entity::<Camera>(key))
+            .map(|c| c.eye)
+            .or_else(|| self.player_start.as_ref().map(|s| dvec3(Vec3::from(s.translation))))
+    }
+
+    /// Streams placed models in, a few nodes per tick like the scene, nearest `focus` first.
+    /// Their cameras are dropped.
     fn stream_models(&mut self, engine: &mut Engine) {
+        let focus = self.focus(engine);
         for model in &mut self.models {
             if let Some(result) = model.pending.as_ref().and_then(AssetLoadHandle::try_get) {
                 model.pending = None;
@@ -159,6 +170,9 @@ impl Game {
             if let Some(scene) = &mut model.scene
                 && !scene.is_complete()
             {
+                if let Some(eye) = focus {
+                    scene.set_focus(eye);
+                }
                 let mut world = engine.world();
                 scene.load_batch(&mut world, 10);
                 for &key in scene.node_cameras().values() {
@@ -317,9 +331,13 @@ impl Plugin for Game {
         self.poll_scene(engine);
         self.stream_models(engine);
 
+        let focus = self.focus(engine);
         if let Some(scene) = &mut self.scene
             && !scene.is_complete()
         {
+            if let Some(eye) = focus {
+                scene.set_focus(eye);
+            }
             scene.load_batch(&mut engine.world(), 10);
             if !self.camera_ready {
                 self.ensure_camera(engine);

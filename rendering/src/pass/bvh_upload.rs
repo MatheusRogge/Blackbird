@@ -18,6 +18,7 @@ use crate::{
     graph::{NodeId, RenderGraph},
     light::emissive::SharedEmissiveLights,
     mesh::{Mesh, SkinWeights, Vertex},
+    origin::{Cell, cell_of, cell_origin},
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     texture::TextureAsset,
@@ -25,21 +26,11 @@ use crate::{
 
 /// Frames a mesh that moved must stay still before it goes back into the static BLAS.
 const SETTLE_FRAMES: u32 = 120;
-/// Still meshes are merged into one static BLAS per cell of this grid (m, in XZ), by the centre of
-/// their bounds, so a change rebuilds its cell alone. A divisor of `ORIGIN_CELL`.
-const CELL_SIZE: f64 = 128.0;
-
-type Cell = (i32, i32);
-
-fn cell_of(transform: DMat4, center: Vec3) -> Cell {
-    let p = transform.transform_point3(crate::origin::dvec3(center));
-    ((p.x / CELL_SIZE).floor() as i32, (p.z / CELL_SIZE).floor() as i32)
-}
-
-/// A cell's corner: its static BLAS is built relative to it, so f32 keeps its precision however
-/// far the cell is from the world's origin.
-fn cell_origin((x, z): Cell) -> DVec3 {
-    DVec3::new(x as f64 * CELL_SIZE, 0.0, z as f64 * CELL_SIZE)
+/// Still meshes are merged into one static BLAS per streaming cell (`origin::CELL_SIZE`), by the
+/// centre of their bounds, so a change rebuilds its cell alone. Each is built relative to its
+/// cell's corner, so f32 keeps its precision however far the cell is from the world's origin.
+fn mesh_cell(transform: DMat4, center: Vec3) -> Cell {
+    cell_of(transform.transform_point3(crate::origin::dvec3(center)))
 }
 
 /// The centre of the mesh's local bounds.
@@ -364,7 +355,7 @@ impl Pass for BvhUploadPass {
                 tracked.center = local_center(mesh);
                 self.dirty.extend(tracked.cell);
             }
-            let cell = (tracked.still_frames >= SETTLE_FRAMES).then(|| cell_of(mesh.transform, tracked.center));
+            let cell = (tracked.still_frames >= SETTLE_FRAMES).then(|| mesh_cell(mesh.transform, tracked.center));
             if cell != tracked.cell {
                 self.dirty.extend(tracked.cell);
                 self.dirty.extend(cell);
@@ -873,7 +864,7 @@ mod tests {
     #[test]
     fn far_cells_build_near_their_corner() {
         let at = |x, z| DMat4::from_translation(DVec3::new(x, 1.0, z));
-        assert_eq!(cell_of(at(-0.5, 127.9), Vec3::zero()), (-1, 0));
+        assert_eq!(mesh_cell(at(-0.5, 127.9), Vec3::zero()), (-1, 0));
         let vertex = |x: f32| Vertex { position: [x, 0.0, 0.0], normal: [0.0; 3], color: [1.0; 3], uv: [0.0; 2], tangent: [0.0; 4] };
         let mesh = Mesh {
             vertices: Arc::new([vertex(0.0), vertex(0.001), vertex(0.002)]),
@@ -881,11 +872,11 @@ mod tests {
             transform: at(100_000.3, -100_000.3),
             ..Mesh::default()
         };
-        let cell = cell_of(mesh.transform, local_center(&mesh));
+        let cell = mesh_cell(mesh.transform, local_center(&mesh));
         let (triangles, _) = mesh_triangles(&mesh, &mut TextureMeans::new(), 0, Space::World(cell_origin(cell)));
         // 1 mm apart, which world-space f32 at 100 km (8 mm steps) would merge.
         assert!((triangles[0].v1[0] - triangles[0].v0[0] - 0.001).abs() < 1e-5);
-        assert!(triangles[0].v0[0] >= 0.0 && triangles[0].v0[0] < CELL_SIZE as f32);
+        assert!(triangles[0].v0[0] >= 0.0 && triangles[0].v0[0] < crate::origin::CELL_SIZE as f32);
     }
 
     #[test]

@@ -16,19 +16,19 @@ use rendering::{
     TextureAsset,
     camera::Camera,
     mesh::{AlphaMode, DMat4, Mat4, MaterialFactors, Mesh, Skin, SkinWeights, Vertex},
-    origin::{dmat4, dvec3, mat4},
+    origin::{Cell, cell_of, dmat4, dvec3, mat4},
 };
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver},
     },
 };
 use thiserror::Error;
-use ultraviolet::Vec4;
+use ultraviolet::{DVec3, Vec4};
 
 #[derive(Error, Debug)]
 pub enum GLTFAssetError {
@@ -451,6 +451,10 @@ pub struct GltfScene {
     built_meshes: HashMap<usize, Vec<(Mesh, Option<usize>)>>,
     /// Meshes the `gltf_build` thread has built (`spawn_builder`).
     builds: Option<Receiver<BuiltMesh>>,
+    /// Meshes the `gltf_build` thread has yet to build, in the order it takes them.
+    build_queue: Arc<Mutex<VecDeque<usize>>>,
+    /// The cell `set_focus` last sorted the remaining nodes around.
+    focus: Option<Cell>,
     node_entities: HashMap<usize, Vec<EntityKey>>,
     node_cameras: HashMap<usize, EntityKey>,
     node_emitters: HashMap<usize, EntityKey>,
@@ -475,12 +479,16 @@ pub struct GltfScene {
 
 type BuiltMesh = (usize, Vec<(Mesh, Option<usize>)>);
 
-/// A `gltf_build` thread building the meshes of `pending`'s nodes in that order, each once, off
-/// the game thread. It stops when the receiver is dropped.
-fn spawn_builder(asset: &Arc<GLTFAsset>, pending: &[(usize, DMat4)]) -> Receiver<BuiltMesh> {
-    let nodes: Vec<_> = asset.document.nodes().collect();
+/// The meshes of `pending`'s nodes, each once, in the nodes' order.
+fn mesh_order(document: &gltf::Document, pending: &[(usize, DMat4)]) -> Vec<usize> {
+    let nodes: Vec<_> = document.nodes().collect();
     let mut seen = HashSet::new();
-    let order: Vec<usize> = pending.iter().filter_map(|&(n, _)| nodes.get(n)?.mesh()).map(|m| m.index()).filter(|&m| seen.insert(m)).collect();
+    pending.iter().filter_map(|&(n, _)| nodes.get(n)?.mesh()).map(|m| m.index()).filter(|&m| seen.insert(m)).collect()
+}
+
+/// A `gltf_build` thread building the meshes in `queue` from its front, off the game thread. It
+/// stops when the queue is empty or the receiver is dropped.
+fn spawn_builder(asset: &Arc<GLTFAsset>, queue: Arc<Mutex<VecDeque<usize>>>) -> Receiver<BuiltMesh> {
     let (tx, rx) = mpsc::channel();
     let asset = Arc::clone(asset);
     std::thread::Builder::new()
@@ -488,7 +496,9 @@ fn spawn_builder(asset: &Arc<GLTFAsset>, pending: &[(usize, DMat4)]) -> Receiver
         .spawn(move || {
             let meshes: Vec<_> = asset.document.meshes().collect();
             let mut textures = TextureCache::default();
-            for index in order {
+            loop {
+                let next = queue.lock().expect("gltf build queue poisoned").pop_front();
+                let Some(index) = next else { return };
                 let built = build_mesh_primitives(&asset.document, &meshes[index], &asset.buffers, &asset.images, &mut textures);
                 if tx.send((index, built)).is_err() {
                     return;
@@ -502,8 +512,11 @@ fn spawn_builder(asset: &Arc<GLTFAsset>, pending: &[(usize, DMat4)]) -> Receiver
 impl GltfScene {
     pub fn new(asset: Arc<GLTFAsset>) -> Self {
         let pending = mesh_nodes(&asset.document);
+        let build_queue = Arc::new(Mutex::new(mesh_order(&asset.document, &pending).into()));
         Self {
-            builds: Some(spawn_builder(&asset, &pending)),
+            builds: Some(spawn_builder(&asset, Arc::clone(&build_queue))),
+            build_queue,
+            focus: None,
             clips: animation::load_clips(&asset.document, &asset.buffers),
             material_meshes: HashMap::new(),
             punctual_lights: HashMap::new(),
@@ -536,6 +549,26 @@ impl GltfScene {
     pub fn with_root(mut self, root: DMat4) -> Self {
         self.root = root;
         self
+    }
+
+    /// Loads the nodes still to come nearest `eye` first, by streaming cell (`origin::CELL_SIZE`;
+    /// ties keep their glTF order), and has their meshes built in that order. Cheap unless `eye`
+    /// entered another cell.
+    pub fn set_focus(&mut self, eye: DVec3) {
+        let cell = cell_of(eye);
+        if self.focus == Some(cell) || self.is_complete() {
+            return;
+        }
+        self.focus = Some(cell);
+        let root = self.root;
+        self.pending[self.next_node..].sort_by_cached_key(|(_, world)| {
+            let (x, z) = cell_of((root * *world).cols[3].xyz());
+            (x - cell.0).abs().max((z - cell.1).abs())
+        });
+        let order = mesh_order(&self.asset.document, &self.pending[self.next_node..]);
+        let mut queue = self.build_queue.lock().expect("gltf build queue poisoned");
+        let mut queued: HashSet<usize> = queue.drain(..).collect();
+        queue.extend(order.into_iter().filter(|m| queued.remove(m)));
     }
 
     pub fn document(&self) -> &gltf::Document {
@@ -682,6 +715,30 @@ fn load_cameras(document: &gltf::Document, root: DMat4, world: &mut World) -> Ha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_the_nodes_nearest_the_focus_first() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2] }],
+            "nodes": [{ "mesh": 0 }, { "mesh": 0, "translation": [300, 0, 0] }, { "mesh": 0, "translation": [600, 0, 0] }]
+        }"#;
+        let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images }));
+        scene.set_focus(DVec3::new(610.0, 2.0, 5.0));
+        let mut world = World::default();
+        let mut loaded = Vec::new();
+        while scene.load_batch(&mut world, 1) || loaded.len() < 3 {
+            let new: Vec<usize> = scene.node_entities().keys().copied().filter(|n| !loaded.contains(n)).collect();
+            loaded.extend(new);
+        }
+        assert_eq!(loaded, [2, 1, 0]);
+    }
 
     #[test]
     fn skin_weights_are_normalized() {
