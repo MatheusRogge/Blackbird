@@ -149,9 +149,54 @@ impl MipGenerator {
         asset: &TextureAsset,
         kind: TextureKind,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let format = kind.format();
+        self.upload_from(device, queue, encoder, asset, kind, 0)
+    }
+
+    /// `upload`, keeping only the levels from `base` down (clamped to the last): the texture is
+    /// `asset`'s size halved `base` times. The full chain is still built, in a scratch texture
+    /// freed once `encoder` runs, so each level matches `upload`'s.
+    pub fn upload_from(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        asset: &TextureAsset,
+        kind: TextureKind,
+        base: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         let levels = mip_level_count(asset.width, asset.height);
-        let texture = create_texture(device, asset, format, levels);
+        let base = base.min(levels - 1);
+        let full = self.build_chain(device, queue, encoder, asset, kind, levels);
+        if base == 0 {
+            let view = full.create_view(&wgpu::TextureViewDescriptor::default());
+            return (full, view);
+        }
+        let size = |level: u32| wgpu::Extent3d {
+            width: (asset.width >> level).max(1),
+            height: (asset.height >> level).max(1),
+            depth_or_array_layers: 1,
+        };
+        let texture = create_texture(device, size(base), kind.format(), levels - base);
+        for level in base..levels {
+            let at = |texture, mip_level| wgpu::TexelCopyTextureInfo { texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
+            encoder.copy_texture_to_texture(at(&full, level), at(&texture, level - base), size(level));
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    fn build_chain(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        asset: &TextureAsset,
+        kind: TextureKind,
+        levels: u32,
+    ) -> wgpu::Texture {
+        let format = kind.format();
+        let full_size = wgpu::Extent3d { width: asset.width, height: asset.height, depth_or_array_layers: 1 };
+        let texture = create_texture(device, full_size, format, levels);
         write_level_0(queue, &texture, asset);
 
         let pipelines = if format.is_srgb() { &self.srgb } else { &self.linear };
@@ -166,7 +211,7 @@ impl MipGenerator {
             Some(cutoff) => {
                 // The unscaled chain goes into a scratch texture, so each level is filtered from
                 // the unscaled one above, then copied over with its scale applied.
-                let scratch = create_texture(device, asset, format, levels);
+                let scratch = create_texture(device, full_size, format, levels);
                 write_level_0(queue, &scratch, asset);
                 let scales = alpha_coverage_scales(asset, cutoff, levels);
                 for level in 1..levels {
@@ -176,9 +221,7 @@ impl MipGenerator {
                 }
             }
         }
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        (texture, view)
+        texture
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,16 +278,17 @@ fn scale_buffer(device: &wgpu::Device, scale: f32) -> wgpu::Buffer {
     })
 }
 
-fn create_texture(device: &wgpu::Device, asset: &TextureAsset, format: wgpu::TextureFormat, levels: u32) -> wgpu::Texture {
+fn create_texture(device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat, levels: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: asset.width, height: asset.height, depth_or_array_layers: 1 },
+        size,
         mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })

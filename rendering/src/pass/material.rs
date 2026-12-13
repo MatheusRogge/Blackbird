@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     mesh::Mesh,
-    pass::mipmap::{MipGenerator, TextureKind},
+    pass::mipmap::{MipGenerator, TextureKind, mip_level_count},
     texture::TextureAsset,
 };
 
@@ -89,10 +89,12 @@ pub struct MaterialTextures {
     fallback_normal: (wgpu::Texture, wgpu::TextureView),
     fallback_bind_group: wgpu::BindGroup,
     mips: MipGenerator,
+    max_size: u32,
 }
 
 impl MaterialTextures {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, label: &str) -> Self {
+    /// Textures are uploaded from the first mip no wider or taller than `max_size`.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, max_size: u32) -> Self {
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             count: None,
@@ -141,6 +143,7 @@ impl MaterialTextures {
             fallback_normal,
             fallback_bind_group,
             mips,
+            max_size,
         }
     }
 
@@ -187,9 +190,10 @@ impl MaterialTextures {
             for (texture, kind) in mesh_textures(mesh) {
                 if let Some(tex) = texture {
                     live.insert(tex.id());
+                    let base = tex.width.max(tex.height).div_ceil(self.max_size).next_power_of_two().ilog2();
                     self.textures
                         .entry(tex.id())
-                        .or_insert_with(|| self.mips.upload(device, queue, encoder, tex, kind));
+                        .or_insert_with(|| self.mips.upload_from(device, queue, encoder, tex, kind, base));
                 }
             }
 
@@ -227,16 +231,47 @@ pub const MAX_BINDLESS_TEXTURES: u32 = 4096;
 /// Slots of the fallbacks for a missing texture.
 const WHITE_SLOT: u32 = 0;
 const FLAT_NORMAL_SLOT: u32 = 1;
+/// Mip levels of detail kept beyond what `wanted_base` measures, for UVs denser than the mesh's
+/// average and the sampler's anisotropic footprint.
+const STREAMING_DETAIL_BIAS: f32 = 1.0;
+/// Bytes of source texels re-uploaded per frame at a new base mip (at least one texture). New
+/// textures don't count: they upload at once.
+const REBASE_BYTES_PER_FRAME: usize = 64 << 20;
+
+/// The first mip `texture` needs where a pixel spans `2^uv_lod` UV units.
+fn wanted_base(texture: &TextureAsset, uv_lod: f32) -> u32 {
+    let levels = mip_level_count(texture.width, texture.height);
+    let lod = (levels - 1) as f32 + uv_lod - STREAMING_DETAIL_BIAS;
+    // NaN (no UV density, so 0 × ∞) and -∞ (0 UV per pixel) both mean full detail.
+    let lod = if lod.is_nan() { 0.0 } else { lod.floor().max(0.0) };
+    (lod as u32).min(levels - 1)
+}
+
+/// A texture in `BindlessTextures`.
+struct Resident {
+    slot: u32,
+    /// The source's mip the texture starts at.
+    base: u32,
+    /// Source texel bytes; the GPU holds about `4/3 · bytes / 4^base`.
+    bytes: usize,
+    kind: TextureKind,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
 
 /// GPU copies of mesh material textures in one binding array (`binding_array<texture_2d<f32>,
 /// MAX_BINDLESS_TEXTURES>` at binding 0, the material sampler at 1), so meshes with different
 /// materials can share a draw: each mesh's textures are slots into the array (`slots`). Textures
-/// are uploaded as `MaterialTextures` does; the bind group is rebuilt when one comes or goes.
+/// are uploaded as `MaterialTextures` does, but streamed: each holds only the mips from the finest
+/// one its meshes need on screen (`wanted_base`) down, re-uploaded when that changes. The bind
+/// group is rebuilt when a texture comes, goes or changes base.
 pub struct BindlessTextures {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Keyed by `TextureAsset::id`: (slot, texture, view). Ones no mesh uses are dropped by `prepare`.
-    textures: HashMap<u64, (u32, wgpu::Texture, wgpu::TextureView)>,
+    /// Keyed by `TextureAsset::id`. Ones no mesh uses are dropped by `prepare`.
+    textures: HashMap<u64, Resident>,
+    /// `prepare`'s per-frame (base, texture, kind) by `TextureAsset::id`, kept for its capacity.
+    wanted: HashMap<u64, (u32, Arc<TextureAsset>, TextureKind)>,
     /// Slots of dropped textures, reused before `next`.
     free: Vec<u32>,
     next: u32,
@@ -274,6 +309,7 @@ impl BindlessTextures {
             layout,
             sampler: material_sampler(device, label),
             textures: HashMap::new(),
+            wanted: HashMap::new(),
             free: Vec::new(),
             next: FLAT_NORMAL_SLOT + 1,
             fallbacks: fallbacks(device, queue, &mips, label),
@@ -288,53 +324,87 @@ impl BindlessTextures {
     }
 
     /// Uploads the textures of `meshes` that aren't on the GPU yet (mip chains recorded into
-    /// `encoder`), drops the ones none of them use, and rebuilds the bind group if either happened.
-    /// Call before opening the render pass. A texture keeps the kind it was first uploaded with.
+    /// `encoder`), drops the ones none of them use, re-uploads ones at a new base mip (finer at
+    /// once, coarser only two levels past what they hold, so a camera hovering at a threshold
+    /// doesn't churn; up to `REBASE_BYTES_PER_FRAME`, finer first), and rebuilds the bind group if
+    /// any of that happened. Each mesh comes with its `GeometryArena::uv_per_pixel`. Call before
+    /// opening the render pass. A texture keeps the kind it was first uploaded with.
     pub fn prepare<'m>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        meshes: impl IntoIterator<Item = &'m Mesh>,
+        meshes: impl IntoIterator<Item = (&'m Mesh, f32)>,
     ) {
-        let mut live: HashSet<u64> = HashSet::new();
-        let mut changed = self.bind_group.is_none();
-        for mesh in meshes {
+        let wanted = &mut self.wanted;
+        wanted.clear();
+        for (mesh, uv_per_pixel) in meshes {
+            let uv_lod = uv_per_pixel.log2();
             for (texture, kind) in mesh_textures(mesh) {
                 let Some(tex) = texture else { continue };
-                live.insert(tex.id());
-                if self.textures.contains_key(&tex.id()) {
-                    continue;
-                }
-                let Some(slot) = self.free.pop().or_else(|| (self.next < MAX_BINDLESS_TEXTURES).then(|| {
-                    self.next += 1;
-                    self.next - 1
-                })) else {
-                    if !std::mem::replace(&mut self.warned_full, true) {
-                        log::warn!("over {MAX_BINDLESS_TEXTURES} material textures: the rest draw as white");
-                    }
-                    continue;
-                };
-                let (texture, view) = self.mips.upload(device, queue, encoder, tex, kind);
-                self.textures.insert(tex.id(), (slot, texture, view));
-                changed = true;
+                let base = wanted_base(tex, uv_lod);
+                wanted.entry(tex.id()).and_modify(|w| w.0 = w.0.min(base)).or_insert_with(|| (base, Arc::clone(tex), kind));
             }
         }
+        let mut changed = self.bind_group.is_none();
         let free = &mut self.free;
-        self.textures.retain(|id, (slot, _, _)| {
-            let keep = live.contains(id);
+        self.textures.retain(|id, resident| {
+            let keep = wanted.contains_key(id);
             if !keep {
-                free.push(*slot);
+                free.push(resident.slot);
                 changed = true;
             }
             keep
         });
+
+        // (levels finer, id, base): coarser ones have negative levels finer.
+        let mut rebases: Vec<(i64, u64, u32)> = Vec::new();
+        for (&id, &(base, ref tex, kind)) in wanted.iter() {
+            if let Some(resident) = self.textures.get(&id) {
+                if base < resident.base || base > resident.base + 1 {
+                    rebases.push((i64::from(resident.base) - i64::from(base), id, base));
+                }
+                continue;
+            }
+            let Some(slot) = self.free.pop().or_else(|| (self.next < MAX_BINDLESS_TEXTURES).then(|| {
+                self.next += 1;
+                self.next - 1
+            })) else {
+                if !std::mem::replace(&mut self.warned_full, true) {
+                    log::warn!("over {MAX_BINDLESS_TEXTURES} material textures: the rest draw as white");
+                }
+                continue;
+            };
+            let (texture, view) = self.mips.upload_from(device, queue, encoder, tex, kind, base);
+            self.textures.insert(id, Resident { slot, base, bytes: tex.data.len(), kind, _texture: texture, view });
+            changed = true;
+        }
+
+        rebases.sort_unstable_by_key(|&(finer, id, _)| (std::cmp::Reverse(finer), id));
+        let mut budget = REBASE_BYTES_PER_FRAME;
+        for (i, (_, id, base)) in rebases.into_iter().enumerate() {
+            let tex = &wanted[&id].1;
+            if i > 0 && tex.data.len() > budget {
+                break;
+            }
+            budget = budget.saturating_sub(tex.data.len());
+            let resident = self.textures.get_mut(&id).expect("rebases are resident");
+            let (texture, view) = self.mips.upload_from(device, queue, encoder, tex, resident.kind, base);
+            (resident.base, resident._texture, resident.view) = (base, texture, view);
+            changed = true;
+        }
+
         if changed {
+            if log::log_enabled!(log::Level::Debug) {
+                let full: usize = self.textures.values().map(|r| r.bytes).sum();
+                let resident: usize = self.textures.values().map(|r| r.bytes >> (2 * r.base)).sum();
+                log::debug!("material textures: {} resident, {} of {} MiB", self.textures.len(), (resident * 4 / 3) >> 20, (full * 4 / 3) >> 20);
+            }
             let [(_, white), (_, flat)] = &self.fallbacks;
             let mut views = vec![white; self.next as usize];
             views[FLAT_NORMAL_SLOT as usize] = flat;
-            for (slot, _, view) in self.textures.values() {
-                views[*slot as usize] = view;
+            for resident in self.textures.values() {
+                views[resident.slot as usize] = &resident.view;
             }
             self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bindless_textures"),
@@ -357,8 +427,27 @@ impl BindlessTextures {
         let mut slots = [WHITE_SLOT; 8];
         for (i, (texture, _)) in mesh_textures(mesh).into_iter().enumerate() {
             let fallback = if i == 1 { FLAT_NORMAL_SLOT } else { WHITE_SLOT };
-            slots[i] = texture.as_ref().and_then(|t| self.textures.get(&t.id())).map_or(fallback, |(slot, _, _)| *slot);
+            slots[i] = texture.as_ref().and_then(|t| self.textures.get(&t.id())).map_or(fallback, |r| r.slot);
         }
         slots
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wanted_base_follows_texels_per_pixel() {
+        let texture = TextureAsset::new(1024, 512, vec![0; 1024 * 512 * 4]);
+        let at = |uv_per_pixel: f32| wanted_base(&texture, uv_per_pixel.log2());
+        // One texel per pixel: full detail.
+        assert_eq!(at(1.0 / 1024.0), 0);
+        // 16 texels per pixel is mip 4, less the bias.
+        assert_eq!(at(16.0 / 1024.0), 4 - STREAMING_DETAIL_BIAS as u32);
+        // Never past the last level.
+        assert_eq!(at(1e6), 10);
+        assert_eq!(at(0.0), 0);
+        assert_eq!(at(f32::NAN), 0);
     }
 }

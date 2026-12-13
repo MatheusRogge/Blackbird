@@ -113,6 +113,8 @@ struct Geometry {
     /// Each coarser level's index range and error (mesh-local units), finest first.
     lods: Vec<(Range<u32>, f32)>,
     bounds: Aabb,
+    /// `uv_density` of its triangles.
+    uv_density: f32,
     /// Live meshes using it; freed at 0.
     users: u32,
     _data: (Arc<[Vertex]>, Arc<[u32]>),
@@ -146,6 +148,9 @@ struct MeshSlot {
     draw: MeshDraw,
     /// Its transform last frame.
     transform: DMat4,
+    /// UV units per pixel at its nearest on screen, or 0 (full texture detail) before a camera
+    /// sees it.
+    uv_per_pixel: f32,
 }
 
 /// Mirrors `Job` in skinning.wgsl.
@@ -448,17 +453,20 @@ impl GeometryArena {
     }
 
     /// Points each unskinned mesh's draw at its coarsest level whose error, seen from `camera`
-    /// at the nearest point of its bounds, stays under `LOD_ERROR_PX`.
+    /// at the nearest point of its bounds, stays under `LOD_ERROR_PX`, and sets every mesh's
+    /// `uv_per_pixel` there.
     fn select_lods(&mut self, meshes: &[EntityHandle<'_, Mesh>], camera: &crate::camera::Camera, view_height: u32) {
         let px_per_unit = f64::from(view_height) / (2.0 * f64::from(camera.fovy * 0.5).tan());
         for handle in meshes {
             let Some(slot) = self.meshes.get_mut(&handle.id) else { continue };
             let geometry = &self.geometries[&slot.geometry];
+            let distance = lod_distance(handle.entity.transform, &geometry.bounds, camera.eye);
+            // Pixels per mesh-local unit.
+            let pixels = px_per_unit * scale_of(handle.entity.transform) / distance;
+            slot.uv_per_pixel = (f64::from(geometry.uv_density) / pixels) as f32;
             if slot.skin.is_some() || geometry.lods.is_empty() {
                 continue;
             }
-            let distance = lod_distance(handle.entity.transform, &geometry.bounds, camera.eye);
-            let pixels = px_per_unit * scale_of(handle.entity.transform) / distance;
             slot.draw.indices = geometry
                 .lods
                 .iter()
@@ -584,6 +592,7 @@ impl GeometryArena {
                         })
                         .collect(),
                     bounds: Aabb::from_points(mesh.vertices.iter().map(|v| v.position.into())),
+                    uv_density: uv_density(&mesh.vertices, &mesh.indices),
                     users: 0,
                     _data: (Arc::clone(&mesh.vertices), Arc::clone(&mesh.indices)),
                 },
@@ -635,12 +644,19 @@ impl GeometryArena {
                 None,
             ),
         };
-        self.meshes.insert(key, MeshSlot { geometry: geometry_key, skin, draw, transform: mesh.transform });
+        self.meshes.insert(key, MeshSlot { geometry: geometry_key, skin, draw, transform: mesh.transform, uv_per_pixel: 0.0 });
         Some(uploaded)
     }
 
     pub fn get(&self, key: EntityKey) -> Option<&MeshDraw> {
         self.meshes.get(&key).map(|slot| &slot.draw)
+    }
+
+    /// UV units a pixel spans on `key`'s mesh where it is nearest the camera (texture streaming's
+    /// measure of detail: a texture `n` texels wide needs its mip `log2(n · uv_per_pixel)`), or 0
+    /// for full detail if the mesh isn't in the arena or no camera has seen it.
+    pub fn uv_per_pixel(&self, key: EntityKey) -> f32 {
+        self.meshes.get(&key).map_or(0.0, |slot| slot.uv_per_pixel)
     }
 
     pub fn vertex_buffer(&self) -> &wgpu::Buffer {
@@ -706,6 +722,21 @@ fn lod_distance(transform: DMat4, bounds: &Aabb, eye: ultraviolet::DVec3) -> f64
     ((center - eye).mag() - radius).max(0.01)
 }
 
+/// UV units per mesh-local unit of length over `indices`' triangles: the square root of their UV
+/// area over their surface area. 0 without UV area.
+fn uv_density(vertices: &[Vertex], indices: &[u32]) -> f32 {
+    let (mut surface, mut uv) = (0.0f64, 0.0f64);
+    for tri in indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| &vertices[i as usize]);
+        let edge = |p: [f32; 3], q: [f32; 3]| ultraviolet::DVec3::new((q[0] - p[0]).into(), (q[1] - p[1]).into(), (q[2] - p[2]).into());
+        surface += edge(a.position, b.position).cross(edge(a.position, c.position)).mag();
+        let (u1, v1) = (f64::from(b.uv[0] - a.uv[0]), f64::from(b.uv[1] - a.uv[1]));
+        let (u2, v2) = (f64::from(c.uv[0] - a.uv[0]), f64::from(c.uv[1] - a.uv[1]));
+        uv += (u1 * v2 - u2 * v1).abs();
+    }
+    if surface > 0.0 { (uv / surface).sqrt() as f32 } else { 0.0 }
+}
+
 /// The largest scale `transform` applies along any axis.
 fn scale_of(transform: DMat4) -> f64 {
     (0..3).map(|i| transform.cols[i].xyz().mag()).fold(0.0, f64::max)
@@ -715,6 +746,15 @@ fn scale_of(transform: DMat4) -> f64 {
 mod tests {
     use super::*;
     use ultraviolet::{DVec3, Vec3};
+
+    #[test]
+    fn uv_density_is_uv_length_per_unit() {
+        let vertex = |position: [f32; 3], uv: [f32; 2]| Vertex { position, normal: [0.0, 1.0, 0.0], color: [1.0; 3], uv, tangent: [1.0, 0.0, 0.0, 1.0] };
+        // A 2×2 quad mapped to one UV tile: half a UV unit per unit.
+        let quad = [vertex([0.0; 3], [0.0, 0.0]), vertex([2.0, 0.0, 0.0], [1.0, 0.0]), vertex([0.0, 0.0, 2.0], [0.0, 1.0]), vertex([2.0, 0.0, 2.0], [1.0, 1.0])];
+        assert!((uv_density(&quad, &[0, 2, 1, 1, 2, 3]) - 0.5).abs() < 1e-6);
+        assert_eq!(uv_density(&quad, &[]), 0.0);
+    }
 
     #[test]
     fn lod_distance_is_to_the_scaled_bounds_from_the_eye() {

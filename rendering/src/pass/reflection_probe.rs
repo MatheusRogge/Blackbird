@@ -505,7 +505,7 @@ impl ReflectionProbePass {
                 },
             ],
         });
-        let materials = MaterialTextures::new(device, queue, "reflection_probe_materials");
+        let materials = MaterialTextures::new(device, queue, "reflection_probe_materials", CAPTURE_SIZE);
         let [cluster, shadow, probe, debug_flags] = self.bindings.layouts(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("reflection_probe_pipeline_layout"),

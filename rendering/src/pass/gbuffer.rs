@@ -442,7 +442,7 @@ impl Pass for GBufferPass {
             return;
         };
         // Before the render pass opens, so no resource creation happens during command recording.
-        materials.prepare(device, queue, encoder, meshes.iter().map(|h| h.entity));
+        materials.prepare(device, queue, encoder, meshes.iter().map(|h| (h.entity, ctx.geometry.uv_per_pixel(h.id))));
 
         // Frustum-culled on the CPU, then bucketed by pipeline for the GPU's occlusion culling
         // (`occlusion`); meshes sharing both and geometry become one instanced draw. Materials are

@@ -301,7 +301,7 @@ impl TransparentPass {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let materials = MaterialTextures::new(device, queue, "transparent_materials");
+        let materials = MaterialTextures::new(device, queue, "transparent_materials", u32::MAX);
         let [cluster, shadow, probe, debug_flags] = self.bindings.layouts(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("transparent_pipeline_layout"),
