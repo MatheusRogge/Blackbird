@@ -29,6 +29,7 @@
 //!   --gi-rays N          rays per probe per update, up to 128 (default 128)
 //!   --render-scale P     render at P % of --size and upscale (default 100)
 //!   --shadowed-lights N  local lights that cast shadows, up to 32 (default 32)
+//!   --shadow-distance M  metres the sun's sharp cascades reach (default 400)
 //!   --point x,y,z,I[,r]  add a white point light of I candela (range 10), source radius r (default 0)
 //!   --reloads N          unload and reload the scene N times first, like an editor hot reload
 //!   --burst N            every particle emitter bursts N particles on the second frame
@@ -207,6 +208,7 @@ fn parse_args() -> Result<Options> {
             "--gi-rays" => flags.ddgi_rays_per_probe = value()?.parse()?,
             "--render-scale" => flags.render_scale = value()?.parse()?,
             "--shadowed-lights" => flags.max_shadowed_lights = value()?.parse()?,
+            "--shadow-distance" => flags.shadow_distance = value()?.parse()?,
             "--view" => {
                 flags.view = match value()?.as_str() {
                     "lit" => GBufferView::Lit,

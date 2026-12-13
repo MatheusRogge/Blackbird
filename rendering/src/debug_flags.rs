@@ -183,6 +183,8 @@ pub struct RenderDebugFlags {
     pub ddgi_update_interval: u32,
     /// Rays each probe traces per update (`probe_trace`, up to `probe_atlas::RAYS_PER_PROBE`).
     pub ddgi_rays_per_probe: u32,
+    /// Metres the sun's sharp cascades reach (`shadow`); past it a cached coarse cascade.
+    pub shadow_distance: u32,
 }
 
 impl Default for RenderDebugFlags {
@@ -242,6 +244,7 @@ impl Default for RenderDebugFlags {
             ddgi_bounce: 1.0,
             ddgi_update_interval: 2,
             ddgi_rays_per_probe: 128,
+            shadow_distance: 400,
         }
     }
 }
@@ -314,6 +317,7 @@ impl RenderDebugFlags {
         self.max_shadowed_lights = p.max_shadowed_lights as usize;
         self.max_emissive_lights = p.max_emissive_lights as usize;
         self.skin_refit_triangles = p.skin_refit_triangles as usize;
+        self.shadow_distance = p.shadow_distance;
     }
 
     pub fn to_gpu(&self) -> DebugFlagsGpu {
@@ -358,6 +362,7 @@ mod tests {
             max_shadowed_lights: f.max_shadowed_lights as u32,
             max_emissive_lights: f.max_emissive_lights as u32,
             skin_refit_triangles: f.skin_refit_triangles as u32,
+            shadow_distance: f.shadow_distance,
             // Not a render flag: the player reads it from the preset.
             ..*f.presets.get(f.quality)
         }

@@ -38,6 +38,12 @@ pub const SHADOW_MAP_SIZE: u32 = 2048;
 
 const CASCADE_LAMBDA: f32 = 0.75;
 const CASCADE_VP_STRIDE: u64 = 256;
+/// The far cascade reaches this many times the shadow distance around the camera.
+const FAR_CASCADE_SCALE: f32 = 4.0;
+/// The far cascade moves in steps of this fraction of its radius, redrawn on each.
+const FAR_CASCADE_STEPS: f32 = 8.0;
+/// Frames between redraws of a far cascade that hasn't moved, to pick up streamed or moved casters.
+const FAR_REFRESH_FRAMES: u64 = 60;
 const VP_SIZE: u64 = std::mem::size_of::<ShadowView>() as u64;
 
 /// One shadow view, at `CASCADE_VP_STRIDE` in the cascade / cube face uniform buffers. Mirrors
@@ -317,6 +323,18 @@ pub struct ShadowPass {
     last_generation: u64,
     frame: u64,
     local_params: LocalShadowParams,
+    /// The last cascade while the scene reaches past the shadow distance: what it was drawn for,
+    /// its view-projection and the frame it was drawn on.
+    far_cascade: Option<(FarKey, Mat4, u64)>,
+}
+
+/// What the far cascade's map depends on, but for the casters.
+#[derive(Clone, Copy, PartialEq)]
+struct FarKey {
+    cell: [i32; 2],
+    dir: Vec3,
+    origin: ultraviolet::DVec3,
+    radius: f32,
 }
 
 /// Key of a mesh's albedo texture in `ShadowPass::masked_textures`: its `TextureAsset::id`, 0 for none.
@@ -442,6 +460,7 @@ impl ShadowPass {
                 last_generation: 0,
                 frame: 0,
                 local_params: LocalShadowParams::zeroed(),
+                far_cascade: None,
             },
             outputs,
         )
@@ -979,16 +998,15 @@ fn ortho_rh_wgpu(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> Mat4 {
     )
 }
 
-/// Builds a stable light-space VP matrix for one cascade slice.
+/// The light-space square (left, right, bottom, top) of one cascade slice.
 ///
 /// Uses a bounding sphere (not an AABB) to fix the XY extents so the ortho
 /// projection size is rotation-invariant — the camera rotating no longer changes
 /// the projection bounds, eliminating the warping artefact. The sphere centre is
 /// then snapped to the nearest shadow texel so the grid only shifts by whole-
-/// texel steps during camera translation. `depth_range` is the light-space
-/// near/far of the whole scene, so every caster lands in every cascade.
-/// `light_view` and the result take positions relative to `origin`.
-fn cascade_vp(camera: &Camera, origin: ultraviolet::DVec3, aspect: f32, light_view: &Mat4, near_z: f32, far_z: f32, depth_range: (f32, f32)) -> Mat4 {
+/// texel steps during camera translation.
+/// `light_view` takes positions relative to `origin`.
+fn cascade_square(camera: &Camera, origin: ultraviolet::DVec3, aspect: f32, light_view: &Mat4, near_z: f32, far_z: f32) -> [f32; 4] {
     let th = (camera.fovy * 0.5).tan();
     let nh = near_z * th;
     let nw = nh * aspect;
@@ -1028,20 +1046,44 @@ fn cascade_vp(camera: &Camera, origin: ultraviolet::DVec3, aspect: f32, light_vi
     let sx = (c_ls.x / texel).round() * texel;
     let sy = (c_ls.y / texel).round() * texel;
 
-    // Fixed square XY ortho bounds around the snapped centre.
-    let l = sx - radius;
-    let r = sx + radius;
-    let b = sy - radius;
-    let t = sy + radius;
-
-    ortho_rh_wgpu(l, r, b, t, depth_range.0, depth_range.1) * *light_view
+    [sx - radius, sx + radius, sy - radius, sy + radius]
 }
 
-/// PSSM split scheme blending logarithmic and uniform distributions.
-fn compute_cascade_splits(near: f32, far: f32) -> [f32; NUM_CASCADES] {
-    let mut splits = [0f32; NUM_CASCADES];
-    for (i, split) in splits.iter_mut().enumerate() {
-        let t = (i + 1) as f32 / NUM_CASCADES as f32;
+/// The far cascade's cell and square around `eye` in `view` (light space): `radius` wide, moved
+/// in whole steps of radius / FAR_CASCADE_STEPS so it keeps still while the camera does, and stays
+/// texel aligned.
+fn far_square(view: &Mat4, eye: Vec3, radius: f32) -> ([i32; 2], [f32; 4]) {
+    let e = view.transform_point3(eye);
+    let step = radius / FAR_CASCADE_STEPS;
+    let cell = [(e.x / step).round() as i32, (e.y / step).round() as i32];
+    let (x, y) = (cell[0] as f32 * step, cell[1] as f32 * step);
+    (cell, [x - radius, x + radius, y - radius, y + radius])
+}
+
+/// The ortho near and far planes in `view` spanning `bounds` (origin-relative) that reach into
+/// `square`, or None if none does.
+fn depth_range<'b>(bounds: impl IntoIterator<Item = &'b Aabb>, view: &Mat4, square: [f32; 4]) -> Option<(f32, f32)> {
+    let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+    for b in bounds {
+        let mut ls = Aabb::empty();
+        for c in b.corners() {
+            ls.extend(view.transform_point3(c));
+        }
+        if ls.max.x >= square[0] && ls.min.x <= square[1] && ls.max.y >= square[2] && ls.min.y <= square[3] {
+            min_z = min_z.min(ls.min.z);
+            max_z = max_z.max(ls.max.z);
+        }
+    }
+    let pad = (max_z - min_z) * 0.01 + 1e-3;
+    (min_z <= max_z).then(|| (-max_z - pad, -min_z + pad))
+}
+
+/// PSSM split scheme blending logarithmic and uniform distributions, over the first `count`
+/// cascades; the rest end at `far`.
+fn compute_cascade_splits(near: f32, far: f32, count: usize) -> [f32; NUM_CASCADES] {
+    let mut splits = [far; NUM_CASCADES];
+    for (i, split) in splits.iter_mut().take(count).enumerate() {
+        let t = (i + 1) as f32 / count as f32;
         let log = near * (far / near).powf(t);
         let uni = near + (far - near) * t;
         *split = CASCADE_LAMBDA * log + (1.0 - CASCADE_LAMBDA) * uni;
@@ -1439,9 +1481,47 @@ impl Pass for ShadowPass {
         }
         let shadow_far = shadow_far.clamp(camera.near * 2.0, camera.far);
         let pad = (max_z - min_z) * 0.01 + 1e-3;
-        let depth_range = (-max_z - pad, -min_z + pad);
+        let scene_depth = (-max_z - pad, -min_z + pad);
 
-        let splits = compute_cascade_splits(camera.near, shadow_far);
+        // A scene reaching past the shadow distance splits the first cascades over that distance
+        // only, each spanning the depth of the casters under it rather than the whole scene's
+        // (the bias is a share of it), and the last is a coarse map around the camera, redrawn
+        // as the camera moves a step, the sun turns or every FAR_REFRESH_FRAMES.
+        let shadow_distance = self.debug_flags.read().expect("debug_flags poisoned").shadow_distance as f32;
+        let bounded = shadow_far > shadow_distance.max(camera.near * 2.0);
+        let splits = if bounded {
+            compute_cascade_splits(camera.near, shadow_distance, NUM_CASCADES - 1)
+        } else {
+            compute_cascade_splits(camera.near, shadow_far, NUM_CASCADES)
+        };
+        let caster_bounds: Vec<Aabb> = if bounded {
+            opaque_casters
+                .iter()
+                .chain(&masked_casters)
+                .filter(|c| !c.bounds.is_empty())
+                .map(|c| Aabb { min: c.bounds.min - offset, max: c.bounds.max - offset })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let far = bounded.then(|| {
+            let view = Mat4::look_at(-dir, Vec3::zero(), up);
+            let radius = shadow_distance * FAR_CASCADE_SCALE;
+            let (cell, square) = far_square(&view, eye, radius);
+            let key = FarKey { cell, dir, origin: ctx.origin.offset, radius };
+            let redraw = self.far_cascade.as_ref().is_none_or(|(k, _, drawn)| {
+                *k != key || self.frame.saturating_sub(*drawn) >= FAR_REFRESH_FRAMES
+            });
+            if redraw {
+                let (n, f) = depth_range(&caster_bounds, &view, square).unwrap_or(scene_depth);
+                let vp = ortho_rh_wgpu(square[0], square[1], square[2], square[3], n, f) * view;
+                self.far_cascade = Some((key, vp, self.frame));
+            }
+            redraw
+        });
+        if !bounded {
+            self.far_cascade = None;
+        }
 
         // Per-layer render attachment views, created once from the graph-allocated textures.
         let layer_views = |id: &ResourceId, layers: usize| -> Vec<wgpu::TextureView> {
@@ -1512,14 +1592,29 @@ impl Pass for ShadowPass {
         let mut view_to_shadow_raw = [[[0f32; 4]; 4]; NUM_CASCADES];
 
         for i in 0..NUM_CASCADES {
-            let near_z = if i == 0 { camera.near } else { splits[i - 1] };
-            let far_z  = splits[i];
-            let light_vp = cascade_vp(camera, ctx.origin.offset, aspect, &light_view, near_z, far_z, depth_range);
+            let light_vp = match (&self.far_cascade, far) {
+                (Some((_, vp, _)), Some(redraw)) if i == NUM_CASCADES - 1 => {
+                    let v2s = *vp * inv_cam_view;
+                    view_to_shadow_raw[i] = v2s.cols.map(Into::into);
+                    if !redraw {
+                        continue;
+                    }
+                    *vp
+                }
+                _ => {
+                    let near_z = if i == 0 { camera.near } else { splits[i - 1] };
+                    let square = cascade_square(camera, ctx.origin.offset, aspect, &light_view, near_z, splits[i]);
+                    let (n, f) = if bounded {
+                        depth_range(&caster_bounds, &light_view, square).unwrap_or(scene_depth)
+                    } else {
+                        scene_depth
+                    };
+                    let vp = ortho_rh_wgpu(square[0], square[1], square[2], square[3], n, f) * light_view;
+                    view_to_shadow_raw[i] = (vp * inv_cam_view).cols.map(Into::into);
+                    vp
+                }
+            };
             let world_vp = ctx.origin.world_view_proj(light_vp);
-
-            let v2s = light_vp * inv_cam_view;
-            let cols = v2s.cols;
-            view_to_shadow_raw[i] = [cols[0].into(), cols[1].into(), cols[2].into(), cols[3].into()];
 
             let lp_cols = light_vp.cols;
             let vp_raw: [[f32; 4]; 4] = [
@@ -1603,5 +1698,41 @@ impl Pass for ShadowPass {
             _pad: [0.0; 2],
         };
         params_buf.write(queue, bytemuck::bytes_of(&params));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_splits_reach_the_shadow_distance_and_leave_the_last_to_the_far_cascade() {
+        let splits = compute_cascade_splits(0.1, 150.0, NUM_CASCADES - 1);
+        assert!(splits[0] < splits[1] && splits[1] < splits[2]);
+        assert_eq!(splits[2], 150.0);
+        assert_eq!(splits[3], 150.0);
+    }
+
+    #[test]
+    fn far_cascade_keeps_still_until_the_camera_moves_a_step() {
+        let view = Mat4::look_at(Vec3::new(0.3, 1.0, 0.2).normalized(), Vec3::zero(), Vec3::unit_y());
+        let radius = 600.0;
+        let (cell, square) = far_square(&view, Vec3::new(10.0, 2.0, 5.0), radius);
+        assert_eq!(far_square(&view, Vec3::new(20.0, 2.0, 15.0), radius).0, cell);
+        assert_ne!(far_square(&view, Vec3::new(10.0 + radius, 2.0, 5.0), radius).0, cell);
+        // The camera stays well inside, so the shadow distance always does.
+        let e = view.transform_point3(Vec3::new(10.0, 2.0, 5.0));
+        let margin = radius * (1.0 - 0.5 / FAR_CASCADE_STEPS);
+        assert!(e.x - square[0] >= margin && square[1] - e.x >= margin);
+    }
+
+    #[test]
+    fn depth_range_spans_only_the_casters_under_the_square() {
+        let view = Mat4::look_at(Vec3::unit_y(), Vec3::zero(), Vec3::unit_z());
+        let near = Aabb { min: Vec3::new(-1.0, 0.0, -1.0), max: Vec3::new(1.0, 10.0, 1.0) };
+        let far = Aabb { min: Vec3::new(500.0, -300.0, 500.0), max: Vec3::new(501.0, 300.0, 501.0) };
+        let (n, f) = depth_range([&near, &far], &view, [-5.0, 5.0, -5.0, 5.0]).unwrap();
+        assert!(f - n < 12.0, "{n}..{f}");
+        assert!(depth_range([&far], &view, [-5.0, 5.0, -5.0, 5.0]).is_none());
     }
 }
