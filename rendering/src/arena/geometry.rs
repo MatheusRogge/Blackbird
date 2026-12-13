@@ -56,7 +56,7 @@ pub struct GpuModel {
     /// x: offset in the vertex buffer from a vertex to its position last frame (a skinned mesh's
     /// previous pose, which `skinning.wgsl` keeps), 0 for the vertex itself; yzw: unused.
     pub motion: [i32; 4],
-    /// x: wetness, y: 1 for streaks (`mesh::Wet`), zw: unused.
+    /// x: wetness, y: 1 for streaks (`mesh::Wet`), z: wind sway (`MaterialFactors::wind`), w: unused.
     pub wet: [f32; 4],
     /// Rain ripples: density, speed, radius, strength (0 = none).
     pub ripples: [f32; 4],
@@ -704,7 +704,7 @@ fn gpu_model(mesh: &Mesh, origin: RenderOrigin) -> GpuModel {
         diffuse_transmission: [dr, dg, db, m.diffuse_transmission],
         prev_model: transform.into(),
         motion: [0; 4],
-        wet: [m.wet.wetness, if m.wet.streaks { 1.0 } else { 0.0 }, 0.0, 0.0],
+        wet: [m.wet.wetness, if m.wet.streaks { 1.0 } else { 0.0 }, m.wind, 0.0],
         ripples: m.wet.ripples.map_or([0.0; 4], |r| [r.density, r.speed, r.radius, r.strength]),
         layers: [m.clearcoat, m.clearcoat_roughness, m.anisotropy, m.anisotropy_rotation],
         sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],

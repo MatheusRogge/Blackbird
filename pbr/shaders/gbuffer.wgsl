@@ -88,18 +88,23 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.slot = instance_ids[instance];
     let m = models[out.slot];
 
-    out.clip_position = camera.view_proj * m.model * vec4<f32>(in.position, 1.0);
+    var world = (m.model * vec4<f32>(in.position, 1.0)).xyz;
+    let height = plant_height(in.tangent.w);
+    world += wind_offset(m, height, world, camera.time.x, camera.origin.xyz);
+    out.clip_position = camera.view_proj * vec4<f32>(world, 1.0);
     var previous = in.position;
     if m.motion.x != 0 {
         let base = (i32(vertex) + m.motion.x) * VERTEX_FLOATS;
         previous = vec3f(vertex_floats[base], vertex_floats[base + 1], vertex_floats[base + 2]);
     }
     out.current_clip = out.clip_position;
-    out.previous_clip = camera.prev_view_proj * m.prev_model * vec4<f32>(previous, 1.0);
+    var previous_world = (m.prev_model * vec4<f32>(previous, 1.0)).xyz;
+    previous_world += wind_offset(m, height, previous_world, camera.time.y, camera.origin.xyz);
+    out.previous_clip = camera.prev_view_proj * vec4<f32>(previous_world, 1.0);
     out.world_normal = normalize((m.normal * vec4<f32>(in.normal, 0.0)).xyz);
     out.color = in.color;
     out.uv = in.uv;
-    out.world_tangent = vec4<f32>(normalize((m.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz), in.tangent.w);
+    out.world_tangent = vec4<f32>(normalize((m.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz), tangent_sign(in.tangent.w));
     out.material = m.material;
     out.base_color = m.base_color;
     out.emissive = m.emissive;

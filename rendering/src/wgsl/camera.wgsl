@@ -10,7 +10,7 @@ struct CameraUniform {
     prev_view_proj: mat4x4<f32>,
     // Subpixel jitter in NDC: this frame's in xy, last frame's in zw.
     jitter:         vec4<f32>,
-    // x: world seconds (wrapping hourly), for animated surfaces.
+    // x: world seconds (wrapping hourly), for animated surfaces; y: last frame's x.
     time:           vec4<f32>,
     // rendering::fog::HeightFog: density (0 = none), height falloff, height, 0.
     fog:            vec4<f32>,

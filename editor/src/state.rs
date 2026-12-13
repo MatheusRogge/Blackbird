@@ -9,7 +9,7 @@ use ultraviolet::{Mat4, Vec3};
 pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
 use engine::rendering::fog::HeightFog;
-pub use engine::gltf::terrain::{LayerData, TerrainData};
+pub use engine::gltf::terrain::{LayerData, TerrainData, VegetationData};
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
 
@@ -262,13 +262,15 @@ pub enum TerrainFile {
     Albedo(usize),
     Normal(usize),
     MetallicRoughness(usize),
+    /// A plant's model (`.gltf` / `.glb`), by index in `TerrainData::vegetation`.
+    Plant(usize),
 }
 
 impl TerrainFile {
     /// The path this names in `terrain`, if its layer exists.
     pub fn slot(self, terrain: &mut TerrainData) -> Option<&mut Option<String>> {
         match self {
-            TerrainFile::Heightmap => None,
+            TerrainFile::Heightmap | TerrainFile::Plant(_) => None,
             TerrainFile::Splat => Some(&mut terrain.splat),
             TerrainFile::Albedo(i) => terrain.layers.get_mut(i).map(|l| &mut l.albedo),
             TerrainFile::Normal(i) => terrain.layers.get_mut(i).map(|l| &mut l.normal),
@@ -280,6 +282,11 @@ impl TerrainFile {
     pub fn set(self, terrain: &mut TerrainData, path: String) {
         match self {
             TerrainFile::Heightmap => terrain.heightmap = path,
+            TerrainFile::Plant(i) => {
+                if let Some(plant) = terrain.vegetation.get_mut(i) {
+                    plant.mesh = path;
+                }
+            }
             other => {
                 if let Some(slot) = other.slot(terrain) {
                     *slot = Some(path);

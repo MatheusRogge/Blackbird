@@ -55,6 +55,8 @@ struct ShadowView {
     /// w = 0: xyz is the direction light travels (cascades); w = 1: xyz is the light's origin
     /// (cube faces).
     light: [f32; 4],
+    /// x: `time`, yzw: the render origin (`ShadowPass::time_origin`).
+    time_origin: [f32; 4],
 }
 
 /// Face slots in `LocalShadowParams`: six per shadowed light (spot lights use the first).
@@ -322,6 +324,8 @@ pub struct ShadowPass {
     overlay_stale: HashSet<u16>,
     last_generation: u64,
     frame: u64,
+    /// `CameraUniform::time.x`, kept in step (`camera::advance_time`) for the wind.
+    time: f32,
     local_params: LocalShadowParams,
     /// The last cascade while the scene reaches past the shadow distance: what it was drawn for,
     /// its view-projection and the frame it was drawn on.
@@ -343,6 +347,11 @@ fn albedo_key(mesh: &Mesh) -> u64 {
 }
 
 impl ShadowPass {
+    fn time_origin(time: f32, ctx: &PassContext<'_>) -> [f32; 4] {
+        let o = crate::origin::vec3(ctx.origin.offset);
+        [time, o.x, o.y, o.z]
+    }
+
     pub fn new(
         graph: &mut RenderGraph,
         shader: ShaderAsset,
@@ -459,6 +468,7 @@ impl ShadowPass {
                 overlay_stale: HashSet::new(),
                 last_generation: 0,
                 frame: 0,
+                time: 0.0,
                 local_params: LocalShadowParams::zeroed(),
                 far_cascade: None,
             },
@@ -528,6 +538,7 @@ impl ShadowPass {
         else {
             return;
         };
+        let time_origin = Self::time_origin(self.time, ctx);
 
         // Still casters live in the static atlas, whose pages re-render only under one that appears,
         // goes, starts moving or settles. A moving one (moved within `SETTLE_FRAMES`) is drawn
@@ -660,6 +671,7 @@ impl ShadowPass {
             let view = ShadowView {
                 view_proj: [cols[0].into(), cols[1].into(), cols[2].into(), cols[3].into()],
                 light: [light.x, light.y, light.z, 1.0],
+                time_origin,
             };
             let offset = CASCADE_VP_STRIDE * i as u64;
             vp_buf.write_at(queue, offset, bytemuck::bytes_of(&view));
@@ -1429,6 +1441,7 @@ impl Pass for ShadowPass {
         let Some(camera) = camera else {
             return;
         };
+        self.time = crate::pass::camera::advance_time(self.time, camera);
 
         let sky_lights = world.get_entities::<SkyLight>();
         let dir = sky_lights
@@ -1621,7 +1634,7 @@ impl Pass for ShadowPass {
                 lp_cols[0].into(), lp_cols[1].into(), lp_cols[2].into(), lp_cols[3].into(),
             ];
             let vp_offset = CASCADE_VP_STRIDE * i as u64;
-            let view = ShadowView { view_proj: vp_raw, light: [dir.x, dir.y, dir.z, 0.0] };
+            let view = ShadowView { view_proj: vp_raw, light: [dir.x, dir.y, dir.z, 0.0], time_origin: Self::time_origin(self.time, ctx) };
             cascade_vp_buf.write_at(queue, vp_offset, bytemuck::bytes_of(&view));
 
             let layer_view = &self.cascade_views[i];

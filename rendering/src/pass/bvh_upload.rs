@@ -324,8 +324,11 @@ impl Pass for BvhUploadPass {
         self.frame += 1;
         let frame = self.frame;
         let emitters = self.emissive_lights.read().expect("emissive lights poisoned").clone();
-        // Blended surfaces would block GI rays as if they were solid.
-        let handles: Vec<_> = world.get_entity_handles::<Mesh>().into_iter().filter(|h| !h.entity.is_blended()).collect();
+        // Blended surfaces would block GI rays as if they were solid. Plant chunks (`wind`) are left
+        // out: their blades are open borders no LOD simplifies, and a terrain's grass alone
+        // overflows the triangle buffer.
+        let handles: Vec<_> =
+            world.get_entity_handles::<Mesh>().into_iter().filter(|h| !h.entity.is_blended() && h.entity.material.wind == 0.0).collect();
 
         // New meshes count as still: they wait for the static build, as the flat BVH's did.
         let mut emissive_changed = Vec::new();

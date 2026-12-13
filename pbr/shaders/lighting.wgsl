@@ -2030,7 +2030,7 @@ fn vs_forward(
     out.world_normal = normalize((m.normal * vec4f(normal, 0.0)).xyz);
     out.color = color;
     out.uv = uv;
-    out.world_tangent = vec4f(normalize((m.model * vec4f(tangent.xyz, 0.0)).xyz), tangent.w);
+    out.world_tangent = vec4f(normalize((m.model * vec4f(tangent.xyz, 0.0)).xyz), tangent_sign(tangent.w));
     out.instance = instance;
     return out;
 }
@@ -2188,7 +2188,7 @@ fn vs_probe(
     out.color = color;
     out.uv = uv;
     // Left unnormalized: meshes without tangents have zero ones, which fs_probe must detect.
-    out.world_tangent = vec4f((m.model * vec4f(tangent.xyz, 0.0)).xyz, tangent.w);
+    out.world_tangent = vec4f((m.model * vec4f(tangent.xyz, 0.0)).xyz, tangent_sign(tangent.w));
     out.instance = slot;
     return out;
 }

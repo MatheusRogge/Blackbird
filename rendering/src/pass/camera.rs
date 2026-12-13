@@ -25,7 +25,7 @@ struct CameraUniform {
     /// last frame's in zw, in NDC; zero with `taa` off. `taa` undoes it to reproject.
     pub jitter: [f32; 4],
     /// x: world seconds the camera has ticked (wrapping at `TIME_PERIOD`), for animated surfaces
-    /// (`gbuffer`'s rain ripples); yzw: unused.
+    /// (`gbuffer`'s rain ripples and wind); y: last frame's x, for motion vectors; zw: unused.
     pub time: [f32; 4],
     /// The scene's `HeightFog` (density 0 for none): density, height falloff, height, 0.
     pub fog: [f32; 4],
@@ -57,6 +57,12 @@ const FRAME_PERIOD: u32 = 1024;
 
 /// `CameraUniform::time` wraps here (s), keeping millisecond precision in f32.
 const TIME_PERIOD: f32 = 3600.0;
+
+/// `time` after `camera`'s last tick, wrapping at `TIME_PERIOD`. Passes that animate with
+/// `CameraUniform::time` without binding it (`shadow`'s wind) keep their own copy in step.
+pub(crate) fn advance_time(time: f32, camera: &Camera) -> f32 {
+    (time + camera.frame_time) % TIME_PERIOD
+}
 
 impl CameraUniform {
     fn from_camera(camera: &Camera, origin: ultraviolet::DVec3, (width, height): (u32, u32), prev: Option<&Self>, frame: u32, jittered: bool) -> Self {
@@ -192,7 +198,8 @@ impl Pass for CameraPass {
         // detail over frames, which mips picked for the smaller frame would already have lost.
         let scale = ctx.surface_size.0 as f32 / ctx.output[2].max(1) as f32;
         uniform.depth_params[3] = if jittered && scale < 1.0 { scale.log2() } else { 0.0 };
-        self.time = (self.time + main_camera.frame_time) % TIME_PERIOD;
+        uniform.time[1] = self.time;
+        self.time = advance_time(self.time, main_camera);
         uniform.time[0] = self.time;
         if let Some(f) = world.get_entities::<crate::fog::HeightFog>().first().filter(|_| fog) {
             uniform.fog = [f.density.max(0.0), f.height_falloff.max(0.0), f.height, 0.0];

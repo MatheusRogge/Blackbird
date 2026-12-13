@@ -1,9 +1,15 @@
 //! The scene's terrain in root `extras.blackbird_terrain` (`EXTRAS_KEY`, `TerrainData`): a 16-bit
 //! grayscale PNG heightmap stretched over `size` metres, shaded by up to four splat-blended layers.
 //! `load` builds it into a `rendering::terrain::Terrain` (heights for gameplay) and `Mesh` tiles
-//! with LODs, which every pass draws like other meshes.
+//! with LODs, which every pass draws like other meshes, and scatters its `vegetation` over it as
+//! plain meshes that sway in the wind.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    f64::consts::TAU,
+    path::Path,
+    sync::Arc,
+};
 
 use assets::AssetError;
 use engine_core::{entity::EntityKey, world::World};
@@ -26,6 +32,10 @@ const TILE_QUADS: u32 = 64;
 /// Most vertices along a side of the whole terrain; a larger heightmap is sampled every few texels
 /// (`height_at` still reads every one).
 const MAX_VERTICES_PER_SIDE: u32 = 1025;
+/// Most plants of one kind, which merged chunks copy geometry for.
+const MAX_PLANTS: usize = 200_000;
+/// Metres along each side of the squares whose plants merge into one mesh per model primitive.
+const PLANT_CHUNK: f64 = 64.0;
 
 /// URIs are relative to the scene file, like a buffer's.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -46,6 +56,55 @@ pub struct TerrainData {
     pub splat: Option<String>,
     #[serde(default)]
     pub layers: Vec<LayerData>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vegetation: Vec<VegetationData>,
+}
+
+/// One kind of plant scattered over the terrain where a splat layer covers it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VegetationData {
+    /// A `.gltf` / `.glb` whose default scene is one plant, its origin at the foot.
+    pub mesh: String,
+    /// The splat layer (0–3) it grows on: the layer's weight is the chance a plant grows there.
+    #[serde(default)]
+    pub layer: usize,
+    /// Plants per square metre where the layer covers the ground fully.
+    #[serde(default = "default_density")]
+    pub density: f32,
+    /// The steepest ground it grows on, in degrees.
+    #[serde(default = "default_max_slope")]
+    pub max_slope: f32,
+    /// Each plant's uniform scale, picked between these.
+    #[serde(default = "default_scale")]
+    pub scale: [f32; 2],
+    /// `rendering::mesh::MaterialFactors::wind`: metres a point 1 m up bends downwind.
+    #[serde(default = "default_wind")]
+    pub wind: f32,
+    /// Varies the placement: the same seed scatters the same plants.
+    #[serde(default)]
+    pub seed: u64,
+}
+
+impl VegetationData {
+    pub fn new(mesh: String) -> Self {
+        Self { mesh, layer: 0, density: default_density(), max_slope: default_max_slope(), scale: default_scale(), wind: default_wind(), seed: 0 }
+    }
+}
+
+fn default_density() -> f32 {
+    0.05
+}
+
+fn default_max_slope() -> f32 {
+    35.0
+}
+
+fn default_scale() -> [f32; 2] {
+    [0.8, 1.2]
+}
+
+fn default_wind() -> f32 {
+    0.05
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -83,7 +142,15 @@ impl Default for LayerData {
 
 impl TerrainData {
     pub fn new(heightmap: String) -> Self {
-        Self { heightmap, size: default_size(), height: default_height(), position: [0.0; 3], splat: None, layers: Vec::new() }
+        Self {
+            heightmap,
+            size: default_size(),
+            height: default_height(),
+            position: [0.0; 3],
+            splat: None,
+            layers: Vec::new(),
+            vegetation: Vec::new(),
+        }
     }
 
     /// Replaces every file it names (an empty heightmap stays empty) with `map` of it, e.g. to
@@ -96,12 +163,25 @@ impl TerrainData {
         for uri in std::iter::once(&mut self.splat).chain(layers).flatten() {
             *uri = map(uri);
         }
+        for plant in self.vegetation.iter_mut().filter(|p| !p.mesh.is_empty()) {
+            plant.mesh = map(&plant.mesh);
+        }
     }
 
-    /// Every file it names: the heightmap, splat map and layer textures.
+    /// Every file it names: the images, then the plants' models.
     pub fn uris(&self) -> impl Iterator<Item = &str> {
+        self.images().chain(self.plants().map(|p| p.mesh.as_str()))
+    }
+
+    /// The heightmap, splat map and layer textures.
+    fn images(&self) -> impl Iterator<Item = &str> {
         let layers = self.layers.iter().flat_map(|l| [&l.albedo, &l.normal, &l.metallic_roughness]);
         std::iter::once(&self.heightmap).chain(self.splat.iter()).chain(layers.flatten()).map(String::as_str)
+    }
+
+    /// The plants that name a model (the editor adds them without one).
+    fn plants(&self) -> impl Iterator<Item = &VegetationData> {
+        self.vegetation.iter().filter(|p| !p.mesh.is_empty())
     }
 }
 
@@ -118,17 +198,18 @@ pub fn read_terrain(doc: &gltf::Document) -> Option<TerrainData> {
     }
 }
 
-/// A terrain ready to spawn: its heights and its tiles.
+/// A terrain ready to spawn: its heights, its tiles and its plants' meshes.
 pub struct LoadedTerrain {
     pub terrain: Terrain,
     pub tiles: Vec<Mesh>,
+    pub plants: Vec<Mesh>,
 }
 
 impl LoadedTerrain {
-    /// Adds the `Terrain` and its tiles to `world`, returning their keys.
+    /// Adds the `Terrain`, its tiles and plants to `world`, returning their keys.
     pub fn spawn(&self, world: &mut World) -> Vec<EntityKey> {
         let mut keys = vec![world.add_entity(self.terrain.clone())];
-        keys.extend(self.tiles.iter().map(|tile| world.add_entity(tile.clone())));
+        keys.extend(self.tiles.iter().chain(&self.plants).map(|mesh| world.add_entity(mesh.clone())));
         keys
     }
 }
@@ -148,7 +229,7 @@ fn decode_heightfield(bytes: &[u8], uri: &str, [low, high]: [f32; 2]) -> Result<
 /// the terrain.
 pub fn load(data: &TerrainData, read: impl Fn(&str) -> Result<Vec<u8>, AssetError> + Sync) -> Result<LoadedTerrain, GLTFAssetError> {
     let heightfield = decode_heightfield(&read(&data.heightmap)?, &data.heightmap, data.height)?;
-    let mut uris: Vec<&str> = data.uris().skip(1).collect();
+    let mut uris: Vec<&str> = data.images().skip(1).collect();
     uris.sort_unstable();
     uris.dedup();
     let textures: HashMap<&str, Arc<TextureAsset>> =
@@ -174,8 +255,123 @@ pub fn load(data: &TerrainData, read: impl Fn(&str) -> Result<Vec<u8>, AssetErro
         origin: DVec3::new(x - data.size[0] * 0.5, y, z - data.size[1] * 0.5),
         size: data.size,
     };
+    let splat = material.splat.clone();
     let tiles = build_tiles(&terrain, Arc::new(material));
-    Ok(LoadedTerrain { terrain, tiles })
+    let plants = data
+        .plants()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .flat_map(|plant| {
+            // The model's own files are relative to it.
+            let model = read(&plant.mesh).map_err(GLTFAssetError::from).and_then(|bytes| {
+                crate::read_model_meshes(&bytes, &|uri| {
+                    read(&assets::path::resolve_relative(Path::new(&plant.mesh), uri).to_string_lossy().replace('\\', "/"))
+                })
+            });
+            match model {
+                Ok(model) => scatter(&terrain, splat.as_deref(), plant, &model),
+                Err(err) => {
+                    log::warn!("vegetation {}: {err}", plant.mesh);
+                    Vec::new()
+                }
+            }
+        })
+        .collect();
+    Ok(LoadedTerrain { terrain, tiles, plants })
+}
+
+/// splitmix64: a small, fast, well-mixed generator, so placement needs no dependency.
+fn next_random(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as f64 / u64::MAX as f64
+}
+
+/// Copies of `model` (its meshes, placed by their transforms relative to the plant's foot) at
+/// random points of the terrain, kept with the chance of `plant.layer`'s splat weight there (1
+/// without a splat map) where the ground is no steeper than `plant.max_slope`, each turned about Y
+/// and scaled at random. Plants are merged into one mesh per model primitive and `PLANT_CHUNK`
+/// square: thousands of separate meshes cost every pass CPU each frame.
+fn scatter(terrain: &Terrain, splat: Option<&TextureAsset>, plant: &VegetationData, model: &[Mesh]) -> Vec<Mesh> {
+    let wanted = (terrain.size[0] * terrain.size[1] * f64::from(plant.density.max(0.0))) as usize;
+    if wanted > MAX_PLANTS {
+        log::warn!("vegetation {}: {wanted} plants capped at {MAX_PLANTS}", plant.mesh);
+    }
+    let field = &terrain.heightfield;
+    let (columns, rows) = (f64::from(field.columns - 1), f64::from(field.rows - 1));
+    let (step_x, step_z) = (terrain.size[0] / columns.max(1.0), terrain.size[1] / rows.max(1.0));
+    let min_up = f64::from(plant.max_slope).to_radians().cos();
+    let weight = |u: f64, v: f64| {
+        splat.map_or(1.0, |s| {
+            let (x, y) = ((u * f64::from(s.width - 1)).round() as usize, (v * f64::from(s.height - 1)).round() as usize);
+            f64::from(s.data[(y * s.width as usize + x) * 4 + plant.layer.min(3)]) / 255.0
+        })
+    };
+    let mut state = plant.seed;
+    // Each plant's foot and placement, by chunk.
+    let mut chunks: BTreeMap<(i64, i64), Vec<(DVec3, DMat4)>> = BTreeMap::new();
+    for _ in 0..wanted.min(MAX_PLANTS) {
+        let [u, v, chance, turn, size] = std::array::from_fn(|_| next_random(&mut state));
+        if chance >= weight(u, v) {
+            continue;
+        }
+        let (c, r) = (u * columns, v * rows);
+        // A sample to either side, clamped to the grid.
+        let (c0, c1, r0, r1) = ((c - 1.0).max(0.0), (c + 1.0).min(columns), (r - 1.0).max(0.0), (r + 1.0).min(rows));
+        let dx = (field.sample(c1, r) - field.sample(c0, r)) / ((c1 - c0) * step_x).max(f64::EPSILON);
+        let dz = (field.sample(c, r1) - field.sample(c, r0)) / ((r1 - r0) * step_z).max(f64::EPSILON);
+        if 1.0 / (1.0 + dx * dx + dz * dz).sqrt() < min_up {
+            continue;
+        }
+        let (x, z) = (u * terrain.size[0], v * terrain.size[1]);
+        let foot = terrain.origin + DVec3::new(x, field.sample(c, r), z);
+        let scale = f64::from(plant.scale[0]) + size * f64::from(plant.scale[1] - plant.scale[0]);
+        let placement = DMat4::from_translation(foot) * DMat4::from_rotation_y(turn * TAU) * DMat4::from_scale(scale);
+        let chunk = ((x / PLANT_CHUNK) as i64, (z / PLANT_CHUNK) as i64);
+        chunks.entry(chunk).or_default().push((foot, placement));
+    }
+    chunks
+        .into_iter()
+        .flat_map(|((cx, cz), plants)| {
+            let corner = terrain.origin + DVec3::new(cx as f64 * PLANT_CHUNK, 0.0, cz as f64 * PLANT_CHUNK);
+            model.iter().map(move |mesh| merge(mesh, &plants, corner, plant.wind)).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `mesh` copied to each `(foot, placement)` as one mesh placed at `corner`, its tangents' w
+/// holding each vertex's height above its foot (`rendering::mesh::Vertex::tangent`), with LODs.
+fn merge(mesh: &Mesh, plants: &[(DVec3, DMat4)], corner: DVec3, wind: f32) -> Mesh {
+    let to_f32 = |v: DVec3| [v.x as f32, v.y as f32, v.z as f32];
+    let mut vertices = Vec::with_capacity(mesh.vertices.len() * plants.len());
+    let mut indices = Vec::with_capacity(mesh.indices.len() * plants.len());
+    for (foot, placement) in plants {
+        let transform = *placement * mesh.transform;
+        let base = vertices.len() as u32;
+        vertices.extend(mesh.vertices.iter().map(|v| {
+            let world = transform.transform_point3(DVec3::from(v.position.map(f64::from)));
+            // Uniform scale and a turn: directions only need normalizing.
+            let normal = transform.transform_vec3(DVec3::from(v.normal.map(f64::from))).normalized();
+            let tangent = transform.transform_vec3(DVec3::new(v.tangent[0].into(), v.tangent[1].into(), v.tangent[2].into())).normalized();
+            let height = (world.y - foot.y).max(0.0) as f32;
+            Vertex {
+                position: to_f32(world - corner),
+                normal: to_f32(normal),
+                tangent: [tangent.x as f32, tangent.y as f32, tangent.z as f32, v.tangent[3].signum() * (1.0 + height)],
+                ..*v
+            }
+        }));
+        indices.extend(mesh.indices.iter().map(|i| i + base));
+    }
+    let (lods, lod_indices) = build_lods(&vertices, &indices);
+    let mut chunk = mesh.clone();
+    (chunk.vertices, chunk.indices) = (vertices.into(), indices.into());
+    (chunk.lods, chunk.lod_indices) = (lods.into(), lod_indices.into());
+    chunk.transform = DMat4::from_translation(corner);
+    chunk.material.wind = wind;
+    chunk
 }
 
 /// The layers' average albedo (linear), weighted by the splat map's average, for passes that
@@ -308,6 +504,41 @@ mod tests {
                 assert!((p[1] - p[0]).cross(p[2] - p[0]).y > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn plants_grow_on_their_layer_below_their_slope() {
+        let flat = Terrain { heightfield: Arc::new(Heightfield { columns: 2, rows: 2, heights: vec![3.0; 4] }), ..bumpy(2, 2) };
+        let vertex = |position| Vertex { position, normal: [0.0, 0.0, 1.0], color: [1.0; 3], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, -1.0] };
+        let model = [Mesh::new(vec![vertex([0.0; 3]), vertex([0.0, 1.0, 0.0]), vertex([1.0, 0.0, 0.0])], vec![0, 1, 2], None, None)];
+        let plant = VegetationData { density: 0.5, scale: [2.0, 2.0], wind: 0.3, ..VegetationData::new("p.glb".into()) };
+        let count = |chunks: &[Mesh]| chunks.iter().map(|c| c.vertices.len() / 3).sum::<usize>();
+        // 200 × 100 m at 0.5 a square metre, all kept without a splat map, in 4 × 2 chunks of 64 m.
+        let chunks = scatter(&flat, None, &plant, &model);
+        assert_eq!((chunks.len(), count(&chunks)), (8, 10_000));
+        for chunk in &chunks {
+            assert_eq!(chunk.material.wind, 0.3);
+            let corner = chunk.transform.transform_point3(DVec3::zero());
+            for (i, v) in chunk.vertices.iter().enumerate() {
+                let world = chunk.transform.transform_point3(DVec3::from(v.position.map(f64::from)));
+                assert!(world.x >= corner.x - 2.0 && world.x <= corner.x + 66.0 && (-102.0..=102.0).contains(&world.x));
+                // Feet on the ground, the tip 2 m up: its height is in the tangent's w, sign kept.
+                let height = if i % 3 == 1 { 2.0 } else { 0.0 };
+                assert!((world.y - 8.0 - height).abs() < 1e-4, "{world:?}");
+                assert!((v.tangent[3] + 1.0 + height as f32).abs() < 1e-4 && v.normal[1].abs() < 1e-6);
+            }
+        }
+        // The same seed scatters the same plants.
+        let bytes = |c: &Mesh| bytemuck::cast_slice::<Vertex, u8>(&c.vertices).to_vec();
+        assert_eq!(scatter(&flat, None, &plant, &model).iter().map(bytes).collect::<Vec<_>>(), chunks.iter().map(bytes).collect::<Vec<_>>());
+        // A splat map covering layer 1 only.
+        let splat = TextureAsset::new(1, 1, vec![0, 255, 0, 0]);
+        assert!(scatter(&flat, Some(&splat), &plant, &model).is_empty());
+        assert_eq!(count(&scatter(&flat, Some(&splat), &VegetationData { layer: 1, ..plant.clone() }, &model)), 10_000);
+        // A 45° ramp.
+        let ramp = Terrain { heightfield: Arc::new(Heightfield { columns: 2, rows: 2, heights: vec![0.0, 200.0, 0.0, 200.0] }), ..bumpy(2, 2) };
+        assert!(scatter(&ramp, None, &plant, &model).is_empty());
+        assert_eq!(count(&scatter(&ramp, None, &VegetationData { max_slope: 46.0, ..plant }, &model)), 10_000);
     }
 
     #[test]

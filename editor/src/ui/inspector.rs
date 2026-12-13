@@ -14,7 +14,7 @@ use crate::animation::{self, EditorTarget};
 use crate::math::{euler_to_quat, quat_to_euler};
 use crate::state::{
     CameraEdit, EditorObject, EditorState, LightData, LightDataExt, NodeEdit, NodeKind, ObjectKind, FocusSettings, PhysicalCamera,
-    SceneNode, Selection, Shape, ShapeMaterial, TerrainData, TerrainFile, LayerData,
+    SceneNode, Selection, Shape, ShapeMaterial, TerrainData, TerrainFile, LayerData, VegetationData,
 };
 use engine::rendering::terrain::MAX_TERRAIN_LAYERS;
 
@@ -170,7 +170,7 @@ fn terrain_file(ui: &mut egui::Ui, path: &str, file: TerrainFile, pick: &mut Opt
         if !path.is_empty() {
             label.on_hover_text(path);
         }
-        if ui.small_button("…").on_hover_text("Pick a PNG").clicked() {
+        if ui.small_button("…").on_hover_text("Pick a file").clicked() {
             *pick = Some(file);
         }
         if let Some(slot) = clear
@@ -252,6 +252,55 @@ fn draw_terrain(ui: &mut egui::Ui, terrain: &mut TerrainData, pick: &mut Option<
     ui.separator();
     if ui.add_enabled(terrain.layers.len() < MAX_TERRAIN_LAYERS, egui::Button::new("+ Layer")).clicked() {
         terrain.layers.push(LayerData::default());
+    }
+
+    let mut remove = None;
+    for (i, plant) in terrain.vegetation.iter_mut().enumerate() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("🌿 Plant {}", i + 1)).strong());
+            if ui.small_button("🗑").on_hover_text("Remove plant").clicked() {
+                remove = Some(i);
+            }
+        });
+        egui::Grid::new(("terrain_plant", i)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            ui.label("Model").on_hover_text("A glTF whose scene is one plant, its origin at the foot.");
+            terrain_file(ui, &plant.mesh.clone(), TerrainFile::Plant(i), pick, None);
+            ui.end_row();
+            ui.label("Layer").on_hover_text("The splat layer it grows on: the layer's weight is the chance a plant grows there.");
+            egui::ComboBox::from_id_salt(("plant_layer", i)).selected_text(format!("Layer {}", plant.layer + 1)).show_ui(ui, |ui| {
+                for layer in 0..MAX_TERRAIN_LAYERS {
+                    ui.selectable_value(&mut plant.layer, layer, format!("Layer {}", layer + 1));
+                }
+            });
+            ui.end_row();
+            ui.label("Density").on_hover_text("Plants per square metre where the layer covers the ground fully.");
+            ui.add(egui::DragValue::new(&mut plant.density).speed(0.001).range(0.0..=10.0).suffix(" /m²"));
+            ui.end_row();
+            ui.label("Max slope").on_hover_text("The steepest ground it grows on.");
+            ui.add(egui::DragValue::new(&mut plant.max_slope).speed(0.5).range(0.0..=90.0).suffix("°"));
+            ui.end_row();
+            ui.label("Scale").on_hover_text("Each plant's scale is picked between these.");
+            ui.horizontal(|ui| {
+                for scale in &mut plant.scale {
+                    ui.add(egui::DragValue::new(scale).speed(0.01).range(0.01..=100.0));
+                }
+            });
+            ui.end_row();
+            ui.label("Wind").on_hover_text("Metres a point 1 m up bends downwind; it grows with the square of the height.");
+            ui.add(egui::DragValue::new(&mut plant.wind).speed(0.001).range(0.0..=10.0).suffix(" m"));
+            ui.end_row();
+            ui.label("Seed").on_hover_text("Changes where the plants grow.");
+            ui.add(egui::DragValue::new(&mut plant.seed));
+            ui.end_row();
+        });
+    }
+    if let Some(i) = remove {
+        terrain.vegetation.remove(i);
+    }
+    ui.separator();
+    if ui.button("+ Plant").clicked() {
+        terrain.vegetation.push(VegetationData::new(String::new()));
     }
     if terrain.heightmap.is_empty() {
         ui.label(egui::RichText::new("Pick a heightmap to build the terrain.").weak());

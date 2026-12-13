@@ -831,7 +831,10 @@ impl EditorPlugin {
             (s.terrain_pick.take(), s.project_dir.clone())
         };
         if let Some(file) = pick {
-            let mut dialog = rfd::FileDialog::new().add_filter("PNG", &["png"]);
+            let mut dialog = match file {
+                crate::state::TerrainFile::Plant(_) => rfd::FileDialog::new().add_filter("glTF", &["gltf", "glb"]),
+                _ => rfd::FileDialog::new().add_filter("PNG", &["png"]),
+            };
             if let Some(dir) = project_dir {
                 dialog = dialog.set_directory(dir);
             }

@@ -13,6 +13,9 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub color: [f32; 3],
     pub uv: [f32; 2],
+    /// xyz: the tangent; w: the bitangent's sign, times 1 + the vertex's height (m) above its
+    /// plant's foot in plant chunks (`MaterialFactors::wind`), which the wind bends by. Other
+    /// meshes keep ±1.
     pub tangent: [f32; 4],
 }
 
@@ -77,6 +80,10 @@ pub struct MaterialFactors {
     pub subsurface_thickness: f32,
     /// Hair cards: shaded as strands instead of the standard surface.
     pub hair: Option<Hair>,
+    /// Sway in the wind (`model.wgsl`'s `wind_offset`): metres a point 1 m above its plant's foot
+    /// bends downwind, growing with the square of that height, which `Vertex::tangent`'s w holds
+    /// (vegetation); 0 = still.
+    pub wind: f32,
 }
 
 /// Strands running `direction` radians from the tangent toward the bitangent (π/2: along the
@@ -134,6 +141,7 @@ impl Default for MaterialFactors {
             subsurface_color: [1.0; 3],
             subsurface_thickness: 0.0,
             hair: None,
+            wind: 0.0,
         }
     }
 }

@@ -5,6 +5,14 @@ struct LightUniform {
     view_proj: mat4x4<f32>,
     // w = 0: xyz is the direction light travels (cascades); w = 1: xyz is the light origin (cube faces).
     light: vec4<f32>,
+    // x: the camera's time (CameraUniform::time.x), for wind; yzw: the render origin.
+    time_origin: vec4<f32>,
+}
+
+// A vertex's world position, swayed by the wind as `gbuffer` draws it.
+fn shadow_world(m: Model, position: vec3<f32>, tangent_w: f32) -> vec4<f32> {
+    let world = (m.model * vec4<f32>(position, 1.0)).xyz;
+    return vec4f(world + wind_offset(m, plant_height(tangent_w), world, light.time_origin.x, light.time_origin.yzw), 1.0);
 }
 
 @group(0) @binding(0) var<uniform> light: LightUniform;
@@ -15,9 +23,10 @@ struct LightUniform {
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
+    @location(4) tangent: vec4<f32>,
     @builtin(instance_index) instance: u32,
 ) -> @builtin(position) vec4<f32> {
-    return light.view_proj * models[instance_ids[instance]].model * vec4<f32>(position, 1.0);
+    return light.view_proj * shadow_world(models[instance_ids[instance]], position, tangent.w);
 }
 
 // Alpha-tested and double-sided meshes: drawn without culling, discarding cut-out texels.
@@ -35,11 +44,12 @@ struct MaskedOutput {
 fn vs_masked(
     @location(0) position: vec3<f32>,
     @location(3) uv: vec2<f32>,
+    @location(4) tangent: vec4<f32>,
     @builtin(instance_index) instance: u32,
 ) -> MaskedOutput {
     let m = models[instance_ids[instance]];
     var out: MaskedOutput;
-    out.position = light.view_proj * m.model * vec4<f32>(position, 1.0);
+    out.position = light.view_proj * shadow_world(m, position, tangent.w);
     out.uv = uv;
     out.cutoff = m.material.x;
     out.alpha = m.base_color.a;

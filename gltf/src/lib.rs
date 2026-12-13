@@ -87,22 +87,65 @@ fn decode_image(bytes: &[u8], uri: &str) -> Result<image::Data, GLTFAssetError> 
     })
 }
 
-fn load_image(ctx: &LoadContext<'_>, img: gltf::Image<'_>, buffers: &[buffer::Data]) -> Result<image::Data, GLTFAssetError> {
+/// Reads a file by URI (percent-decoded, relative to the document).
+type ReadFile<'a> = dyn Fn(&str) -> Result<Vec<u8>, AssetError> + Sync + 'a;
+
+fn load_image(read: &ReadFile<'_>, img: gltf::Image<'_>, buffers: &[buffer::Data]) -> Result<image::Data, GLTFAssetError> {
     Ok(match img.source() {
-        image::Source::Uri { uri, .. } if let Some(file) = external_uri(uri) => decode_image(&ctx.read_relative(&file)?, uri)?,
+        image::Source::Uri { uri, .. } if let Some(file) = external_uri(uri) => decode_image(&read(&file)?, uri)?,
         source => image::Data::from_source(source, Some(Path::new("")), buffers)?,
     })
 }
 
-/// Reads and decodes the images on rayon's pool: one by one, Osaka's 93 PNGs took 0.3 s (2 s with
-/// a cold disk cache).
-fn load_images(
-    ctx: &LoadContext<'_>,
-    document: &gltf::Document,
-    buffers: &[buffer::Data],
-) -> Result<Vec<image::Data>, GLTFAssetError> {
+/// Parses a `.gltf` / `.glb` and reads its buffers and images, external ones through `read`.
+/// Images are decoded on rayon's pool: one by one, Osaka's 93 PNGs took 0.3 s (2 s with a cold
+/// disk cache).
+fn read_document(bytes: &[u8], read: &ReadFile<'_>) -> Result<(gltf::Document, Vec<buffer::Data>, Vec<image::Data>), GLTFAssetError> {
+    let Gltf { document, mut blob } = Gltf::from_slice(bytes)?;
+
+    let mut buffers = Vec::new();
+    for buffer in document.buffers() {
+        let data = match buffer.source() {
+            buffer::Source::Uri(uri) if let Some(file) = external_uri(uri) => {
+                let mut data = read(&file)?;
+                data.resize(data.len().next_multiple_of(4), 0);
+                buffer::Data(data)
+            }
+            source => buffer::Data::from_source_and_blob(source, None, &mut blob)?,
+        };
+        if data.len() < buffer.length() {
+            return Err(gltf::Error::BufferLength {
+                buffer: buffer.index(),
+                expected: buffer.length(),
+                actual: data.len(),
+            }
+            .into());
+        }
+        buffers.push(data);
+    }
     let images: Vec<gltf::Image<'_>> = document.images().collect();
-    images.into_par_iter().map(|img| load_image(ctx, img, buffers)).collect()
+    let images = images.into_par_iter().map(|img| load_image(read, img, &buffers)).collect::<Result<_, _>>()?;
+    Ok((document, buffers, images))
+}
+
+/// The meshes of a `.gltf` / `.glb` file's default scene, each placed by its node's world
+/// transform, with LODs; skins are dropped. External files are read through `read`.
+pub(crate) fn read_model_meshes(bytes: &[u8], read: &ReadFile<'_>) -> Result<Vec<Mesh>, GLTFAssetError> {
+    let (document, buffers, images) = read_document(bytes, read)?;
+    let mut textures = TextureCache::default();
+    let mut out = Vec::new();
+    for (node, world) in mesh_nodes(&document) {
+        let Some(mesh) = document.nodes().nth(node).and_then(|n| n.mesh()) else { continue };
+        for (mut built, _) in build_mesh_primitives(&document, &mesh, &buffers, &images, &mut textures) {
+            if built.skin.take().is_some() {
+                let (lods, lod_indices) = lod::build_lods(&built.vertices, &built.indices);
+                (built.lods, built.lod_indices) = (lods.into(), lod_indices.into());
+            }
+            built.transform = world;
+            out.push(built);
+        }
+    }
+    Ok(out)
 }
 
 impl AssetResolver for GLTFAssetResolver {
@@ -110,29 +153,7 @@ impl AssetResolver for GLTFAssetResolver {
     type Error = GLTFAssetError;
 
     fn resolve(&self, ctx: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
-        let Gltf { document, mut blob } = Gltf::from_slice(ctx.bytes())?;
-
-        let mut buffers = Vec::new();
-        for buffer in document.buffers() {
-            let data = match buffer.source() {
-                buffer::Source::Uri(uri) if let Some(file) = external_uri(uri) => {
-                    let mut data = ctx.read_relative(&file)?;
-                    data.resize(data.len().next_multiple_of(4), 0);
-                    buffer::Data(data)
-                }
-                source => buffer::Data::from_source_and_blob(source, None, &mut blob)?,
-            };
-            if data.len() < buffer.length() {
-                return Err(gltf::Error::BufferLength {
-                    buffer: buffer.index(),
-                    expected: buffer.length(),
-                    actual: data.len(),
-                }
-                .into());
-            }
-            buffers.push(data);
-        }
-        let images = load_images(ctx, &document, &buffers)?;
+        let (document, buffers, images) = read_document(ctx.bytes(), &|uri| ctx.read_relative(uri))?;
         let terrain = terrain::read_terrain(&document).and_then(|data| {
             terrain::load(&data, |uri| ctx.read_relative(&external_uri(uri).unwrap_or(Cow::Borrowed(uri))))
                 .inspect_err(|e| log::warn!("{}: terrain: {e}", ctx.path().display()))
