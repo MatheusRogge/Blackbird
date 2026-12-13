@@ -3,8 +3,8 @@ use engine_core::world::World;
 use crate::{
     graph::{NodeId, RenderGraph},
     mesh::{Mesh, Vertex},
-    arena::{GeometryArena, InstanceList},
-    pass::material::{MaterialKey, MaterialTextures, material_key},
+    arena::{GeometryArena, GrowableBuffer, InstanceList},
+    pass::material::BindlessTextures,
     pass::occlusion::OcclusionCuller,
     pass::{Pass, PassContext, PassDesc},
     resource::{BindingResource, ResourceDescriptor, ResourceId},
@@ -38,7 +38,9 @@ pub struct GBufferPass {
     camera_bind_group_layout: Option<wgpu::BindGroupLayout>,
     instance_layout: Option<wgpu::BindGroupLayout>,
     culler: Option<OcclusionCuller>,
-    materials: Option<MaterialTextures>,
+    materials: Option<BindlessTextures>,
+    /// Per instance slot, its texture slots in `materials` (`BindlessTextures::slots`).
+    material_slots: GrowableBuffer,
     camera_bind_group: Option<wgpu::BindGroup>,
 
     camera_buffer_id: ResourceId,
@@ -114,6 +116,7 @@ impl GBufferPass {
                 instance_layout: None,
                 culler: None,
                 materials: None,
+                material_slots: GrowableBuffer::new("gbuffer_material_slots", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
                 camera_bind_group: None,
                 camera_buffer_id,
                 albedo_id,
@@ -300,7 +303,7 @@ impl Pass for GBufferPass {
                 }],
             });
 
-            let materials = MaterialTextures::new(device, queue, "gbuffer_materials");
+            let materials = BindlessTextures::new(device, queue, "gbuffer_materials");
 
             let instance_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gbuffer_instance_layout"),
@@ -310,6 +313,16 @@ impl Pass for GBufferPass {
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
                         visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
@@ -431,8 +444,9 @@ impl Pass for GBufferPass {
         // Before the render pass opens, so no resource creation happens during command recording.
         materials.prepare(device, queue, encoder, meshes.iter().map(|h| h.entity));
 
-        // Frustum-culled on the CPU, then bucketed by pipeline and material for the GPU's occlusion
-        // culling (`occlusion`); meshes sharing all three and geometry become one instanced draw.
+        // Frustum-culled on the CPU, then bucketed by pipeline for the GPU's occlusion culling
+        // (`occlusion`); meshes sharing both and geometry become one instanced draw. Materials are
+        // bindless, so they don't split draws.
         let (w, h) = ctx.surface_size;
         let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
         let mut visible: Vec<_> = meshes
@@ -441,14 +455,20 @@ impl Pass for GBufferPass {
                 let draw = ctx.geometry.get(handle.id)?;
                 let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
                 let bounds = draw.bounds.transformed(ctx.origin.matrix(handle.entity.transform));
-                in_view.then_some(((handle.entity.double_sided, material_key(handle.entity)), bounds, draw))
+                in_view.then_some((handle.entity.double_sided, bounds, draw, handle.entity))
             })
             .collect();
-        visible.sort_by_key(|(key, _, draw)| (*key, draw.geometry, draw.indices.start));
-        let mut keys: Vec<(bool, MaterialKey)> = Vec::new();
+        visible.sort_by_key(|(double_sided, _, draw, _)| (*double_sided, draw.geometry, draw.indices.start));
+        let slot_count = visible.iter().map(|(_, _, d, _)| d.instance as usize + 1).max().unwrap_or(1);
+        let mut slots = vec![[0u32; 8]; slot_count];
+        for (_, _, draw, mesh) in &visible {
+            slots[draw.instance as usize] = materials.slots(mesh);
+        }
+        queue.write_buffer(self.material_slots.fit(device, (slot_count * 32) as u64), 0, bytemuck::cast_slice(&slots));
+        let mut keys: Vec<bool> = Vec::new();
         let bucketed: Vec<_> = visible
             .iter()
-            .map(|&(key, bounds, draw)| {
+            .map(|&(key, bounds, draw, _)| {
                 if keys.last() != Some(&key) {
                     keys.push(key);
                 }
@@ -467,6 +487,7 @@ impl Pass for GBufferPass {
                     wgpu::BindGroupEntry { binding: 0, resource: ctx.geometry.instance_buffer().as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: ids.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: ctx.geometry.vertex_buffer().as_entire_binding() },
+                    self.material_slots.entry(3),
                 ],
             })
         });
@@ -475,18 +496,16 @@ impl Pass for GBufferPass {
         for phase in 0..2 {
             culler.cull(encoder, phase);
             let mut pass = begin_pass(encoder, &colors, depth_view, phase == 0);
-            if let (Some(instance_bg), Some(camera_bg)) = (&instance_bind_group, &self.camera_bind_group) {
+            if let (Some(instance_bg), Some(camera_bg), Some(materials_bg)) =
+                (&instance_bind_group, &self.camera_bind_group, materials.bind_group())
+            {
                 pass.set_bind_group(0, camera_bg, &[]);
+                pass.set_bind_group(1, materials_bg, &[]);
                 pass.set_bind_group(2, instance_bg, &[]);
                 pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
                 pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-                let mut current_pipeline = None;
-                for (bucket, &(double_sided, material)) in keys.iter().enumerate() {
-                    if current_pipeline != Some(double_sided) {
-                        pass.set_pipeline(if double_sided { double_sided_pipeline } else { pipeline });
-                        current_pipeline = Some(double_sided);
-                    }
-                    pass.set_bind_group(1, materials.bind_group(material), &[]);
+                for (bucket, &double_sided) in keys.iter().enumerate() {
+                    pass.set_pipeline(if double_sided { double_sided_pipeline } else { pipeline });
                     culler.draw(&mut pass, bucket);
                 }
             }

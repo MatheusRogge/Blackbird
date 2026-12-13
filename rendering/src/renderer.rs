@@ -134,12 +134,17 @@ async fn request_device(
     let timing_features = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     // `shadow` draws local shadow pages from GPU-culled indirect commands (`pass::shadow_cull`).
     let indirect_features = Features::MULTI_DRAW_INDIRECT_COUNT | Features::INDIRECT_FIRST_INSTANCE;
+    // `gbuffer` samples every material texture from one binding array (`material::BindlessTextures`),
+    // indexed per instance and bound only up to the slots in use.
+    let bindless_features = Features::TEXTURE_BINDING_ARRAY
+        | Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+        | Features::PARTIALLY_BOUND_BINDING_ARRAY;
     let (device, queue) = adapter
         .request_device(&DeviceDescriptor {
             label: None,
             trace: wgpu::Trace::Off,
             memory_hints: MemoryHints::MemoryUsage,
-            required_features: (adapter.features() & timing_features) | indirect_features,
+            required_features: (adapter.features() & timing_features) | indirect_features | bindless_features,
             required_limits: adapter.limits(),
             ..Default::default()
         })

@@ -1,3 +1,5 @@
+enable wgpu_binding_array;
+
 #import camera
 #import gbuffer
 #import model
@@ -5,22 +7,12 @@
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
 
+// Every material texture (rendering::pass::material::BindlessTextures), indexed by
+// `material_slots`. The size mirrors `MAX_BINDLESS_TEXTURES`.
 @group(1) @binding(0)
-var albedo_tex: texture_2d<f32>;
+var textures: binding_array<texture_2d<f32>, 4096>;
 @group(1) @binding(1)
-var normal_tex: texture_2d<f32>;
-// glTF layout: G = roughness, B = metallic.
-@group(1) @binding(2)
-var metallic_roughness_tex: texture_2d<f32>;
-@group(1) @binding(3)
-var emissive_tex: texture_2d<f32>;
-@group(1) @binding(4)
 var tex_sampler: sampler;
-// KHR_materials_diffuse_transmission: factor in A (linear), color in RGB (sRGB).
-@group(1) @binding(5)
-var diffuse_transmission_tex: texture_2d<f32>;
-@group(1) @binding(6)
-var diffuse_transmission_color_tex: texture_2d<f32>;
 
 @group(2) @binding(0)
 var<storage, read> models: array<Model>;
@@ -32,6 +24,11 @@ var<storage, read> instance_ids: array<u32>;
 @group(2) @binding(2)
 var<storage, read> vertex_floats: array<f32>;
 const VERTEX_FLOATS: i32 = 15;
+// Per instance slot, its textures' slots in `textures`: albedo, normal, metallic-roughness
+// (glTF layout: G = roughness, B = metallic), emissive, diffuse transmission factor (in A, linear)
+// and color (RGB, sRGB), then 2 unused.
+@group(2) @binding(3)
+var<storage, read> material_slots: array<array<u32, 8>>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -60,6 +57,8 @@ struct VertexOutput {
     @location(13) @interpolate(flat) sheen: vec4<f32>,
     @location(14) @interpolate(flat) subsurface: vec4<f32>,
     @location(15) @interpolate(flat) hair: vec4<f32>,
+    // The instance slot, for `material_slots`.
+    @location(16) @interpolate(flat) slot: u32,
 };
 
 struct GBufferOutput {
@@ -78,7 +77,8 @@ struct GBufferOutput {
 @vertex
 fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(vertex_index) vertex: u32) -> VertexOutput {
     var out: VertexOutput;
-    let m = models[instance_ids[instance]];
+    out.slot = instance_ids[instance];
+    let m = models[out.slot];
 
     out.clip_position = camera.view_proj * m.model * vec4<f32>(in.position, 1.0);
     var previous = in.position;
@@ -206,13 +206,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     // Sample before discarding: implicit-derivative sampling must stay in uniform control flow.
     // Biased sharper while TAA upscales (`depth_params.w`).
     let bias = camera.depth_params.w;
-    let albedo = textureSampleBias(albedo_tex, tex_sampler, in.uv, bias) * in.base_color * vec4<f32>(in.color, 1.0);
-    let normal_sample = textureSampleBias(normal_tex, tex_sampler, in.uv, bias).rgb;
-    let metallic_roughness = textureSampleBias(metallic_roughness_tex, tex_sampler, in.uv, bias);
-    let emissive = textureSampleBias(emissive_tex, tex_sampler, in.uv, bias).rgb * in.emissive.rgb;
+    let slots = material_slots[in.slot];
+    let albedo = textureSampleBias(textures[slots[0]], tex_sampler, in.uv, bias) * in.base_color * vec4<f32>(in.color, 1.0);
+    let normal_sample = textureSampleBias(textures[slots[1]], tex_sampler, in.uv, bias).rgb;
+    let metallic_roughness = textureSampleBias(textures[slots[2]], tex_sampler, in.uv, bias);
+    let emissive = textureSampleBias(textures[slots[3]], tex_sampler, in.uv, bias).rgb * in.emissive.rgb;
     let diffuse_transmission = in.diffuse_transmission * vec4f(
-        textureSampleBias(diffuse_transmission_color_tex, tex_sampler, in.uv, bias).rgb,
-        textureSampleBias(diffuse_transmission_tex, tex_sampler, in.uv, bias).a,
+        textureSampleBias(textures[slots[5]], tex_sampler, in.uv, bias).rgb,
+        textureSampleBias(textures[slots[4]], tex_sampler, in.uv, bias).a,
     );
 
     var N = normalize(in.world_normal);
