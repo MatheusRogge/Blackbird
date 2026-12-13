@@ -148,11 +148,12 @@ impl PageCuller {
         pages: &[Frustum],
     ) {
         self.page_groups = None;
-        let mut group_of: HashMap<u32, u32> = HashMap::new();
+        // Keyed by geometry and LOD: meshes sharing data can be drawn at different levels.
+        let mut group_of: HashMap<(u32, u32), u32> = HashMap::new();
         let mut groups: Vec<GpuGroup> = Vec::new();
         let mut gpu_casters: Vec<GpuCaster> = Vec::new();
         for (bounds, draw) in casters.filter(|(b, _)| !b.is_empty()) {
-            let group = *group_of.entry(draw.geometry).or_insert_with(|| {
+            let group = *group_of.entry((draw.geometry, draw.indices.start)).or_insert_with(|| {
                 groups.push(GpuGroup {
                     index_count: draw.indices.len() as u32,
                     first_index: draw.indices.start,

@@ -5,6 +5,7 @@ use crate::{
     mesh::{Mesh, Vertex},
     arena::{GeometryArena, InstanceList},
     pass::material::{MaterialKey, MaterialTextures, material_key},
+    pass::occlusion::OcclusionCuller,
     pass::{Pass, PassContext, PassDesc},
     resource::{BindingResource, ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
@@ -36,9 +37,7 @@ pub struct GBufferPass {
     double_sided_pipeline: Option<wgpu::RenderPipeline>,
     camera_bind_group_layout: Option<wgpu::BindGroupLayout>,
     instance_layout: Option<wgpu::BindGroupLayout>,
-    /// Keyed by (geometry generation, instance list generation).
-    instance_bind_group: Option<((u64, u64), wgpu::BindGroup)>,
-    instances: InstanceList,
+    culler: Option<OcclusionCuller>,
     materials: Option<MaterialTextures>,
     camera_bind_group: Option<wgpu::BindGroup>,
 
@@ -113,8 +112,7 @@ impl GBufferPass {
                 double_sided_pipeline: None,
                 camera_bind_group_layout: None,
                 instance_layout: None,
-                instance_bind_group: None,
-                instances: InstanceList::default(),
+                culler: None,
                 materials: None,
                 camera_bind_group: None,
                 camera_buffer_id,
@@ -263,7 +261,7 @@ impl Pass for GBufferPass {
     }
 
     fn draw_counts(&self) -> Option<crate::profiler::DrawCounts> {
-        Some(self.instances.counts())
+        self.culler.as_ref().map(OcclusionCuller::counts)
     }
 
     fn execute(
@@ -400,88 +398,8 @@ impl Pass for GBufferPass {
             self.camera_bind_group_layout = Some(camera_layout);
             self.instance_layout = Some(instance_layout);
             self.materials = Some(materials);
+            self.culler = Some(OcclusionCuller::new(device));
         }
-
-        let meshes: Vec<_> = world
-            .get_entity_handles::<Mesh>()
-            .into_iter()
-            .filter(|h| !h.entity.is_blended())
-            .collect();
-
-        let (Some(pipeline), Some(double_sided_pipeline), Some(materials)) =
-            (&self.pipeline, &self.double_sided_pipeline, &mut self.materials)
-        else {
-            return;
-        };
-        // Before the render pass opens, so no resource creation happens during command recording.
-        materials.prepare(device, queue, encoder, meshes.iter().map(|h| h.entity));
-        self.instances.begin(device, meshes.len());
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("gbuffer"),
-            color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment {
-                    view: albedo_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        store: wgpu::StoreOp::Store,
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: normal_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        store: wgpu::StoreOp::Store,
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: material_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        store: wgpu::StoreOp::Store,
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: emissive_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        store: wgpu::StoreOp::Store,
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: params_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        store: wgpu::StoreOp::Store,
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: velocity_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { store: wgpu::StoreOp::Store, load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
-                }),
-            ],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    store: wgpu::StoreOp::Store,
-                    load: wgpu::LoadOp::Clear(0.0),
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
 
         if self.camera_bind_group.is_none()
             && let (Some(layout), Some(buf)) = (
@@ -499,58 +417,121 @@ impl Pass for GBufferPass {
             }));
         }
 
-        let generation = (ctx.geometry.generation(), self.instances.generation());
-        if self.instance_bind_group.as_ref().is_none_or(|(g, _)| *g != generation)
-            && let (Some(layout), Some(ids)) = (self.instance_layout.as_ref(), self.instances.buffer())
-        {
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let meshes: Vec<_> = world
+            .get_entity_handles::<Mesh>()
+            .into_iter()
+            .filter(|h| !h.entity.is_blended())
+            .collect();
+
+        let (Some(pipeline), Some(double_sided_pipeline), Some(materials), Some(culler), Some(instance_layout)) =
+            (&self.pipeline, &self.double_sided_pipeline, &mut self.materials, &mut self.culler, &self.instance_layout)
+        else {
+            return;
+        };
+        // Before the render pass opens, so no resource creation happens during command recording.
+        materials.prepare(device, queue, encoder, meshes.iter().map(|h| h.entity));
+
+        // Frustum-culled on the CPU, then bucketed by pipeline and material for the GPU's occlusion
+        // culling (`occlusion`); meshes sharing all three and geometry become one instanced draw.
+        let (w, h) = ctx.surface_size;
+        let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
+        let mut visible: Vec<_> = meshes
+            .iter()
+            .filter_map(|handle| {
+                let draw = ctx.geometry.get(handle.id)?;
+                let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
+                let bounds = draw.bounds.transformed(ctx.origin.matrix(handle.entity.transform));
+                in_view.then_some(((handle.entity.double_sided, material_key(handle.entity)), bounds, draw))
+            })
+            .collect();
+        visible.sort_by_key(|(key, _, draw)| (*key, draw.geometry, draw.indices.start));
+        let mut keys: Vec<(bool, MaterialKey)> = Vec::new();
+        let bucketed: Vec<_> = visible
+            .iter()
+            .map(|&(key, bounds, draw)| {
+                if keys.last() != Some(&key) {
+                    keys.push(key);
+                }
+                (keys.len() as u32 - 1, bounds, draw)
+            })
+            .collect();
+        let camera = ctx.buffers.get(&self.camera_buffer_id).expect("gbuffer reads the camera buffer");
+        let depth = ctx.textures[&self.depth_id];
+        culler.prepare(device, queue, camera.binding(), (depth.width(), depth.height()), &bucketed);
+
+        let instance_bind_group = culler.instance_ids().map(|ids| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gbuffer_instances"),
-                layout,
+                layout: instance_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: ctx.geometry.instance_buffer().as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: ids.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: ctx.geometry.vertex_buffer().as_entire_binding() },
                 ],
-            });
-            self.instance_bind_group = Some((generation, bind_group));
-        }
-
-        // Draws grouped by pipeline, then material, then geometry: meshes sharing all three are
-        // one instanced draw.
-        let (w, h) = ctx.surface_size;
-        let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
-        let visible = meshes.iter().filter_map(|handle| {
-            let draw = ctx.geometry.get(handle.id)?;
-            let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
-            in_view.then_some(((handle.entity.double_sided, material_key(handle.entity)), 0.0, draw))
+            })
         });
-        let batches = self.instances.batch(visible.collect());
-        self.instances.finish(queue);
 
-        pass.set_pipeline(pipeline);
-        let mut double_sided = false;
-        if let Some((_, instance_bg)) = self.instance_bind_group.as_ref() {
-            pass.set_bind_group(2, instance_bg, &[]);
-        }
-        pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
-        pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-
-        if let Some(camera_bg) = self.camera_bind_group.as_ref() {
-            pass.set_bind_group(0, camera_bg, &[]);
-        }
-
-        let mut current_bg_key: Option<MaterialKey> = None;
-        for batch in batches {
-            let (batch_double_sided, bg_key) = batch.key;
-            if batch_double_sided != double_sided {
-                double_sided = batch_double_sided;
-                pass.set_pipeline(if double_sided { double_sided_pipeline } else { pipeline });
+        let colors = [albedo_view, normal_view, material_view, emissive_view, params_view, velocity_view];
+        for phase in 0..2 {
+            culler.cull(encoder, phase);
+            let mut pass = begin_pass(encoder, &colors, depth_view, phase == 0);
+            if let (Some(instance_bg), Some(camera_bg)) = (&instance_bind_group, &self.camera_bind_group) {
+                pass.set_bind_group(0, camera_bg, &[]);
+                pass.set_bind_group(2, instance_bg, &[]);
+                pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
+                pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
+                let mut current_pipeline = None;
+                for (bucket, &(double_sided, material)) in keys.iter().enumerate() {
+                    if current_pipeline != Some(double_sided) {
+                        pass.set_pipeline(if double_sided { double_sided_pipeline } else { pipeline });
+                        current_pipeline = Some(double_sided);
+                    }
+                    pass.set_bind_group(1, materials.bind_group(material), &[]);
+                    culler.draw(&mut pass, bucket);
+                }
             }
-            if current_bg_key != Some(bg_key) {
-                pass.set_bind_group(1, materials.bind_group(bg_key), &[]);
-                current_bg_key = Some(bg_key);
+            drop(pass);
+            if phase == 0 {
+                culler.build_hiz(device, encoder, depth_view);
             }
-            pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
         }
     }
+}
+
+/// The G-buffer's render pass: the first of the two culling phases clears its targets, the second
+/// draws over them.
+fn begin_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    colors: &[&wgpu::TextureView; 6],
+    depth: &wgpu::TextureView,
+    clear: bool,
+) -> wgpu::RenderPass<'e> {
+    let load = |value| if clear { wgpu::LoadOp::Clear(value) } else { wgpu::LoadOp::Load };
+    // Params and velocity clear to zero alpha too.
+    let clear_colors = [wgpu::Color::BLACK; 4].into_iter().chain([wgpu::Color::TRANSPARENT; 2]);
+    let attachments: Vec<_> = colors
+        .iter()
+        .zip(clear_colors)
+        .map(|(view, color)| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: load(color), store: wgpu::StoreOp::Store },
+            })
+        })
+        .collect();
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("gbuffer"),
+        color_attachments: &attachments,
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: if clear { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
 }

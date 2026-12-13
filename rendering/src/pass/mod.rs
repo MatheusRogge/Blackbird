@@ -27,6 +27,7 @@ pub mod prev_frame;
 pub mod ssr;
 pub mod ssr_temporal;
 pub mod shadow;
+mod occlusion;
 mod shadow_cull;
 pub mod shadow_pages;
 pub mod sss;
