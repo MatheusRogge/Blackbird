@@ -527,7 +527,7 @@ impl RenderGraph {
         self.ctx
             .geometry
             .get_or_insert_with(|| GeometryArena::new(device))
-            .sync(device, queue, world, origin);
+            .sync(device, queue, world, origin, surface_size.1);
         self.ctx
             .frame
             .get_or_insert_with(|| FrameArena::new(device))

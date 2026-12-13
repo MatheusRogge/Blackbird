@@ -157,6 +157,11 @@ pub struct Mesh {
     /// (`GeometryArena`), and meshes sharing it are drawn instanced.
     pub indices: Arc<[u32]>,
     pub vertices: Arc<[Vertex]>,
+    /// Coarser versions of `indices` over the same vertices, finest first (`Lod`), all in
+    /// `lod_indices`. Drawn in place of `indices` when their error is under a pixel; the GI BVH,
+    /// picking and emissive lights use `indices`.
+    pub lods: Arc<[Lod]>,
+    pub lod_indices: Arc<[u32]>,
     pub albedo_texture: Option<Arc<TextureAsset>>,
     pub normal_texture: Option<Arc<TextureAsset>>,
     /// glTF layout: G = roughness, B = metallic, linear.
@@ -175,6 +180,15 @@ pub struct Mesh {
     /// origin. Vertices stay in local space. Identity for a skinned mesh, whose joint matrices place it.
     pub transform: DMat4,
     pub skin: Option<Skin>,
+}
+
+/// `count` indices from `start` in `Mesh::lod_indices`, the mesh simplified so its surface strays
+/// at most `error` (mesh-local units) from the full one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lod {
+    pub start: u32,
+    pub count: u32,
+    pub error: f32,
 }
 
 /// A vertex's four joints (indices into `Skin::joint_matrices`) and their weights.
@@ -201,6 +215,8 @@ impl Default for Mesh {
         Self {
             indices: Arc::new([]),
             vertices: Arc::new([]),
+            lods: Arc::new([]),
+            lod_indices: Arc::new([]),
             albedo_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -226,6 +242,8 @@ impl Mesh {
         Self {
             indices: indices.into(),
             vertices: vertices.into(),
+            lods: Arc::new([]),
+            lod_indices: Arc::new([]),
             albedo_texture,
             normal_texture,
             metallic_roughness_texture: None,

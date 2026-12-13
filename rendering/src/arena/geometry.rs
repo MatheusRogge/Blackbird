@@ -25,6 +25,9 @@ const INITIAL_WEIGHTS: u32 = 64 * 1024;
 /// loading doesn't stall one. A single larger mesh still goes up alone.
 const UPLOAD_BUDGET: u64 = 16 << 20;
 
+/// Screen pixels a mesh's coarser `Lod` may stray from the full mesh and still be drawn.
+const LOD_ERROR_PX: f64 = 1.0;
+
 const SKINNING_SHADER: &str = include_str!("skinning.wgsl");
 const SKINNING_WORKGROUP: u32 = 64;
 
@@ -107,6 +110,8 @@ struct Geometry {
     id: u32,
     base_vertex: i32,
     indices: Range<u32>,
+    /// Each coarser level's index range and error (mesh-local units), finest first.
+    lods: Vec<(Range<u32>, f32)>,
     bounds: Aabb,
     /// Live meshes using it; freed at 0.
     users: u32,
@@ -375,7 +380,7 @@ impl GeometryArena {
     /// rewrites every mesh's model. A mesh whose `vertices` / `indices` were replaced by new
     /// `Arc`s moves to the new data; vertices edited in place keep their old GPU data. Models and
     /// skinned vertices are relative to `origin`.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, origin: RenderOrigin) {
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, origin: RenderOrigin, view_height: u32) {
         if std::mem::replace(&mut self.origin, origin).generation != origin.generation {
             // Last frame's skinned vertices are relative to the old origin: no motion this frame.
             for skinned in self.meshes.values_mut().filter_map(|slot| slot.skin.as_mut()) {
@@ -436,7 +441,31 @@ impl GeometryArena {
         });
 
         self.skin(device, queue, &meshes);
+        if let Some(camera) = crate::camera::active(world) {
+            self.select_lods(&meshes, camera, view_height);
+        }
         self.write_instances(device, queue, &meshes);
+    }
+
+    /// Points each unskinned mesh's draw at its coarsest level whose error, seen from `camera`
+    /// at the nearest point of its bounds, stays under `LOD_ERROR_PX`.
+    fn select_lods(&mut self, meshes: &[EntityHandle<'_, Mesh>], camera: &crate::camera::Camera, view_height: u32) {
+        let px_per_unit = f64::from(view_height) / (2.0 * f64::from(camera.fovy * 0.5).tan());
+        for handle in meshes {
+            let Some(slot) = self.meshes.get_mut(&handle.id) else { continue };
+            let geometry = &self.geometries[&slot.geometry];
+            if slot.skin.is_some() || geometry.lods.is_empty() {
+                continue;
+            }
+            let distance = lod_distance(handle.entity.transform, &geometry.bounds, camera.eye);
+            let pixels = px_per_unit * scale_of(handle.entity.transform) / distance;
+            slot.draw.indices = geometry
+                .lods
+                .iter()
+                .take_while(|(_, error)| f64::from(*error) * pixels <= LOD_ERROR_PX)
+                .last()
+                .map_or_else(|| geometry.indices.clone(), |(range, _)| range.clone());
+        }
     }
 
     /// Writes every skinned mesh's vertices for this frame's joint matrices into its own range,
@@ -528,7 +557,9 @@ impl GeometryArena {
         let geometry_key = geometry_key(mesh);
         let mut uploaded = 0;
         if !self.geometries.contains_key(&geometry_key) {
-            let (vertices, indices) = (mesh.get_vertex_buffer_content(), mesh.get_indices_buffer_content());
+            let vertices = mesh.get_vertex_buffer_content();
+            let all_indices: Vec<u32> = mesh.indices.iter().chain(mesh.lod_indices.iter()).copied().collect();
+            let indices: &[u8] = bytemuck::cast_slice(&all_indices);
             let vertex = self.vertices.alloc(device, queue, vertices)?;
             let Some(index) = self.indices.alloc(device, queue, indices) else {
                 self.vertices.free(vertex);
@@ -544,6 +575,14 @@ impl GeometryArena {
                     id: self.next_geometry,
                     base_vertex: vertex.offset as i32,
                     indices: index.offset..index.offset + mesh.indices.len() as u32,
+                    lods: mesh
+                        .lods
+                        .iter()
+                        .map(|lod| {
+                            let start = index.offset + mesh.indices.len() as u32 + lod.start;
+                            (start..start + lod.count, lod.error)
+                        })
+                        .collect(),
                     bounds: Aabb::from_points(mesh.vertices.iter().map(|v| v.position.into())),
                     users: 0,
                     _data: (Arc::clone(&mesh.vertices), Arc::clone(&mesh.indices)),
@@ -655,5 +694,36 @@ fn gpu_model(mesh: &Mesh, origin: RenderOrigin) -> GpuModel {
         sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],
         subsurface: [m.subsurface_color[0], m.subsurface_color[1], m.subsurface_color[2], m.subsurface_radius],
         hair: m.hair.map_or([0.0; 4], |h| [1.0, h.direction, h.shift, 0.0]),
+    }
+}
+
+/// Distance from `eye` to the nearest point of the sphere around `bounds` (mesh-local) placed by
+/// `transform`, at least a centimetre.
+fn lod_distance(transform: DMat4, bounds: &Aabb, eye: ultraviolet::DVec3) -> f64 {
+    let center = (bounds.min + bounds.max) * 0.5;
+    let center = transform.transform_point3(ultraviolet::DVec3::new(center.x.into(), center.y.into(), center.z.into()));
+    let radius = f64::from((bounds.max - bounds.min).mag() * 0.5) * scale_of(transform);
+    ((center - eye).mag() - radius).max(0.01)
+}
+
+/// The largest scale `transform` applies along any axis.
+fn scale_of(transform: DMat4) -> f64 {
+    (0..3).map(|i| transform.cols[i].xyz().mag()).fold(0.0, f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ultraviolet::{DVec3, Vec3};
+
+    #[test]
+    fn lod_distance_is_to_the_scaled_bounds_from_the_eye() {
+        let bounds = Aabb { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(1.0, 1.0, 1.0) };
+        let placed = DMat4::from_translation(DVec3::new(100.0, 0.0, 0.0)) * DMat4::from_scale(2.0);
+        assert_eq!(scale_of(placed), 2.0);
+        let radius = 2.0 * 3f64.sqrt();
+        assert!((lod_distance(placed, &bounds, DVec3::zero()) - (100.0 - radius)).abs() < 1e-4);
+        // From inside its bounds a mesh is as close as can be.
+        assert_eq!(lod_distance(placed, &bounds, DVec3::new(100.0, 1.0, 0.0)), 0.01);
     }
 }

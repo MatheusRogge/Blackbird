@@ -1,0 +1,8 @@
+[env]
+# meshoptimizer (gltf's `meshopt`) is C++: link its standard library into Windows GNU executables
+# rather than leave them needing libstdc++-6.dll beside them.
+CXXSTDLIB_STATIC_x86_64_pc_windows_gnu = "1"
+
+[target.x86_64-pc-windows-gnu]
+# The static libstdc++'s libgcc needs __mingwthr_key_dtor from libmingw32, linked before it.
+rustflags = ["-C", "link-arg=-lmingw32"]

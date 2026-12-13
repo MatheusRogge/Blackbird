@@ -6,6 +6,7 @@ pub mod particles;
 pub mod subsurface;
 pub mod weather;
 pub mod hair;
+mod lod;
 pub mod wet;
 
 use assets::{Asset, AssetError, AssetResolver, LoadContext};
@@ -325,6 +326,11 @@ fn build_mesh_primitives(
             .with_diffuse_transmission_textures(diffuse_transmission_texture, diffuse_transmission_color_texture)
             .with_alpha_mode(alpha_mode)
             .with_double_sided(material.double_sided());
+        // A skinned mesh is drawn whole (its bounds move with the pose).
+        if skin.is_none() {
+            let (lods, lod_indices) = lod::build_lods(&built.vertices, &built.indices);
+            (built.lods, built.lod_indices) = (lods.into(), lod_indices.into());
+        }
         built.skin = skin;
         out.push((built, material.index()));
     }
@@ -497,7 +503,7 @@ enum Resource {
 /// The resources of glTF mesh `mesh` built as `primitives`, each once, with their bytes on the GPU.
 fn resources(mesh: usize, primitives: &[(Mesh, Option<usize>)]) -> HashMap<Resource, u64> {
     let mut out = HashMap::new();
-    let geometry = primitives.iter().map(|(m, _)| size_of_val(&*m.vertices) + size_of_val(&*m.indices)).sum::<usize>();
+    let geometry = primitives.iter().map(|(m, _)| size_of_val(&*m.vertices) + size_of_val(&*m.indices) + size_of_val(&*m.lod_indices)).sum::<usize>();
     out.insert(Resource::Mesh(mesh), geometry as u64);
     for (m, _) in primitives {
         let textures = [
