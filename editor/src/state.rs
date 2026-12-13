@@ -9,6 +9,7 @@ use ultraviolet::{Mat4, Vec3};
 pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
 use engine::rendering::fog::HeightFog;
+pub use engine::gltf::terrain::{LayerData, TerrainData};
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
 
@@ -105,6 +106,8 @@ pub enum Selection {
     Object(u64),
     /// The scene's volumetric fog (`EditorState::fog`).
     Fog,
+    /// The scene's terrain (`EditorState::terrain`).
+    Terrain,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,6 +250,43 @@ pub enum AddKind {
     Camera,
     /// The scene's volumetric fog (one per scene).
     Fog,
+    /// The scene's terrain (one per scene), centred on the placement.
+    Terrain,
+}
+
+/// A terrain file the inspector's "…" button asks the plugin to pick with a file dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TerrainFile {
+    Heightmap,
+    Splat,
+    Albedo(usize),
+    Normal(usize),
+    MetallicRoughness(usize),
+}
+
+impl TerrainFile {
+    /// The path this names in `terrain`, if its layer exists.
+    pub fn slot(self, terrain: &mut TerrainData) -> Option<&mut Option<String>> {
+        match self {
+            TerrainFile::Heightmap => None,
+            TerrainFile::Splat => Some(&mut terrain.splat),
+            TerrainFile::Albedo(i) => terrain.layers.get_mut(i).map(|l| &mut l.albedo),
+            TerrainFile::Normal(i) => terrain.layers.get_mut(i).map(|l| &mut l.normal),
+            TerrainFile::MetallicRoughness(i) => terrain.layers.get_mut(i).map(|l| &mut l.metallic_roughness),
+        }
+    }
+
+    /// Sets the file to `path`.
+    pub fn set(self, terrain: &mut TerrainData, path: String) {
+        match self {
+            TerrainFile::Heightmap => terrain.heightmap = path,
+            other => {
+                if let Some(slot) = other.slot(terrain) {
+                    *slot = Some(path);
+                }
+            }
+        }
+    }
 }
 
 /// Where the Add menu's pick ray met the scene: the point, the surface normal there, and the
@@ -274,6 +314,7 @@ pub struct Snapshot {
     main_camera: Option<usize>,
     clips: Vec<EditorClip>,
     fog: Option<HeightFog>,
+    terrain: Option<TerrainData>,
 }
 
 #[derive(Default)]
@@ -338,6 +379,11 @@ pub struct EditorState {
     pub objects: Vec<EditorObject>,
     /// The scene's volumetric fog, saved in the root `extras.blackbird_weather.fog`.
     pub fog: Option<HeightFog>,
+    /// The scene's terrain, saved in the root `extras.blackbird_terrain`, with absolute file paths
+    /// (export writes them relative to the file, like models).
+    pub terrain: Option<TerrainData>,
+    /// The terrain file the inspector asked to pick, for the plugin's file dialog.
+    pub terrain_pick: Option<TerrainFile>,
     /// Mesh entity → object it belongs to. Filled by the plugin, used for picking.
     pub entity_objects: HashMap<EntityKey, u64>,
     next_id: u64,
@@ -418,6 +464,8 @@ impl EditorState {
             lights: Vec::new(),
             objects: Vec::new(),
             fog: None,
+            terrain: None,
+            terrain_pick: None,
             entity_objects: HashMap::new(),
             next_id: 1,
             history: History::default(),
@@ -525,6 +573,7 @@ impl EditorState {
             main_camera: self.main_camera,
             clips: self.clips.clone(),
             fog: self.fog,
+            terrain: self.terrain.clone(),
         }
     }
 
@@ -544,6 +593,7 @@ impl EditorState {
         self.main_camera = snapshot.main_camera;
         self.clips = snapshot.clips;
         self.fog = snapshot.fog;
+        self.terrain = snapshot.terrain;
         self.timeline.clamp(&self.clips);
 
         let names: HashMap<usize, String> = self.node_edits.iter().map(|(&idx, e)| (idx, e.name.clone())).collect();
@@ -553,6 +603,7 @@ impl EditorState {
             Some(Selection::Light(idx)) => *idx < self.lights.len(),
             Some(Selection::Object(id)) => self.objects.iter().any(|o| o.id == *id),
             Some(Selection::Fog) => self.fog.is_some(),
+            Some(Selection::Terrain) => self.terrain.is_some(),
             None => true,
         };
         if !valid {
@@ -621,6 +672,7 @@ impl EditorState {
             }
             Some(Selection::Object(id)) => self.objects.retain(|o| o.id != id),
             Some(Selection::Fog) => self.fog = None,
+            Some(Selection::Terrain) => self.terrain = None,
             _ => {}
         }
     }
@@ -685,6 +737,16 @@ impl EditorState {
             AddKind::Fog => {
                 self.fog.get_or_insert(DEFAULT_FOG);
                 self.selected = Some(Selection::Fog);
+                return;
+            }
+            AddKind::Terrain => {
+                // No heightmap yet: the inspector picks one, and the terrain appears once it loads.
+                self.terrain.get_or_insert_with(|| TerrainData {
+                    position: [point.x.into(), point.y.into(), point.z.into()],
+                    layers: vec![LayerData::default()],
+                    ..TerrainData::new(String::new())
+                });
+                self.selected = Some(Selection::Terrain);
                 return;
             }
             AddKind::Camera => {

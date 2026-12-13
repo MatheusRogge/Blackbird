@@ -7,10 +7,10 @@ Depends on `assets`, `engine_core`, `rendering`, plus `image`, `rayon`, `urlenco
 ## API
 
 ```rust
-pub struct GLTFAsset { pub document: gltf::Document, pub buffers: Vec<buffer::Data>, pub images: Vec<image::Data> }
+pub struct GLTFAsset { pub document: gltf::Document, pub buffers: Vec<buffer::Data>, pub images: Vec<image::Data>, pub terrain: Option<Arc<terrain::LoadedTerrain>> }
 impl Asset for GLTFAsset {}
 
-pub struct GLTFAssetResolver;            // AssetResolver<Asset = GLTFAsset>, reports buffer/image URIs and placed-model URIs as dependencies
+pub struct GLTFAssetResolver;            // AssetResolver<Asset = GLTFAsset>, reports buffer/image URIs, placed-model URIs and terrain files as dependencies
 pub enum GLTFAssetError { Asset, DocumentError, Image }   // Asset passes through, others -> AssetError::Other
 gltf::external_uri(uri) -> Option<Cow<str>>   // percent-decoded relative URI, None for data: URIs
 
@@ -25,6 +25,7 @@ scene.resident_bytes() -> u64
 scene.is_complete() -> bool
 scene.node_entities() -> &HashMap<usize, Vec<EntityKey>>   // glTF node index → its mesh entities
 scene.node_emitters() -> &HashMap<usize, EntityKey>        // glTF node index → its ParticleEmitter
+scene.terrain_entities() -> &[EntityKey]                   // the Terrain and its tile meshes
 gltf::local_matrix(&node) -> Mat4             // node transform relative to its parent
 ```
 
@@ -49,6 +50,9 @@ Rain on materials: a material's `extras.blackbird_wetness { wetness, streaks }` 
 
 ### `weather.rs`
 Root `extras.blackbird_weather` (`EXTRAS_KEY`): only its `fog { density, height_falloff (default 0), height (default 0), color (default black) }` is read (`read_fog`), and `GltfScene`'s first `load_batch` spawns it as a `rendering::fog::HeightFog` (a placed model's fog too; the renderer uses the first). `rain`, `wind` and `wetness` are not read: rain is authored as particle emitters and wetness per material.
+
+### `terrain.rs`
+Root `extras.blackbird_terrain` (`EXTRAS_KEY`, `TerrainData`, serde): `heightmap` (grayscale PNG, 16-bit for smooth slopes; black → `height[0]`, white → `height[1]` metres, default 0 / 100), `size` (metres in X, Z; default 512), `position` (the centre in X / Z and the height heights start from; default origin), `splat` (optional RGBA PNG: weights of layers 0–3; without one every layer weighs the same), `layers` (≤ 4 used: `albedo` (sRGB, alpha = height for blending), `normal`, `metallic_roughness` (G = roughness), `tiling`: repeats across the terrain, default 64). URIs are relative to the scene file; `uris()` lists them (the resolver reports them as dependencies), `map_uris` rewrites them (the editor makes them absolute, export relative). `read_terrain(doc)` (invalid → logged, `None`). `load(data, read)` reads the files through `read` (the resolver passes `LoadContext::read_relative`, so packs work; the editor `std::fs::read`), decodes images on rayon and builds a `rendering::terrain::Terrain` plus **tile meshes** (`build_tiles`, rayon): 64 × 64 quads each, a vertex per heightmap texel (a heightmap over `MAX_VERTICES_PER_SIDE` 1025 is sampled every few texels; `height_at` still reads all), placed at its −X −Z corner, normals and tangents from the heightfield's central differences (so they match across tile edges), UVs 0–1 over the terrain, `lod::build_lods` levels (borders locked, so tiles never crack), base color = the layers' mean albedo weighted by the splat map's mean (what probes and GI hits see), roughness 1, metallic 0, `Mesh::terrain` set. The resolver builds it (a failure is logged and the scene loads without it) into `GLTFAsset::terrain`, and `GltfScene`'s first `load_batch` spawns it (`LoadedTerrain::spawn`; not for a placed model, `with_root`), `terrain_entities()` listing the keys. Tiles aren't counted against `with_budget` and never unload.
 
 ### `subsurface.rs`
 A material's `extras.blackbird_subsurface { radius (m), color (default skin's (1, 0.37, 0.3)), thickness (m, default 0: no light through from behind) }` (`EXTRAS_KEY`; no ratified glTF extension covers it) becomes `MaterialFactors::subsurface_radius` / `subsurface_color` / `subsurface_thickness` (radius capped at `rendering::pass::sss::MAX_RADIUS`), scattered by the `sss` pass. Invalid ones are logged and ignored.

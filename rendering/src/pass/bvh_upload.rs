@@ -766,6 +766,21 @@ enum Space<'a> {
 /// textures, so each carries its material factors times the average of its textures. Front faces
 /// wind counter-clockwise: world-space triangles of mirrored meshes swap two vertices, others keep
 /// the authored winding (the traversal's inverse-transpose normal keeps them facing out).
+/// Metres a terrain tile's traced triangles may stray from its surface: its coarsest LOD within
+/// this is traced instead of the full tiles, which alone would fill the BVH (a 512² heightmap is
+/// 524k triangles).
+const TERRAIN_TRACE_ERROR: f32 = 0.25;
+
+/// The indices `mesh` is traced with: a terrain tile's coarsest LOD within `TERRAIN_TRACE_ERROR`,
+/// else the full mesh.
+fn traced_indices(mesh: &Mesh) -> &[u32] {
+    let lod = mesh.terrain.as_ref().and_then(|_| mesh.lods.iter().take_while(|l| l.error <= TERRAIN_TRACE_ERROR).last());
+    match lod {
+        Some(lod) => mesh.lod_indices.get(lod.start as usize..(lod.start + lod.count) as usize).unwrap_or(&mesh.indices),
+        None => &mesh.indices,
+    }
+}
+
 fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: Space<'_>) -> (Vec<GpuTriangle>, Vec<[u32; 3]>) {
     let albedo_mean = texture_mean(&mesh.albedo_texture, true, means);
     let mr_mean = texture_mean(&mesh.metallic_roughness_texture, false, means);
@@ -791,9 +806,10 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
             Space::Posed(positions) => positions[i],
         }
     };
-    let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
-    let mut corners = Vec::with_capacity(mesh.indices.len() / 3);
-    for &[i0, i1, i2] in mesh.indices.as_chunks::<3>().0 {
+    let indices = traced_indices(mesh);
+    let mut triangles = Vec::with_capacity(indices.len() / 3);
+    let mut corners = Vec::with_capacity(indices.len() / 3);
+    for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
         let (i1, i2) = if mirrored { (i2, i1) } else { (i1, i2) };
         if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {

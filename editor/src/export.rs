@@ -14,7 +14,7 @@ use gltf_api::json::Root;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::state::{CameraEdit, EditorState, ObjectKind};
+use crate::state::{CameraEdit, EditorState, ObjectKind, TerrainData};
 
 pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     let doc = state.document.as_ref().context("no document loaded")?;
@@ -76,6 +76,7 @@ pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     write_main_camera(&mut root, state.main_camera)?;
     write_objects(&mut root, state, path)?;
     write_fog(&mut root.extras, state.fog)?;
+    write_terrain(&mut root.extras, state.terrain.as_ref(), path)?;
 
     let json = serde_json::to_string_pretty(&root).context("JSON serialization failed")?;
     // Write then rename, so a failed write never leaves a truncated scene.
@@ -200,6 +201,19 @@ fn write_main_camera(root: &mut Root, node: Option<usize>) -> Result<()> {
     let scene_idx = root.scene.map_or(0, |s| s.value());
     let Some(scene) = root.scenes.get_mut(scene_idx) else { return Ok(()) };
     set_extra(&mut scene.extras, MAIN_CAMERA_KEY, node.map(Value::from))
+}
+
+/// Writes the terrain into the root `blackbird_terrain` (removing it when `None`), its files
+/// relative to `path`.
+fn write_terrain(extras: &mut Extras, terrain: Option<&TerrainData>, path: &Path) -> Result<()> {
+    let value = terrain
+        .map(|terrain| {
+            let mut data = terrain.clone();
+            data.map_uris(|uri| relative_uri(path, Path::new(uri)));
+            serde_json::to_value(data)
+        })
+        .transpose()?;
+    set_extra(extras, engine::gltf::terrain::EXTRAS_KEY, value)
 }
 
 /// Sets (or with `None` removes) one key of an `extras` object, keeping the others.
@@ -346,6 +360,32 @@ mod tests {
         write_gltf(&state, &scene_path).unwrap();
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert_eq!(raw["extras"]["blackbird_weather"], serde_json::json!({ "rain": 0.75 }));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_writes_the_terrain_with_relative_files() {
+        let doc = gltf_api::Gltf::from_slice(br#"{ "asset": { "version": "2.0" } }"#).unwrap().document;
+        let dir = std::env::temp_dir().join(format!("blackbird_terrain_test_{}", std::process::id()));
+        let scene_path = dir.join("scenes").join("level.gltf");
+        std::fs::create_dir_all(scene_path.parent().unwrap()).unwrap();
+
+        let shared = EditorState::new();
+        let mut state = shared.lock().unwrap();
+        state.document = Some(doc);
+        let file = |name: &str| dir.join("assets").join(name).to_string_lossy().into_owned();
+        let mut terrain = TerrainData { splat: Some(file("splat.png")), ..TerrainData::new(file("height.png")) };
+        terrain.layers.push(engine::gltf::terrain::LayerData { albedo: Some(file("grass.png")), tiling: 32.0, ..Default::default() });
+        state.terrain = Some(terrain.clone());
+        write_gltf(&state, &scene_path).unwrap();
+        let saved = engine::gltf::terrain::read_terrain(&gltf_api::Gltf::open(&scene_path).unwrap().document).expect("a terrain");
+        assert_eq!(saved.uris().collect::<Vec<_>>(), ["../assets/height.png", "../assets/splat.png", "../assets/grass.png"]);
+        assert_eq!((saved.size, saved.layers[0].tiling), (terrain.size, 32.0));
+
+        state.terrain = None;
+        write_gltf(&state, &scene_path).unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+        assert!(raw["extras"].get("blackbird_terrain").is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

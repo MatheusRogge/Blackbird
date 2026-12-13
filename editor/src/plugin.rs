@@ -26,8 +26,9 @@ use crate::asset_browser::AssetWorker;
 use crate::camera::EditorCameraController;
 use crate::state::{
     EditorObject, EditorState, NodeKind, ObjectKind, Prompt, PromptAnswer, SceneLight, SceneNode, Shape, SharedState,
-    Snapshot, recovery_path,
+    Snapshot, TerrainData, recovery_path,
 };
+use engine::gltf::terrain::{self, LoadedTerrain};
 
 /// TRS of every edited node, used to detect when transforms must be reapplied.
 type TransformSnapshot = Vec<(usize, [f32; 10])>;
@@ -148,6 +149,12 @@ pub struct EditorPlugin {
     pending_project: Option<(Project, Instant)>,
     asset_worker: AssetWorker,
     build_events: Option<mpsc::Receiver<BuildEvent>>,
+    /// The terrain the world shows, as `EditorState::terrain` was when it was built (the scene
+    /// loader's own counts), and the entities `sync_terrain` spawned for it.
+    applied_terrain: Option<TerrainData>,
+    terrain_entities: Vec<EntityKey>,
+    /// A rebuild running on a `terrain-build` thread: what it builds, and where its result arrives.
+    terrain_build: Option<(TerrainData, mpsc::Receiver<Result<LoadedTerrain, String>>)>,
 }
 
 impl EditorPlugin {
@@ -178,6 +185,9 @@ impl EditorPlugin {
             pending_project: None,
             asset_worker: AssetWorker::spawn(),
             build_events: None,
+            applied_terrain: None,
+            terrain_entities: Vec::new(),
+            terrain_build: None,
         }
     }
 
@@ -233,6 +243,7 @@ impl Plugin for EditorPlugin {
         self.sync_lights(engine);
         self.sync_objects(engine);
         self.sync_fog(engine);
+        self.sync_terrain(engine);
         self.apply_edits(engine);
         self.sync_project(false);
         self.handle_build();
@@ -620,12 +631,17 @@ impl EditorPlugin {
         self.applied_deleted.clear();
         self.light_entities.clear();
         self.object_entities.clear();
+        self.applied_terrain = None;
+        self.terrain_entities.clear();
+        self.terrain_build = None;
 
         let mut s = self.state.lock().expect("editor state mutex poisoned");
         s.editor_camera_key = Some(camera_key);
         s.lights.clear();
         s.objects.clear();
         s.fog = None;
+        s.terrain = None;
+        s.terrain_pick = None;
         s.entity_objects.clear();
         s.deleted_nodes.clear();
         s.history.reset();
@@ -699,9 +715,15 @@ impl EditorPlugin {
                         .map(|(node, data)| SceneLight { id: s.new_id(), data, node })
                         .collect();
                     s.fog = engine::gltf::weather::read_fog(&doc);
+                    // The scene loader spawns the file's terrain itself.
+                    let scene_file = s.file_path.clone().unwrap_or_default();
+                    s.terrain = terrain::read_terrain(&doc).map(|mut data| {
+                        data.map_uris(|uri| model_path(&scene_file, uri));
+                        data
+                    });
+                    self.applied_terrain = s.terrain.clone();
                     s.clips = crate::animation::load_clips(&doc, &asset.buffers, &s.lights);
                     s.timeline.clamp(&[]);
-                    let scene_file = s.file_path.clone().unwrap_or_default();
                     s.objects = objects
                         .into_iter()
                         .map(|mut data| {
@@ -797,6 +819,78 @@ impl EditorPlugin {
         if let Some(fog) = fog {
             world.add_entity(fog);
         }
+    }
+
+    /// Keeps the world's terrain in line with `EditorState::terrain`: opens the inspector's file
+    /// dialog, and rebuilds the terrain on a `terrain-build` thread when it changes (one build at a
+    /// time; the old terrain stays until the new one is ready, and edits made meanwhile start the
+    /// next build).
+    fn sync_terrain(&mut self, engine: &mut Engine) {
+        let (pick, project_dir) = {
+            let mut s = self.state.lock().expect("editor state mutex poisoned");
+            (s.terrain_pick.take(), s.project_dir.clone())
+        };
+        if let Some(file) = pick {
+            let mut dialog = rfd::FileDialog::new().add_filter("PNG", &["png"]);
+            if let Some(dir) = project_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.pick_file() {
+                let mut s = self.state.lock().expect("editor state mutex poisoned");
+                if let Some(terrain) = &mut s.terrain {
+                    file.set(terrain, path.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        let wanted = self.state.lock().expect("editor state mutex poisoned").terrain.clone();
+        if let Some((data, rx)) = &self.terrain_build {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("the terrain build stopped".to_string()),
+            };
+            let data = data.clone();
+            self.terrain_build = None;
+            if wanted.as_ref() == Some(&data) {
+                self.remove_terrain(engine);
+                match result {
+                    Ok(loaded) => self.terrain_entities = loaded.spawn(&mut engine.world()),
+                    Err(e) => self.state.lock().expect("editor state mutex poisoned").status = format!("Terrain: {e}"),
+                }
+                self.applied_terrain = Some(data);
+            }
+        }
+        if wanted == self.applied_terrain {
+            return;
+        }
+        match wanted {
+            Some(data) if !data.heightmap.is_empty() => {
+                let (tx, rx) = mpsc::channel();
+                let build = data.clone();
+                let spawned = std::thread::Builder::new().name("terrain-build".into()).spawn(move || {
+                    let read = |uri: &str| std::fs::read(uri).map_err(|e| engine::assets::AssetError::Other(format!("{uri}: {e}")));
+                    let _ = tx.send(terrain::load(&build, read).map_err(|e| e.to_string()));
+                });
+                if spawned.is_ok() {
+                    self.terrain_build = Some((data, rx));
+                }
+            }
+            other => {
+                self.remove_terrain(engine);
+                self.applied_terrain = other;
+            }
+        }
+    }
+
+    /// Removes the terrain's entities, whether `sync_terrain` or the scene loader spawned them.
+    fn remove_terrain(&mut self, engine: &mut Engine) {
+        let mut world = engine.world();
+        let loaded = self.scene.as_ref().map_or(&[][..], |scene| scene.terrain_entities());
+        for &key in self.terrain_entities.iter().chain(loaded) {
+            world.remove_entity(key);
+        }
+        self.terrain_entities.clear();
     }
 
     /// Keeps each object's entities in line with `objects`: spawns shapes, streams placed models

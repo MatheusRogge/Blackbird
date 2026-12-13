@@ -4,7 +4,7 @@ use engine_core::entity::Entity;
 
 pub use ultraviolet::{DMat4, Mat4, Vec3};
 
-use crate::texture::TextureAsset;
+use crate::{terrain::TerrainMaterial, texture::TextureAsset};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -180,6 +180,9 @@ pub struct Mesh {
     /// origin. Vertices stay in local space. Identity for a skinned mesh, whose joint matrices place it.
     pub transform: DMat4,
     pub skin: Option<Skin>,
+    /// A terrain tile: `gbuffer` shades it with these splat-blended layers instead of the textures
+    /// above (which other passes, and the GI's averaged material, still use).
+    pub terrain: Option<Arc<TerrainMaterial>>,
 }
 
 /// `count` indices from `start` in `Mesh::lod_indices`, the mesh simplified so its surface strays
@@ -228,6 +231,7 @@ impl Default for Mesh {
             double_sided: false,
             transform: DMat4::identity(),
             skin: None,
+            terrain: None,
         }
     }
 }
@@ -255,6 +259,7 @@ impl Mesh {
             double_sided: false,
             transform: DMat4::identity(),
             skin: None,
+            terrain: None,
         }
     }
 

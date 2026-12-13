@@ -6,6 +6,7 @@ use std::{
 use crate::{
     mesh::Mesh,
     pass::mipmap::{MipGenerator, TextureKind, mip_level_count},
+    terrain::{MAX_TERRAIN_LAYERS, TerrainMaterial},
     texture::TextureAsset,
 };
 
@@ -238,6 +239,38 @@ const STREAMING_DETAIL_BIAS: f32 = 1.0;
 /// textures don't count: they upload at once.
 const REBASE_BYTES_PER_FRAME: usize = 64 << 20;
 
+/// `u32`s per instance slot in `gbuffer.wgsl`'s `material_slots`: the six `MaterialKey` textures'
+/// slots, then for a terrain tile its layer count (0 for other meshes), its splat map's slot, its
+/// layers' albedo, normal and metallic-roughness slots (4 each) and their tilings (`f32` bits).
+pub const MATERIAL_RECORD: usize = 24;
+const TERRAIN_LAYER_COUNT: usize = 6;
+const TERRAIN_SPLAT: usize = 7;
+const TERRAIN_ALBEDO: usize = 8;
+const TERRAIN_NORMAL: usize = 12;
+const TERRAIN_METALLIC_ROUGHNESS: usize = 16;
+const TERRAIN_TILING: usize = 20;
+
+fn layer_tiling(tiling: f32) -> f32 {
+    if tiling > 0.0 { tiling } else { 1.0 }
+}
+
+/// A terrain material's textures with their kinds and how many times each repeats over the
+/// terrain's UVs (1 for the splat map).
+fn terrain_textures(material: &TerrainMaterial) -> impl Iterator<Item = (&Arc<TextureAsset>, TextureKind, f32)> {
+    let splat = material.splat.iter().map(|t| (t, TextureKind::Linear { alpha_cutoff: None }, 1.0));
+    let layers = material.layers.iter().take(MAX_TERRAIN_LAYERS).flat_map(|layer| {
+        let tiling = layer_tiling(layer.tiling);
+        [
+            (&layer.albedo, TextureKind::Color { alpha_cutoff: None }),
+            (&layer.normal, TextureKind::Normal),
+            (&layer.metallic_roughness, TextureKind::Linear { alpha_cutoff: None }),
+        ]
+        .into_iter()
+        .filter_map(move |(texture, kind)| texture.as_ref().map(|t| (t, kind, tiling)))
+    });
+    splat.chain(layers)
+}
+
 /// The first mip `texture` needs where a pixel spans `2^uv_lod` UV units.
 fn wanted_base(texture: &TextureAsset, uv_lod: f32) -> u32 {
     let levels = mip_level_count(texture.width, texture.height);
@@ -338,12 +371,19 @@ impl BindlessTextures {
     ) {
         let wanted = &mut self.wanted;
         wanted.clear();
+        let mut want = |tex: &Arc<TextureAsset>, kind, uv_lod| {
+            let base = wanted_base(tex, uv_lod);
+            wanted.entry(tex.id()).and_modify(|w| w.0 = w.0.min(base)).or_insert_with(|| (base, Arc::clone(tex), kind));
+        };
         for (mesh, uv_per_pixel) in meshes {
             let uv_lod = uv_per_pixel.log2();
             for (texture, kind) in mesh_textures(mesh) {
-                let Some(tex) = texture else { continue };
-                let base = wanted_base(tex, uv_lod);
-                wanted.entry(tex.id()).and_modify(|w| w.0 = w.0.min(base)).or_insert_with(|| (base, Arc::clone(tex), kind));
+                if let Some(tex) = texture {
+                    want(tex, kind, uv_lod);
+                }
+            }
+            for (tex, kind, tiling) in mesh.terrain.iter().flat_map(|t| terrain_textures(t)) {
+                want(tex, kind, uv_lod + tiling.log2());
             }
         }
         let mut changed = self.bind_group.is_none();
@@ -422,14 +462,28 @@ impl BindlessTextures {
         self.bind_group.as_ref()
     }
 
-    /// `mesh`'s texture slots in `MaterialKey` order, padded to 8 for the shader's array stride.
-    pub fn slots(&self, mesh: &Mesh) -> [u32; 8] {
-        let mut slots = [WHITE_SLOT; 8];
+    fn slot(&self, texture: &Option<Arc<TextureAsset>>, fallback: u32) -> u32 {
+        texture.as_ref().and_then(|t| self.textures.get(&t.id())).map_or(fallback, |r| r.slot)
+    }
+
+    /// `mesh`'s `MATERIAL_RECORD`.
+    pub fn slots(&self, mesh: &Mesh) -> [u32; MATERIAL_RECORD] {
+        let mut record = [WHITE_SLOT; MATERIAL_RECORD];
         for (i, (texture, _)) in mesh_textures(mesh).into_iter().enumerate() {
-            let fallback = if i == 1 { FLAT_NORMAL_SLOT } else { WHITE_SLOT };
-            slots[i] = texture.as_ref().and_then(|t| self.textures.get(&t.id())).map_or(fallback, |r| r.slot);
+            record[i] = self.slot(texture, if i == 1 { FLAT_NORMAL_SLOT } else { WHITE_SLOT });
         }
-        slots
+        record[TERRAIN_LAYER_COUNT] = 0;
+        if let Some(terrain) = &mesh.terrain {
+            record[TERRAIN_SPLAT] = self.slot(&terrain.splat, WHITE_SLOT);
+            for (i, layer) in terrain.layers.iter().take(MAX_TERRAIN_LAYERS).enumerate() {
+                record[TERRAIN_LAYER_COUNT] += 1;
+                record[TERRAIN_ALBEDO + i] = self.slot(&layer.albedo, WHITE_SLOT);
+                record[TERRAIN_NORMAL + i] = self.slot(&layer.normal, FLAT_NORMAL_SLOT);
+                record[TERRAIN_METALLIC_ROUGHNESS + i] = self.slot(&layer.metallic_roughness, WHITE_SLOT);
+                record[TERRAIN_TILING + i] = layer_tiling(layer.tiling).to_bits();
+            }
+        }
+        record
     }
 }
 

@@ -55,6 +55,7 @@ use engine::rendering::renderer::Renderer;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
 use engine::rendering::mesh::Mesh;
 use engine::rendering::particles::ParticleEmitter;
+use engine::rendering::terrain::Terrain;
 use engine::world::World;
 use engine::{Entity, EntityKey};
 use engine::rendering::origin::{dmat4, dvec3, vec3};
@@ -350,6 +351,7 @@ fn clear_scene(world: &mut World) {
     remove::<AreaLight>(world);
     remove::<SkyLight>(world);
     remove::<ParticleEmitter>(world);
+    remove::<Terrain>(world);
 }
 
 fn move_camera(world: &mut World, step: DVec3, turn: f32) {

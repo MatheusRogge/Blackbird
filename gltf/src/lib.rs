@@ -4,6 +4,7 @@ pub mod lights;
 pub mod objects;
 pub mod particles;
 pub mod subsurface;
+pub mod terrain;
 pub mod weather;
 pub mod hair;
 mod lod;
@@ -56,6 +57,8 @@ pub struct GLTFAsset {
     pub document: gltf::Document,
     pub buffers: Vec<gltf::buffer::Data>,
     pub images: Vec<gltf::image::Data>,
+    /// The scene's `terrain::TerrainData`, built; `None` without one or if it failed to load (logged).
+    pub terrain: Option<Arc<terrain::LoadedTerrain>>,
 }
 
 impl Asset for GLTFAsset {}
@@ -130,7 +133,12 @@ impl AssetResolver for GLTFAssetResolver {
             buffers.push(data);
         }
         let images = load_images(ctx, &document, &buffers)?;
-        Ok(GLTFAsset { document, buffers, images })
+        let terrain = terrain::read_terrain(&document).and_then(|data| {
+            terrain::load(&data, |uri| ctx.read_relative(&external_uri(uri).unwrap_or(Cow::Borrowed(uri))))
+                .inspect_err(|e| log::warn!("{}: terrain: {e}", ctx.path().display()))
+                .ok()
+        });
+        Ok(GLTFAsset { document, buffers, images, terrain: terrain.map(Arc::new) })
     }
 
     fn dependencies(&self, ctx: &LoadContext<'_>) -> Result<Vec<String>, Self::Error> {
@@ -150,7 +158,11 @@ impl AssetResolver for GLTFAssetResolver {
         });
         let models: Vec<Cow<'_, str>> =
             objects.iter().filter_map(|o| o.model_uri().and_then(external_uri).map(|u| Cow::Owned(u.into_owned()))).collect();
-        Ok(buffers.chain(images).chain(models).map(Cow::into_owned).collect())
+        let terrain: Vec<Cow<'_, str>> = terrain::read_terrain(&document)
+            .iter()
+            .flat_map(|t| t.uris().filter_map(external_uri).map(|u| Cow::Owned(u.into_owned())).collect::<Vec<_>>())
+            .collect();
+        Ok(buffers.chain(images).chain(models).chain(terrain).map(Cow::into_owned).collect())
     }
 }
 
@@ -452,6 +464,8 @@ pub struct GltfScene {
     pending: Vec<(usize, DMat4)>,
     next_node: usize,
     cameras_loaded: bool,
+    /// The `Terrain` and its tiles, spawned by the first `load_batch`.
+    terrain_entities: Vec<EntityKey>,
     /// Primitives by glTF mesh, built once and cloned for each node using the mesh, so the nodes
     /// share their geometry (`Mesh::vertices` / `indices`). Dropped once loading is done.
     built_meshes: HashMap<usize, Vec<(Mesh, Option<usize>)>>,
@@ -592,6 +606,7 @@ impl GltfScene {
             asset,
             next_node: 0,
             cameras_loaded: false,
+            terrain_entities: Vec::new(),
             built_meshes: HashMap::new(),
             node_entities: HashMap::new(),
             node_cameras: HashMap::new(),
@@ -655,6 +670,11 @@ impl GltfScene {
         &self.node_cameras
     }
 
+    /// The scene's `Terrain` and its tile meshes (`terrain`), created by the first `load_batch`.
+    pub fn terrain_entities(&self) -> &[EntityKey] {
+        &self.terrain_entities
+    }
+
     /// `ParticleEmitter` entities keyed by glTF node index (`particles`). Created by the first
     /// `load_batch`.
     pub fn node_emitters(&self) -> &HashMap<usize, EntityKey> {
@@ -680,6 +700,12 @@ impl GltfScene {
             self.node_emitters = load_emitters(&self.asset.document, self.root, world);
             if let Some(fog) = weather::read_fog(&self.asset.document) {
                 world.add_entity(fog);
+            }
+            // A placed model's terrain stays out: it would overlap the scene's.
+            if self.root == DMat4::identity()
+                && let Some(terrain) = &self.asset.terrain
+            {
+                self.terrain_entities = terrain.spawn(world);
             }
             self.cameras_loaded = true;
         }
@@ -894,7 +920,7 @@ mod tests {
             "nodes": [{ "mesh": 0 }, { "mesh": 0, "translation": [300, 0, 0] }, { "mesh": 0, "translation": [600, 0, 0] }]
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images }));
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None }));
         scene.set_focus(DVec3::new(610.0, 2.0, 5.0));
         let mut world = World::default();
         let mut loaded = Vec::new();
@@ -919,7 +945,7 @@ mod tests {
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
         let mesh_bytes = (3 * size_of::<rendering::mesh::Vertex>() + 3 * 4) as u64;
-        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images })).with_budget(2 * mesh_bytes);
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None })).with_budget(2 * mesh_bytes);
         let mut world = World::default();
         let load_until_settled = |scene: &mut GltfScene, world: &mut World| {
             for _ in 0..10_000 {

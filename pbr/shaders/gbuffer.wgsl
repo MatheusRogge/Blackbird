@@ -24,11 +24,19 @@ var<storage, read> instance_ids: array<u32>;
 @group(2) @binding(2)
 var<storage, read> vertex_floats: array<f32>;
 const VERTEX_FLOATS: i32 = 15;
-// Per instance slot, its textures' slots in `textures`: albedo, normal, metallic-roughness
-// (glTF layout: G = roughness, B = metallic), emissive, diffuse transmission factor (in A, linear)
-// and color (RGB, sRGB), then 2 unused.
+// Per instance slot (rendering::pass::material::MATERIAL_RECORD), its textures' slots in
+// `textures`: albedo, normal, metallic-roughness (glTF layout: G = roughness, B = metallic),
+// emissive, diffuse transmission factor (in A, linear) and color (RGB, sRGB); then a terrain tile's
+// layer count (0 otherwise), splat map, its layers' albedo, normal and metallic-roughness (4 each)
+// and their tilings (f32 bits).
 @group(2) @binding(3)
-var<storage, read> material_slots: array<array<u32, 8>>;
+var<storage, read> material_slots: array<array<u32, 24>>;
+const TERRAIN_LAYER_COUNT: u32 = 6u;
+const TERRAIN_SPLAT: u32 = 7u;
+const TERRAIN_ALBEDO: u32 = 8u;
+const TERRAIN_NORMAL: u32 = 12u;
+const TERRAIN_METALLIC_ROUGHNESS: u32 = 16u;
+const TERRAIN_TILING: u32 = 20u;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -173,6 +181,59 @@ fn ripple_tilt(p: vec2<f32>, r: vec4<f32>, time: f32) -> vec2<f32> {
     return tilt * r.w;
 }
 
+// ── Terrain ───────────────────────────────────────────────────────────────────
+
+// How far below the highest layer (splat weight + albedo alpha as height) another still shows.
+const TERRAIN_BLEND_DEPTH: f32 = 0.2;
+
+struct TerrainSample {
+    albedo: vec3<f32>,
+    // Tangent space, encoded like a normal map texel.
+    normal: vec3<f32>,
+    roughness: f32,
+}
+
+// A terrain tile's layers blended by the splat map at `uv` (0–1 over the terrain), height-blended:
+// where weights meet, the layer whose albedo alpha is higher shows through. Sampled with explicit
+// gradients: layers are skipped where they weigh nothing, which isn't uniform control flow.
+fn terrain_material(instance: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> TerrainSample {
+    let slots = &material_slots[instance];
+    let count = min((*slots)[TERRAIN_LAYER_COUNT], 4u);
+    var weights = textureSampleGrad(textures[(*slots)[TERRAIN_SPLAT]], tex_sampler, uv, dx, dy);
+    weights *= vec4f(vec4<bool>(count > 0u, count > 1u, count > 2u, count > 3u));
+    if dot(weights, vec4f(1.0)) <= 0.0 {
+        weights = vec4f(1.0, 0.0, 0.0, 0.0);
+    }
+    var colors: array<vec4<f32>, 4>;
+    var top = 0.0;
+    for (var i = 0u; i < count; i++) {
+        if weights[i] > 0.0 {
+            let tiling = bitcast<f32>((*slots)[TERRAIN_TILING + i]);
+            colors[i] = textureSampleGrad(textures[(*slots)[TERRAIN_ALBEDO + i]], tex_sampler, uv * tiling, dx * tiling, dy * tiling);
+            top = max(top, weights[i] + colors[i].a);
+        }
+    }
+    var out = TerrainSample(vec3f(0.0), vec3f(0.0), 0.0);
+    var total = 0.0;
+    for (var i = 0u; i < count; i++) {
+        let w = select(0.0, max(weights[i] + colors[i].a - top + TERRAIN_BLEND_DEPTH, 0.0), weights[i] > 0.0);
+        if w > 0.0 {
+            let tiling = bitcast<f32>((*slots)[TERRAIN_TILING + i]);
+            let layer_uv = uv * tiling;
+            let normal = textureSampleGrad(textures[(*slots)[TERRAIN_NORMAL + i]], tex_sampler, layer_uv, dx * tiling, dy * tiling).rgb;
+            let roughness = textureSampleGrad(textures[(*slots)[TERRAIN_METALLIC_ROUGHNESS + i]], tex_sampler, layer_uv, dx * tiling, dy * tiling).g;
+            out.albedo += colors[i].rgb * w;
+            out.normal += (normal * 2.0 - 1.0) * w;
+            out.roughness += roughness * w;
+            total += w;
+        }
+    }
+    out.albedo /= total;
+    out.roughness /= total;
+    out.normal = normalize(out.normal) * 0.5 + 0.5;
+    return out;
+}
+
 // Jimenez 2014's noise, offset per frame (`frame` mod 1024): a threshold in [0, 1) per pixel.
 fn interleaved_gradient_noise(pixel: vec2<f32>, frame: f32) -> f32 {
     let p = floor(pixel) + 5.588238 * (frame % 64.0);
@@ -201,8 +262,6 @@ fn specular_aa_roughness(roughness: f32, kernel: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBufferOutput {
-    var out: GBufferOutput;
-
     // Sample before discarding: implicit-derivative sampling must stay in uniform control flow.
     // Biased sharper while TAA upscales (`depth_params.w`).
     let bias = camera.depth_params.w;
@@ -215,6 +274,31 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
         textureSampleBias(textures[slots[5]], tex_sampler, in.uv, bias).rgb,
         textureSampleBias(textures[slots[4]], tex_sampler, in.uv, bias).a,
     );
+    return write_gbuffer(in, front_facing, albedo, normal_sample, metallic_roughness, emissive, diffuse_transmission);
+}
+
+// Terrain tiles (`Mesh::terrain`), a pipeline of their own so `fs_main` doesn't carry the blend.
+// The tile's base color is its layers' average, for passes that don't blend them, so it's unused.
+@fragment
+fn fs_terrain(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBufferOutput {
+    let grad_scale = exp2(camera.depth_params.w);
+    let terrain = terrain_material(in.slot, in.uv, dpdx(in.uv) * grad_scale, dpdy(in.uv) * grad_scale);
+    let metallic_roughness = vec4f(0.0, terrain.roughness, 0.0, 1.0);
+    return write_gbuffer(in, front_facing, vec4f(terrain.albedo * in.color, 1.0), terrain.normal, metallic_roughness, vec3f(0.0), vec4f(0.0));
+}
+
+// The G-buffer from a surface's sampled material: normal mapping, rain, specular AA, the alpha
+// test and the shading model.
+fn write_gbuffer(
+    in: VertexOutput,
+    front_facing: bool,
+    albedo: vec4<f32>,
+    normal_sample: vec3<f32>,
+    metallic_roughness: vec4<f32>,
+    emissive: vec3<f32>,
+    diffuse_transmission: vec4<f32>,
+) -> GBufferOutput {
+    var out: GBufferOutput;
 
     var N = normalize(in.world_normal);
     if !front_facing && in.material.y > 0.5 {

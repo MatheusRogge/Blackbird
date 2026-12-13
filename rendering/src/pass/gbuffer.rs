@@ -4,7 +4,7 @@ use crate::{
     graph::{NodeId, RenderGraph},
     mesh::{Mesh, Vertex},
     arena::{GeometryArena, GrowableBuffer, InstanceList},
-    pass::material::BindlessTextures,
+    pass::material::{BindlessTextures, MATERIAL_RECORD},
     pass::occlusion::OcclusionCuller,
     pass::{Pass, PassContext, PassDesc},
     resource::{BindingResource, ResourceDescriptor, ResourceId},
@@ -35,6 +35,8 @@ pub struct GBufferPass {
     pipeline: Option<wgpu::RenderPipeline>,
     /// Same as `pipeline` without back-face culling, for `Mesh::double_sided`.
     double_sided_pipeline: Option<wgpu::RenderPipeline>,
+    /// `fs_terrain`, for `Mesh::terrain` tiles.
+    terrain_pipeline: Option<wgpu::RenderPipeline>,
     camera_bind_group_layout: Option<wgpu::BindGroupLayout>,
     instance_layout: Option<wgpu::BindGroupLayout>,
     culler: Option<OcclusionCuller>,
@@ -112,6 +114,7 @@ impl GBufferPass {
                 shader,
                 pipeline: None,
                 double_sided_pipeline: None,
+                terrain_pipeline: None,
                 camera_bind_group_layout: None,
                 instance_layout: None,
                 culler: None,
@@ -339,7 +342,7 @@ impl Pass for GBufferPass {
                 immediate_size: 0,
             });
 
-            let create_pipeline = |label: &str, cull_mode: Option<wgpu::Face>| {
+            let create_pipeline = |label: &str, fragment: &str, cull_mode: Option<wgpu::Face>| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&pipeline_layout),
@@ -351,7 +354,7 @@ impl Pass for GBufferPass {
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader_module,
-                        entry_point: Some("fs_main"),
+                        entry_point: Some(fragment),
                         targets: &[
                             Some(wgpu::ColorTargetState {
                                 format: wgpu::TextureFormat::Rgba8Unorm,
@@ -403,11 +406,9 @@ impl Pass for GBufferPass {
                     cache: None,
                 })
             };
-            let pipeline = create_pipeline("gbuffer_pipeline", Some(wgpu::Face::Back));
-            let double_sided_pipeline = create_pipeline("gbuffer_double_sided_pipeline", None);
-
-            self.pipeline = Some(pipeline);
-            self.double_sided_pipeline = Some(double_sided_pipeline);
+            self.pipeline = Some(create_pipeline("gbuffer_pipeline", "fs_main", Some(wgpu::Face::Back)));
+            self.double_sided_pipeline = Some(create_pipeline("gbuffer_double_sided_pipeline", "fs_main", None));
+            self.terrain_pipeline = Some(create_pipeline("gbuffer_terrain_pipeline", "fs_terrain", Some(wgpu::Face::Back)));
             self.camera_bind_group_layout = Some(camera_layout);
             self.instance_layout = Some(instance_layout);
             self.materials = Some(materials);
@@ -436,17 +437,22 @@ impl Pass for GBufferPass {
             .filter(|h| !h.entity.is_blended())
             .collect();
 
-        let (Some(pipeline), Some(double_sided_pipeline), Some(materials), Some(culler), Some(instance_layout)) =
-            (&self.pipeline, &self.double_sided_pipeline, &mut self.materials, &mut self.culler, &self.instance_layout)
-        else {
+        let (Some(pipeline), Some(double_sided_pipeline), Some(terrain_pipeline), Some(materials), Some(culler), Some(instance_layout)) = (
+            &self.pipeline,
+            &self.double_sided_pipeline,
+            &self.terrain_pipeline,
+            &mut self.materials,
+            &mut self.culler,
+            &self.instance_layout,
+        ) else {
             return;
         };
         // Before the render pass opens, so no resource creation happens during command recording.
         materials.prepare(device, queue, encoder, meshes.iter().map(|h| (h.entity, ctx.geometry.uv_per_pixel(h.id))));
 
-        // Frustum-culled on the CPU, then bucketed by pipeline for the GPU's occlusion culling
-        // (`occlusion`); meshes sharing both and geometry become one instanced draw. Materials are
-        // bindless, so they don't split draws.
+        // Frustum-culled on the CPU, then bucketed by pipeline (terrain, double-sided) for the GPU's
+        // occlusion culling (`occlusion`); meshes sharing both and geometry become one instanced
+        // draw. Materials are bindless, so they don't split draws.
         let (w, h) = ctx.surface_size;
         let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
         let mut visible: Vec<_> = meshes
@@ -455,17 +461,17 @@ impl Pass for GBufferPass {
                 let draw = ctx.geometry.get(handle.id)?;
                 let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
                 let bounds = draw.bounds.transformed(ctx.origin.matrix(handle.entity.transform));
-                in_view.then_some((handle.entity.double_sided, bounds, draw, handle.entity))
+                in_view.then_some(((handle.entity.terrain.is_some(), handle.entity.double_sided), bounds, draw, handle.entity))
             })
             .collect();
-        visible.sort_by_key(|(double_sided, _, draw, _)| (*double_sided, draw.geometry, draw.indices.start));
+        visible.sort_by_key(|(key, _, draw, _)| (*key, draw.geometry, draw.indices.start));
         let slot_count = visible.iter().map(|(_, _, d, _)| d.instance as usize + 1).max().unwrap_or(1);
-        let mut slots = vec![[0u32; 8]; slot_count];
+        let mut slots = vec![[0u32; MATERIAL_RECORD]; slot_count];
         for (_, _, draw, mesh) in &visible {
             slots[draw.instance as usize] = materials.slots(mesh);
         }
-        queue.write_buffer(self.material_slots.fit(device, (slot_count * 32) as u64), 0, bytemuck::cast_slice(&slots));
-        let mut keys: Vec<bool> = Vec::new();
+        queue.write_buffer(self.material_slots.fit(device, size_of_val(slots.as_slice()) as u64), 0, bytemuck::cast_slice(&slots));
+        let mut keys: Vec<(bool, bool)> = Vec::new();
         let bucketed: Vec<_> = visible
             .iter()
             .map(|&(key, bounds, draw, _)| {
@@ -504,8 +510,12 @@ impl Pass for GBufferPass {
                 pass.set_bind_group(2, instance_bg, &[]);
                 pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
                 pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-                for (bucket, &double_sided) in keys.iter().enumerate() {
-                    pass.set_pipeline(if double_sided { double_sided_pipeline } else { pipeline });
+                for (bucket, &(terrain, double_sided)) in keys.iter().enumerate() {
+                    pass.set_pipeline(match (terrain, double_sided) {
+                        (true, _) => terrain_pipeline,
+                        (false, true) => double_sided_pipeline,
+                        (false, false) => pipeline,
+                    });
                     culler.draw(&mut pass, bucket);
                 }
             }

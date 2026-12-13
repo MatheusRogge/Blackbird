@@ -14,8 +14,9 @@ use crate::animation::{self, EditorTarget};
 use crate::math::{euler_to_quat, quat_to_euler};
 use crate::state::{
     CameraEdit, EditorObject, EditorState, LightData, LightDataExt, NodeEdit, NodeKind, ObjectKind, FocusSettings, PhysicalCamera,
-    SceneNode, Selection, Shape, ShapeMaterial,
+    SceneNode, Selection, Shape, ShapeMaterial, TerrainData, TerrainFile, LayerData,
 };
+use engine::rendering::terrain::MAX_TERRAIN_LAYERS;
 
 const UNNAMED: &str = "(unnamed)";
 const DEFAULT_FAR: f32 = 1000.0;
@@ -43,6 +44,11 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                 Some(Selection::Fog) => {
                     if let Some(fog) = &mut state.fog {
                         draw_fog(ui, fog);
+                    }
+                }
+                Some(Selection::Terrain) => {
+                    if let Some(terrain) = &mut state.terrain {
+                        draw_terrain(ui, terrain, &mut state.terrain_pick);
                     }
                 }
                 Some(Selection::Object(id)) => {
@@ -153,6 +159,103 @@ fn draw_fog(ui: &mut egui::Ui, fog: &mut HeightFog) {
         ui.end_row();
     });
     ui.label(egui::RichText::new("Lit by the scene's lights out to 128 m.").weak());
+}
+
+/// A file field: its name (full path on hover), "…" to pick another (`pick`), and ✕ to clear it
+/// when `clear` is given.
+fn terrain_file(ui: &mut egui::Ui, path: &str, file: TerrainFile, pick: &mut Option<TerrainFile>, clear: Option<&mut Option<String>>) {
+    ui.horizontal(|ui| {
+        let name = Path::new(path).file_name().map_or_else(|| "(none)".into(), |n| n.to_string_lossy().into_owned());
+        let label = ui.label(if path.is_empty() { egui::RichText::new("(none)").weak() } else { egui::RichText::new(name) });
+        if !path.is_empty() {
+            label.on_hover_text(path);
+        }
+        if ui.small_button("…").on_hover_text("Pick a PNG").clicked() {
+            *pick = Some(file);
+        }
+        if let Some(slot) = clear
+            && slot.is_some()
+            && ui.small_button("✕").on_hover_text("Remove").clicked()
+        {
+            *slot = None;
+        }
+    });
+}
+
+fn draw_terrain(ui: &mut egui::Ui, terrain: &mut TerrainData, pick: &mut Option<TerrainFile>) {
+    ui.label(egui::RichText::new("⛰ Terrain").strong());
+    ui.separator();
+    egui::Grid::new("terrain_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Heightmap").on_hover_text("Grayscale PNG (16-bit for smooth slopes): black is the low height, white the high.");
+        terrain_file(ui, &terrain.heightmap.clone(), TerrainFile::Heightmap, pick, None);
+        ui.end_row();
+
+        ui.label("Size").on_hover_text("Metres along X and Z.");
+        ui.horizontal(|ui| {
+            for size in &mut terrain.size {
+                ui.add(egui::DragValue::new(size).speed(1.0).range(1.0..=100_000.0).suffix(" m"));
+            }
+        });
+        ui.end_row();
+
+        ui.label("Heights").on_hover_text("Metres of the heightmap's black and white above the position.");
+        ui.horizontal(|ui| {
+            for height in &mut terrain.height {
+                ui.add(egui::DragValue::new(height).speed(0.5).suffix(" m"));
+            }
+        });
+        ui.end_row();
+
+        ui.label("Position").on_hover_text("The terrain's centre (X, Z) and the height its heights start from (Y).");
+        ui.horizontal(|ui| {
+            for v in &mut terrain.position {
+                ui.add(egui::DragValue::new(v).speed(0.5));
+            }
+        });
+        ui.end_row();
+
+        ui.label("Splat map").on_hover_text("RGBA weights of layers 1–4. Without one, the layers blend equally.");
+        let splat = terrain.splat.clone().unwrap_or_default();
+        terrain_file(ui, &splat, TerrainFile::Splat, pick, Some(&mut terrain.splat));
+        ui.end_row();
+    });
+
+    let mut remove = None;
+    for (i, layer) in terrain.layers.iter_mut().enumerate() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Layer {} ({})", i + 1, ["R", "G", "B", "A"][i.min(3)])).strong());
+            if ui.small_button("🗑").on_hover_text("Remove layer").clicked() {
+                remove = Some(i);
+            }
+        });
+        egui::Grid::new(("terrain_layer", i)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            let fields: [(&str, &str, TerrainFile, &mut Option<String>); 3] = [
+                ("Albedo", "sRGB; alpha is the layer's height where layers blend.", TerrainFile::Albedo(i), &mut layer.albedo),
+                ("Normal", "Tangent-space normal map.", TerrainFile::Normal(i), &mut layer.normal),
+                ("Roughness", "Metallic-roughness texture: roughness in green.", TerrainFile::MetallicRoughness(i), &mut layer.metallic_roughness),
+            ];
+            for (label, hover, file, slot) in fields {
+                ui.label(label).on_hover_text(hover);
+                let path = slot.clone().unwrap_or_default();
+                terrain_file(ui, &path, file, pick, Some(slot));
+                ui.end_row();
+            }
+            ui.label("Tiling").on_hover_text("Times the textures repeat across the terrain.");
+            ui.add(egui::DragValue::new(&mut layer.tiling).speed(0.5).range(0.01..=10_000.0));
+            ui.end_row();
+        });
+    }
+    if let Some(i) = remove {
+        terrain.layers.remove(i);
+    }
+    ui.separator();
+    if ui.add_enabled(terrain.layers.len() < MAX_TERRAIN_LAYERS, egui::Button::new("+ Layer")).clicked() {
+        terrain.layers.push(LayerData::default());
+    }
+    if terrain.heightmap.is_empty() {
+        ui.label(egui::RichText::new("Pick a heightmap to build the terrain.").weak());
+    }
 }
 
 fn draw_light(ui: &mut egui::Ui, data: &mut LightData, keys: &mut KeyButtons, id: u64) {
