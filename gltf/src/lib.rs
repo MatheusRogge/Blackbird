@@ -8,6 +8,7 @@ pub mod subsurface;
 pub mod terrain;
 pub mod weather;
 pub mod hair;
+mod hlod;
 mod lod;
 pub mod wet;
 
@@ -501,6 +502,21 @@ pub struct GltfScene {
     sorted_for: Option<streaming::CellKey>,
     /// Each mesh node's bounds and priority, by node index.
     streaming: HashMap<usize, streaming::NodeStreaming>,
+    /// Pending nodes within reach, as of the last sort.
+    waiting: HashSet<usize>,
+    /// Whether `hlod`s stand in for far and still-loading cells (`with_hlods`).
+    use_hlods: bool,
+    /// HLODs, children before parents, once the `gltf_hlod` thread has built them.
+    hlods: Vec<hlod::Hlod>,
+    hlod_build: Option<Receiver<Vec<hlod::Hlod>>>,
+    /// The level-0 HLOD standing in for each node it covers.
+    node_hlod: HashMap<usize, usize>,
+    /// Drawn HLODs and their entities.
+    hlod_entities: HashMap<usize, EntityKey>,
+    /// Level-0 HLODs far enough that their nodes aren't wanted.
+    far_hlods: HashSet<usize>,
+    /// Loaded nodes held out of the world while their cell's HLOD stands in for them.
+    staged: HashSet<usize>,
     /// Most bytes of geometry and textures the loaded nodes may hold (`with_budget`).
     budget: Option<u64>,
     /// What the loaded nodes hold, each counted once however many nodes share it: its bytes and
@@ -602,6 +618,14 @@ impl GltfScene {
             cell: None,
             sorted_for: None,
             streaming: asset.document.nodes().filter_map(|n| Some((n.index(), streaming::NodeStreaming::read(&n)?))).collect(),
+            waiting: HashSet::new(),
+            use_hlods: false,
+            hlods: Vec::new(),
+            hlod_build: None,
+            node_hlod: HashMap::new(),
+            hlod_entities: HashMap::new(),
+            far_hlods: HashSet::new(),
+            staged: HashSet::new(),
             budget: None,
             resident: HashMap::new(),
             resident_bytes: 0,
@@ -650,6 +674,15 @@ impl GltfScene {
         self
     }
 
+    /// Has HLODs (`hlod`) built once streaming starts (`set_cell`): merged, simplified meshes of
+    /// each cell and of groups of cells, drawn instead of far cells and of cells still loading.
+    /// A far cell's nodes aren't wanted, and unload; a near cell's nodes go into the world
+    /// together, once none is still to load. The scene then never completes.
+    pub fn with_hlods(mut self) -> Self {
+        self.use_hlods = true;
+        self
+    }
+
     /// Leaves out the nodes whose `blackbird_streaming` priority is below `lowest` (a quality
     /// tier's optional levels, `streaming::Priority::lowest_kept`).
     pub fn with_lowest_priority(mut self, lowest: streaming::Priority) -> Self {
@@ -674,7 +707,45 @@ impl GltfScene {
         let first = self.cell.is_none();
         let cell = self.cell.get_or_insert_with(Default::default);
         cell.move_to(eye, forward, if first { 0.0 } else { delta });
+        self.start_hlods();
         self.resort();
+    }
+
+    /// Starts the `gltf_hlod` thread, once, if `with_hlods`. Nodes animation moves (and those
+    /// under them) and skinned ones stay out of HLODs.
+    fn start_hlods(&mut self) {
+        if !self.use_hlods || self.hlod_build.is_some() || !self.hlods.is_empty() {
+            return;
+        }
+        let document = &self.asset.document;
+        let mut moved = HashSet::new();
+        for clip in &self.clips {
+            for (target, _) in &clip.clip.tracks {
+                if let animation::Target::Translation(n) | animation::Target::Rotation(n) | animation::Target::Scale(n) = *target {
+                    moved.insert(n);
+                }
+            }
+        }
+        let mut excluded = HashSet::new();
+        if let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) {
+            let mut stack: Vec<_> = scene.nodes().map(|n| (n, false)).collect();
+            while let Some((node, under)) = stack.pop() {
+                let under = under || moved.contains(&node.index());
+                if under {
+                    excluded.insert(node.index());
+                }
+                stack.extend(node.children().map(|child| (child, under)));
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (asset, root) = (Arc::clone(&self.asset), self.root);
+        std::thread::Builder::new()
+            .name("gltf_hlod".into())
+            .spawn(move || {
+                let _ = tx.send(hlod::build(&asset.document, &asset.buffers, &asset.images, root, &excluded));
+            })
+            .expect("failed to spawn the gltf_hlod thread");
+        self.hlod_build = Some(rx);
     }
 
     /// Streams content around `point` as well as around the camera, e.g. before a teleport or a
@@ -721,7 +792,7 @@ impl GltfScene {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.next_node >= self.pending.len() && self.cameras_loaded
+        self.next_node >= self.pending.len() && self.cameras_loaded && self.hlod_build.is_none() && self.hlods.is_empty()
     }
 
     /// Mesh entities created so far, keyed by glTF node index. Each primitive of
@@ -810,8 +881,30 @@ impl GltfScene {
                 }
                 *users += 1;
             }
+            if self.node_hlod.get(&node_index).is_some_and(|h| self.hlod_entities.contains_key(h)) {
+                self.staged.insert(node_index);
+            } else {
+                self.spawn_node(world, node_index, transform);
+            }
+            self.waiting.remove(&node_index);
+            self.next_node += 1;
+        }
+        self.update_hlods(world);
+        if self.is_complete() {
+            self.built_meshes.clear();
+            self.builds = None;
+            self.rest_worlds.clear();
+        }
+
+        !self.is_complete()
+    }
+
+    /// Adds `node`'s mesh entities, at `transform` under the root.
+    fn spawn_node(&mut self, world: &mut World, node_index: usize, transform: DMat4) {
+        let Some(mesh) = self.asset.document.nodes().nth(node_index).and_then(|n| n.mesh()) else { return };
+        let skin = self.asset.document.nodes().nth(node_index).and_then(|n| n.skin()).map(|s| s.index()).filter(|&s| s < self.skins.len());
+        {
             let primitives = &self.built_meshes[&mesh.index()];
-            let skin = node.skin().map(|s| s.index()).filter(|&s| s < self.skins.len());
             let keys = self.node_entities.entry(node_index).or_default();
             for (entity, material) in primitives.iter() {
                 let mut entity = entity.clone();
@@ -836,20 +929,143 @@ impl GltfScene {
                     self.material_meshes.entry(material).or_default().push(key);
                 }
             }
-            self.next_node += 1;
         }
-        if self.next_node >= self.pending.len() {
-            self.built_meshes.clear();
-            self.builds = None;
-            self.rest_worlds.clear();
+    }
+
+    /// Removes `nodes`' mesh entities from `world` (they stay loaded).
+    fn despawn_nodes(&mut self, world: &mut World, nodes: &HashSet<usize>) {
+        let mut removed = HashSet::new();
+        for node in nodes {
+            for key in self.node_entities.remove(node).into_iter().flatten() {
+                world.remove_entity(key);
+                removed.insert(key);
+            }
+        }
+        for keys in self.material_meshes.values_mut() {
+            keys.retain(|k| !removed.contains(k));
+        }
+    }
+
+    /// Unloads the loaded `nodes`: their entities, their share of the resident resources, and puts
+    /// them back to load.
+    fn unload(&mut self, world: &mut World, nodes: &HashSet<usize>) {
+        self.despawn_nodes(world, nodes);
+        for &node in nodes {
+            self.release(node);
+        }
+        self.requeue(nodes);
+    }
+
+    /// Drops loaded `node`'s share of the resident resources (and its staging).
+    fn release(&mut self, node: usize) {
+        self.staged.remove(&node);
+        let Some(mesh) = self.asset.document.nodes().nth(node).and_then(|n| n.mesh()).map(|m| m.index()) else { return };
+        for resource in resources(mesh, &self.built_meshes[&mesh]).into_keys() {
+            let Some((bytes, users)) = self.resident.get_mut(&resource) else { continue };
+            *users -= 1;
+            if *users == 0 {
+                self.resident_bytes -= *bytes;
+                self.resident.remove(&resource);
+            }
+        }
+    }
+
+    /// Moves the loaded `nodes` back among the nodes to load, and re-sorts those.
+    fn requeue(&mut self, nodes: &HashSet<usize>) {
+        let (gone, kept): (Vec<_>, Vec<_>) = self.pending.drain(..self.next_node).partition(|(n, _)| nodes.contains(n));
+        self.next_node = kept.len();
+        self.pending.splice(0..0, kept);
+        self.pending.extend(gone);
+        self.sort_pending();
+    }
+
+    /// Takes in a finished HLOD build, then draws, top down, each HLOD far from the eye (its cells'
+    /// nodes then unwanted, and unloaded) and each level-0 one whose cell still has nodes to load
+    /// (its loaded nodes held out of the world meanwhile), and puts the other cells' nodes in.
+    fn update_hlods(&mut self, world: &mut World) {
+        if let Some(Ok(hlods)) = self.hlod_build.as_ref().map(Receiver::try_recv) {
+            self.hlod_build = None;
+            self.node_hlod = hlods.iter().enumerate().filter(|(_, h)| h.level == 0).flat_map(|(i, h)| h.children.iter().map(move |&n| (n, i))).collect();
+            self.hlods = hlods;
+            self.sorted_for = None;
+        }
+        let Some(eye) = self.cell.as_ref().map(|c| c.eye).filter(|_| !self.hlods.is_empty()) else { return };
+        let mut is_child = vec![false; self.hlods.len()];
+        for h in self.hlods.iter().filter(|h| h.level > 0) {
+            for &c in &h.children {
+                is_child[c] = true;
+            }
+        }
+        let (mut draw, mut far) = (HashSet::new(), HashSet::new());
+        let mut stack: Vec<usize> = (0..self.hlods.len()).filter(|&i| !is_child[i]).collect();
+        while let Some(i) = stack.pop() {
+            let h = &self.hlods[i];
+            if h.is_far(eye, self.hlod_entities.contains_key(&i)) {
+                draw.insert(i);
+                let mut under = vec![i];
+                while let Some(j) = under.pop() {
+                    if self.hlods[j].level == 0 {
+                        far.insert(j);
+                    } else {
+                        under.extend(&self.hlods[j].children);
+                    }
+                }
+            } else if h.level > 0 {
+                stack.extend(&h.children);
+            } else if h.children.iter().any(|n| self.waiting.contains(n)) {
+                draw.insert(i);
+            }
         }
 
-        !self.is_complete()
+        if far != self.far_hlods {
+            let newly_far: HashSet<usize> = far.difference(&self.far_hlods).flat_map(|&h| self.hlods[h].children.iter().copied()).collect();
+            let loaded: HashSet<usize> = self.pending[..self.next_node].iter().map(|&(n, _)| n).filter(|n| newly_far.contains(n)).collect();
+            self.far_hlods = far;
+            self.unload(world, &loaded);
+            self.sorted_for = None;
+            self.resort();
+        }
+        let mut hold = HashSet::new();
+        let mut release = Vec::new();
+        for (i, h) in self.hlods.iter().enumerate().filter(|(_, h)| h.level == 0) {
+            for &n in &h.children {
+                match (draw.contains(&i), self.staged.contains(&n), self.node_entities.contains_key(&n)) {
+                    (true, false, true) => {
+                        hold.insert(n);
+                    }
+                    (false, true, _) => release.push(n),
+                    _ => {}
+                }
+            }
+        }
+        let transforms: HashMap<usize, DMat4> = self.pending[..self.next_node].iter().copied().collect();
+        for n in release {
+            self.staged.remove(&n);
+            self.spawn_node(world, n, transforms[&n]);
+        }
+        self.despawn_nodes(world, &hold);
+        self.staged.extend(hold);
+        for &i in &draw {
+            if !self.hlod_entities.contains_key(&i) {
+                let key = world.add_entity(self.hlods[i].mesh.clone());
+                self.hlod_entities.insert(i, key);
+            }
+        }
+        self.hlod_entities.retain(|i, &mut key| {
+            let keep = draw.contains(i);
+            if !keep {
+                world.remove_entity(key);
+            }
+            keep
+        });
     }
 
     /// `streaming::NodeStreaming::score` of `node` placed at `world` under the root, from the
-    /// streaming cell; 0 for every node before `set_cell`.
+    /// streaming cell; 0 for every node before `set_cell`, `None` for a far cell's (`update_hlods`).
     fn score(&self, node: usize, world: DMat4) -> Option<f64> {
+        if self.node_hlod.get(&node).is_some_and(|h| self.far_hlods.contains(h)) {
+            return None;
+        }
         match (&self.cell, self.streaming.get(&node)) {
             (Some(cell), Some(streaming)) => cell.score(streaming, self.root * world),
             _ => Some(0.0),
@@ -859,8 +1075,16 @@ impl GltfScene {
     /// Sorts the nodes still to come by score, those out of reach last, keeping ties in order.
     fn sort_pending(&mut self) {
         let mut pending = std::mem::take(&mut self.pending);
-        pending[self.next_node..].sort_by_cached_key(|&(n, world)| self.score(n, world).map_or(i64::MAX, |s| (s * 1000.0) as i64));
+        let mut waiting = HashSet::new();
+        pending[self.next_node..].sort_by_cached_key(|&(n, world)| {
+            let score = self.score(n, world);
+            if score.is_some() {
+                waiting.insert(n);
+            }
+            score.map_or(i64::MAX, |s| (s * 1000.0) as i64)
+        });
         self.pending = pending;
+        self.waiting = waiting;
     }
 
     /// Bytes of `needs` no loaded node holds yet.
@@ -885,36 +1109,16 @@ impl GltfScene {
             .collect();
         victims.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let nodes: Vec<_> = self.asset.document.nodes().collect();
         let mut evicted = HashSet::new();
-        let mut removed = HashSet::new();
         for (_, node) in victims {
             if self.resident_bytes + self.missing(needs) <= budget {
                 break;
             }
+            self.release(node);
             evicted.insert(node);
-            for key in self.node_entities.remove(&node).into_iter().flatten() {
-                world.remove_entity(key);
-                removed.insert(key);
-            }
-            let Some(mesh) = nodes[node].mesh().map(|m| m.index()) else { continue };
-            for resource in resources(mesh, &self.built_meshes[&mesh]).into_keys() {
-                let Some((bytes, users)) = self.resident.get_mut(&resource) else { continue };
-                *users -= 1;
-                if *users == 0 {
-                    self.resident_bytes -= *bytes;
-                    self.resident.remove(&resource);
-                }
-            }
         }
-        for keys in self.material_meshes.values_mut() {
-            keys.retain(|k| !removed.contains(k));
-        }
-        let (gone, kept): (Vec<_>, Vec<_>) = self.pending.drain(..self.next_node).partition(|(n, _)| evicted.contains(n));
-        self.next_node = kept.len();
-        self.pending.splice(0..0, kept);
-        self.pending.extend(gone);
-        self.sort_pending();
+        self.despawn_nodes(world, &evicted);
+        self.requeue(&evicted);
         self.resident_bytes + self.missing(needs) <= budget
     }
 
@@ -1078,6 +1282,37 @@ mod tests {
         assert_eq!(load_until_settled(&mut scene), [0, 2]);
         assert!(scene.is_cell_ready(far));
         assert!(scene.is_complete());
+    }
+
+    #[test]
+    fn hlods_stand_in_for_far_cells() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [{ "mesh": 0 }, { "mesh": 0, "translation": [700, 0, 0] }]
+        }"#;
+        let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None })).with_hlods();
+        let mut world = World::default();
+        let mut settle = |scene: &mut GltfScene| {
+            for _ in 0..10_000 {
+                scene.load_batch(&mut world, 10);
+                std::thread::yield_now();
+            }
+            let mut nodes: Vec<usize> = scene.node_entities().keys().copied().collect();
+            nodes.sort();
+            (nodes, scene.hlod_entities.len(), world.get_entities::<Mesh>().len())
+        };
+        scene.set_cell(DVec3::new(0.5, 0.5, 0.0), DVec3::zero(), 0.0);
+        assert_eq!(settle(&mut scene), (vec![0], 1, 2), "the near cell's node, an HLOD for the far one");
+        scene.set_cell(DVec3::new(700.5, 0.5, 0.0), DVec3::zero(), 0.1);
+        assert_eq!(settle(&mut scene), (vec![1], 1, 2), "a teleport swaps them");
+        assert!(!scene.is_complete());
     }
 
     #[test]

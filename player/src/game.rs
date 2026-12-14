@@ -116,7 +116,8 @@ impl Game {
                 let preset = quality.presets.get(quality.tier);
                 let mut scene = GltfScene::new(Arc::clone(&asset))
                     .with_budget(u64::from(preset.streaming_memory_mb) << 20)
-                    .with_lowest_priority(engine::gltf::streaming::Priority::lowest_kept(preset.streaming_optional_levels));
+                    .with_lowest_priority(engine::gltf::streaming::Priority::lowest_kept(preset.streaming_optional_levels))
+                    .with_hlods();
                 scene.bind_lights(lights);
                 self.scene = Some(scene);
                 log::info!("Loaded {}", self.scene_path);
