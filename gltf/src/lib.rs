@@ -19,7 +19,7 @@ use rendering::{
     TextureAsset,
     camera::Camera,
     mesh::{AlphaMode, DMat4, Mat4, MaterialFactors, Mesh, Skin, SkinWeights, Vertex},
-    origin::{Cell, cell_of, dmat4, dvec3, mat4},
+    origin::{dmat4, dvec3, mat4},
 };
 use std::{
     borrow::Cow,
@@ -495,8 +495,10 @@ pub struct GltfScene {
     builds: Option<Receiver<BuiltMesh>>,
     /// Meshes the `gltf_build` thread has yet to build, in the order it takes them.
     build_queue: Arc<Mutex<VecDeque<usize>>>,
-    /// The cell `set_focus` last sorted the remaining nodes around, and the eye it was given then.
-    focus: Option<(Cell, DVec3)>,
+    /// Where content is wanted (`set_cell`, `request_cell`); `None` loads everything.
+    cell: Option<streaming::Cell>,
+    /// `cell`'s key when the remaining nodes were last sorted.
+    sorted_for: Option<streaming::CellKey>,
     /// Each mesh node's bounds and priority, by node index.
     streaming: HashMap<usize, streaming::NodeStreaming>,
     /// Most bytes of geometry and textures the loaded nodes may hold (`with_budget`).
@@ -505,7 +507,7 @@ pub struct GltfScene {
     /// how many loaded nodes use it.
     resident: HashMap<Resource, (u64, u32)>,
     resident_bytes: u64,
-    /// Loading stopped at the budget with nothing farther to evict; waits for the focus to move.
+    /// Loading stopped at the budget with nothing farther to evict; waits for the camera to move.
     full: bool,
     node_entities: HashMap<usize, Vec<EntityKey>>,
     node_cameras: HashMap<usize, EntityKey>,
@@ -597,7 +599,8 @@ impl GltfScene {
         Self {
             builds: Some(spawn_builder(&asset, Arc::clone(&build_queue))),
             build_queue,
-            focus: None,
+            cell: None,
+            sorted_for: None,
             streaming: asset.document.nodes().filter_map(|n| Some((n.index(), streaming::NodeStreaming::read(&n)?))).collect(),
             budget: None,
             resident: HashMap::new(),
@@ -639,8 +642,8 @@ impl GltfScene {
     }
 
     /// Caps the GPU memory (bytes of geometry and textures, each counted once) the loaded nodes
-    /// hold. A node that doesn't fit unloads the cells farther from the focus than it, farthest
-    /// first; with none left, loading waits until the focus enters another cell. Skinned nodes and
+    /// hold. A node that doesn't fit unloads the nodes scoring worse than it, worst
+    /// first; with none left, loading waits until the camera enters another cell. Skinned nodes and
     /// nodes at or under an animated one stay loaded.
     pub fn with_budget(mut self, bytes: u64) -> Self {
         self.budget = Some(bytes);
@@ -661,16 +664,50 @@ impl GltfScene {
         self.resident_bytes
     }
 
-    /// Loads only the nodes whose streaming extents hold `eye` (`streaming`), best score first
-    /// (nearest, required content ahead; ties keep their glTF order), and has their meshes built in
-    /// that order. Cheap unless `eye` entered another streaming cell (`origin::CELL_SIZE`), the
-    /// only time it is looked at again.
-    pub fn set_focus(&mut self, eye: DVec3) {
-        let cell = cell_of(eye);
-        if self.focus.is_some_and(|(c, _)| c == cell) || self.is_complete() {
+    /// The camera moved to `eye`, looking along `forward` (zero for no direction), `delta` seconds
+    /// after the last call. Loads only the nodes whose streaming extents hold the eye, the point
+    /// its velocity reaches 1.5 s ahead or a requested point (`streaming::Cell`), best score
+    /// first (nearest, required content ahead, content behind the camera after; ties keep their
+    /// glTF order), and has their meshes built in that order. Cheap unless one of those points
+    /// entered another streaming cell (`origin::CELL_SIZE`) or the view turned to another quadrant.
+    pub fn set_cell(&mut self, eye: DVec3, forward: DVec3, delta: f32) {
+        let first = self.cell.is_none();
+        let cell = self.cell.get_or_insert_with(Default::default);
+        cell.move_to(eye, forward, if first { 0.0 } else { delta });
+        self.resort();
+    }
+
+    /// Streams content around `point` as well as around the camera, e.g. before a teleport or a
+    /// cut, until `release_cell(point)`. Poll `is_cell_ready(point)` to know when it has arrived.
+    pub fn request_cell(&mut self, point: DVec3) {
+        let cell = self.cell.get_or_insert_with(|| streaming::Cell { eye: point, ..Default::default() });
+        cell.requested.push(point);
+        cell.requests_changed += 1;
+        self.resort();
+    }
+
+    pub fn release_cell(&mut self, point: DVec3) {
+        if let Some(cell) = &mut self.cell {
+            cell.requested.retain(|&p| p != point);
+            cell.requests_changed += 1;
+        }
+        self.resort();
+    }
+
+    /// Whether every node `point` is within reach of has loaded.
+    pub fn is_cell_ready(&self, point: DVec3) -> bool {
+        self.pending[self.next_node..].iter().all(|&(node, world)| {
+            self.streaming.get(&node).is_none_or(|s| streaming::NodeStreaming::score(s.bounds(self.root * world), s, point, f64::INFINITY).is_none())
+        })
+    }
+
+    /// Re-sorts the nodes still to come if the streaming cell changed enough (`streaming::CellKey`).
+    fn resort(&mut self) {
+        let key = self.cell.as_ref().map(streaming::Cell::key);
+        if key == self.sorted_for || self.is_complete() {
             return;
         }
-        self.focus = Some((cell, eye));
+        self.sorted_for = key;
         self.full = false;
         self.sort_pending();
         let order = mesh_order(&self.asset.document, &self.pending[self.next_node..]);
@@ -811,10 +848,10 @@ impl GltfScene {
     }
 
     /// `streaming::NodeStreaming::score` of `node` placed at `world` under the root, from the
-    /// focus; 0 for every node before `set_focus`.
+    /// streaming cell; 0 for every node before `set_cell`.
     fn score(&self, node: usize, world: DMat4) -> Option<f64> {
-        match (self.focus, self.streaming.get(&node)) {
-            (Some((_, eye)), Some(streaming)) => streaming.score(self.root * world, eye),
+        match (&self.cell, self.streaming.get(&node)) {
+            (Some(cell), Some(streaming)) => cell.score(streaming, self.root * world),
             _ => Some(0.0),
         }
     }
@@ -947,7 +984,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_the_nodes_nearest_the_focus_first() {
+    fn loads_the_nodes_nearest_the_cell_first() {
         let json = r#"{
             "asset": { "version": "2.0" },
             "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
@@ -960,7 +997,7 @@ mod tests {
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
         let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None }));
-        scene.set_focus(DVec3::new(610.0, 2.0, 5.0));
+        scene.set_cell(DVec3::new(610.0, 2.0, 5.0), DVec3::zero(), 0.0);
         let mut world = World::default();
         let mut loaded = Vec::new();
         while scene.load_batch(&mut world, 1) || loaded.len() < 3 {
@@ -996,11 +1033,11 @@ mod tests {
             (nodes, world.get_entities::<Mesh>().len(), scene.resident_bytes())
         };
 
-        scene.set_focus(DVec3::new(610.0, 0.0, 0.0));
+        scene.set_cell(DVec3::new(610.0, 0.0, 0.0), DVec3::zero(), 0.0);
         assert_eq!(load_until_settled(&mut scene, &mut world), (vec![1, 2], 2, 2 * mesh_bytes));
         assert!(!scene.is_complete());
 
-        scene.set_focus(DVec3::new(-10.0, 0.0, 0.0));
+        scene.set_cell(DVec3::new(-10.0, 0.0, 0.0), DVec3::zero(), 0.0);
         assert_eq!(load_until_settled(&mut scene, &mut world), (vec![0, 1], 2, 2 * mesh_bytes));
     }
 
@@ -1033,10 +1070,13 @@ mod tests {
             nodes.sort();
             nodes
         };
-        scene.set_focus(DVec3::new(0.5, 0.0, 0.0));
+        scene.set_cell(DVec3::new(0.5, 0.0, 0.0), DVec3::zero(), 0.0);
         assert_eq!(load_until_settled(&mut scene), [0]);
-        scene.set_focus(DVec3::new(305.0, 0.0, 0.0));
+        let far = DVec3::new(305.0, 0.0, 0.0);
+        assert!(!scene.is_cell_ready(far));
+        scene.request_cell(far);
         assert_eq!(load_until_settled(&mut scene), [0, 2]);
+        assert!(scene.is_cell_ready(far));
         assert!(scene.is_complete());
     }
 

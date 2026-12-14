@@ -150,19 +150,20 @@ impl Game {
         }
     }
 
-    /// Where loading starts: the active camera's eye, else the player start's.
-    fn focus(&self, engine: &mut Engine) -> Option<DVec3> {
+    /// Where loading starts and the way it looks: the active camera's, else the player start's eye
+    /// (without a direction).
+    fn cell(&self, engine: &mut Engine) -> Option<(DVec3, DVec3)> {
         let world = engine.world();
         engine::rendering::camera::active_key(&world)
             .and_then(|key| world.get_entity::<Camera>(key))
-            .map(|c| c.eye)
-            .or_else(|| self.player_start.as_ref().map(|s| dvec3(Vec3::from(s.translation))))
+            .map(|c| (c.eye, c.target - c.eye))
+            .or_else(|| self.player_start.as_ref().map(|s| (dvec3(Vec3::from(s.translation)), DVec3::zero())))
     }
 
-    /// Streams placed models in, a few nodes per tick like the scene, nearest `focus` first.
+    /// Streams placed models in, a few nodes per tick like the scene, nearest `cell` (the camera) first.
     /// Their cameras are dropped.
-    fn stream_models(&mut self, engine: &mut Engine) {
-        let focus = self.focus(engine);
+    fn stream_models(&mut self, engine: &mut Engine, delta: f32) {
+        let cell = self.cell(engine);
         for model in &mut self.models {
             if let Some(result) = model.pending.as_ref().and_then(AssetLoadHandle::try_get) {
                 model.pending = None;
@@ -174,8 +175,8 @@ impl Game {
             if let Some(scene) = &mut model.scene
                 && !scene.is_complete()
             {
-                if let Some(eye) = focus {
-                    scene.set_focus(eye);
+                if let Some((eye, forward)) = cell {
+                    scene.set_cell(eye, forward, delta);
                 }
                 let mut world = engine.world();
                 scene.load_batch(&mut world, 10);
@@ -333,14 +334,14 @@ impl Plugin for Game {
 
     fn tick(&mut self, engine: &mut Engine, delta: f32) {
         self.poll_scene(engine);
-        self.stream_models(engine);
+        self.stream_models(engine, delta);
 
-        let focus = self.focus(engine);
+        let cell = self.cell(engine);
         if let Some(scene) = &mut self.scene
             && !scene.is_complete()
         {
-            if let Some(eye) = focus {
-                scene.set_focus(eye);
+            if let Some((eye, forward)) = cell {
+                scene.set_cell(eye, forward, delta);
             }
             scene.load_batch(&mut engine.world(), 10);
             if !self.camera_ready {
