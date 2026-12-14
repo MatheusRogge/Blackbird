@@ -1,9 +1,6 @@
-//! Hierarchical LODs of a scene's static meshes, after GTA V's LOD and SLOD parents: each
-//! streaming cell's opaque meshes merged into one coarse mesh (level 0), 4 × 4 of those merged
-//! again (level 1), and 4 × 4 of those (level 2, 16 × 16 cells). A parent stands in for its
-//! children while the camera is far enough that its error stays under about a pixel, or while
-//! the cell's own nodes are still loading (`GltfScene`). Colour is per vertex, each material's
-//! mean albedo, under one plain material, so an HLOD is one draw.
+//! Hierarchical LODs of a scene's static meshes: each streaming cell's opaque meshes merged and
+//! simplified (level 0), then 4 × 4 of those (level 1), then 4 × 4 of those (level 2). Colour is
+//! per vertex, each material's mean albedo.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -19,15 +16,13 @@ use crate::lod::build_lods;
 /// Cells per side an HLOD covers, by level.
 const CELLS: [i32; 3] = [1, 4, 16];
 
-/// Metres from an HLOD past which it is drawn, by level (GTA V's LOD, SLOD1, SLOD2 ranges). Each
-/// is simplified as far as its error stays under about a pixel there (`SWITCH_PER_ERROR`).
+/// Metres from an HLOD past which it is drawn, by level.
 const SWITCH: [f64; 3] = [300.0, 1000.0, 3000.0];
 
 /// Merged meshes under this many triangles are kept whole.
 const MIN_TRIANGLES: usize = 64;
 
-/// Metres of distance per metre of error where the error projects to about a pixel at 1080p with
-/// a 60° field of view.
+/// Metres of distance per metre of error at which the error is about a pixel.
 const SWITCH_PER_ERROR: f64 = 1000.0;
 
 pub(crate) struct Hlod {
@@ -42,8 +37,8 @@ pub(crate) struct Hlod {
 }
 
 impl Hlod {
-    /// Whether the camera at `eye` is far enough to draw this instead of its children. Once drawn,
-    /// it holds until 10 % closer, so a camera at the line doesn't flicker between them.
+    /// Whether the camera at `eye` is far enough to draw this instead of its children, with 10 %
+    /// hysteresis once drawn.
     pub(crate) fn is_far(&self, eye: DVec3, drawn: bool) -> bool {
         let gap = (eye.clamped(self.min, self.max) - eye).mag();
         let switch = (self.error * SWITCH_PER_ERROR).max(SWITCH[self.level]);
@@ -67,8 +62,7 @@ impl Soup {
         self.indices.extend(indices.into_iter().map(|i| i + base));
     }
 
-    /// Simplified as far as its own error stays under `SWITCH[level]`'s pixel, unused vertices
-    /// dropped, as an HLOD at `corner`.
+    /// Simplified within its level's error budget, as an HLOD at `corner`.
     fn finish(mut self, level: usize, corner: DVec3) -> Option<Hlod> {
         if self.indices.is_empty() {
             return None;

@@ -142,6 +142,13 @@ pub struct AssetLoadHandle<A: Asset> {
     inner: Arc<Mutex<AssetLoadState<A>>>,
 }
 
+/// Another handle on the same load.
+impl<A: Asset> Clone for AssetLoadHandle<A> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
 impl<A: Asset> AssetLoadHandle<A> {
     fn new() -> (Self, Arc<Mutex<AssetLoadState<A>>>) {
         let state = Arc::new(Mutex::new(AssetLoadState::Pending));

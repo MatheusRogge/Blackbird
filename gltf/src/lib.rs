@@ -27,7 +27,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver},
     },
 };
@@ -55,12 +55,47 @@ impl From<GLTFAssetError> for AssetError {
     }
 }
 
+/// A built primitive and its material's index (`None` for the default material).
+type Primitive = (Mesh, Option<usize>);
+
 pub struct GLTFAsset {
     pub document: gltf::Document,
     pub buffers: Vec<gltf::buffer::Data>,
     pub images: Vec<gltf::image::Data>,
     /// The scene's `terrain::TerrainData`, built; `None` without one or if it failed to load (logged).
     pub terrain: Option<Arc<terrain::LoadedTerrain>>,
+    /// Each image's file content hash; `None` for an embedded one.
+    image_keys: Vec<Option<u64>>,
+    /// Each glTF mesh's primitives, built once and shared by every `GltfScene` of this asset.
+    archetypes: Vec<OnceLock<Vec<Primitive>>>,
+    textures: Mutex<TextureCache>,
+}
+
+impl GLTFAsset {
+    pub fn new(document: gltf::Document, buffers: Vec<buffer::Data>, images: Vec<image::Data>, terrain: Option<Arc<terrain::LoadedTerrain>>) -> Self {
+        let image_keys = vec![None; images.len()];
+        Self::with_image_keys(document, buffers, images, image_keys, terrain)
+    }
+
+    fn with_image_keys(
+        document: gltf::Document,
+        buffers: Vec<buffer::Data>,
+        images: Vec<image::Data>,
+        image_keys: Vec<Option<u64>>,
+        terrain: Option<Arc<terrain::LoadedTerrain>>,
+    ) -> Self {
+        let archetypes = document.meshes().map(|_| OnceLock::new()).collect();
+        Self { document, buffers, images, terrain, image_keys, archetypes, textures: Mutex::default() }
+    }
+
+    /// glTF mesh `index`'s primitives, built on first use.
+    fn archetype(&self, index: usize) -> &[Primitive] {
+        self.archetypes[index].get_or_init(|| {
+            let mesh = self.document.meshes().nth(index).expect("an archetype per document mesh");
+            let mut textures = self.textures.lock().expect("gltf texture cache poisoned");
+            build_mesh_primitives(&self.document, &mesh, &self.buffers, &self.images, &self.image_keys, &mut textures)
+        })
+    }
 }
 
 impl Asset for GLTFAsset {}
@@ -92,17 +127,21 @@ fn decode_image(bytes: &[u8], uri: &str) -> Result<image::Data, GLTFAssetError> 
 /// Reads a file by URI (percent-decoded, relative to the document).
 type ReadFile<'a> = dyn Fn(&str) -> Result<Vec<u8>, AssetError> + Sync + 'a;
 
-fn load_image(read: &ReadFile<'_>, img: gltf::Image<'_>, buffers: &[buffer::Data]) -> Result<image::Data, GLTFAssetError> {
+/// An image, and its file's content hash (`None` for an embedded one).
+fn load_image(read: &ReadFile<'_>, img: gltf::Image<'_>, buffers: &[buffer::Data]) -> Result<(image::Data, Option<u64>), GLTFAssetError> {
     Ok(match img.source() {
-        image::Source::Uri { uri, .. } if let Some(file) = external_uri(uri) => decode_image(&read(&file)?, uri)?,
-        source => image::Data::from_source(source, Some(Path::new("")), buffers)?,
+        image::Source::Uri { uri, .. } if let Some(file) = external_uri(uri) => {
+            let bytes = read(&file)?;
+            (decode_image(&bytes, uri)?, Some(assets::manifest::content_hash(&bytes)))
+        }
+        source => (image::Data::from_source(source, Some(Path::new("")), buffers)?, None),
     })
 }
 
 /// Parses a `.gltf` / `.glb` and reads its buffers and images, external ones through `read`.
-/// Images are decoded on rayon's pool: one by one, Osaka's 93 PNGs took 0.3 s (2 s with a cold
-/// disk cache).
-fn read_document(bytes: &[u8], read: &ReadFile<'_>) -> Result<(gltf::Document, Vec<buffer::Data>, Vec<image::Data>), GLTFAssetError> {
+type Document = (gltf::Document, Vec<buffer::Data>, Vec<image::Data>, Vec<Option<u64>>);
+
+fn read_document(bytes: &[u8], read: &ReadFile<'_>) -> Result<Document, GLTFAssetError> {
     let Gltf { document, mut blob } = Gltf::from_slice(bytes)?;
 
     let mut buffers = Vec::new();
@@ -126,19 +165,19 @@ fn read_document(bytes: &[u8], read: &ReadFile<'_>) -> Result<(gltf::Document, V
         buffers.push(data);
     }
     let images: Vec<gltf::Image<'_>> = document.images().collect();
-    let images = images.into_par_iter().map(|img| load_image(read, img, &buffers)).collect::<Result<_, _>>()?;
-    Ok((document, buffers, images))
+    let (images, keys) = images.into_par_iter().map(|img| load_image(read, img, &buffers)).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    Ok((document, buffers, images, keys))
 }
 
 /// The meshes of a `.gltf` / `.glb` file's default scene, each placed by its node's world
 /// transform, with LODs; skins are dropped. External files are read through `read`.
 pub(crate) fn read_model_meshes(bytes: &[u8], read: &ReadFile<'_>) -> Result<Vec<Mesh>, GLTFAssetError> {
-    let (document, buffers, images) = read_document(bytes, read)?;
+    let (document, buffers, images, keys) = read_document(bytes, read)?;
     let mut textures = TextureCache::default();
     let mut out = Vec::new();
     for (node, world) in mesh_nodes(&document) {
         let Some(mesh) = document.nodes().nth(node).and_then(|n| n.mesh()) else { continue };
-        for (mut built, _) in build_mesh_primitives(&document, &mesh, &buffers, &images, &mut textures) {
+        for (mut built, _) in build_mesh_primitives(&document, &mesh, &buffers, &images, &keys, &mut textures) {
             if built.skin.take().is_some() {
                 let (lods, lod_indices) = lod::build_lods(&built.vertices, &built.indices);
                 (built.lods, built.lod_indices) = (lods.into(), lod_indices.into());
@@ -155,13 +194,13 @@ impl AssetResolver for GLTFAssetResolver {
     type Error = GLTFAssetError;
 
     fn resolve(&self, ctx: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
-        let (document, buffers, images) = read_document(ctx.bytes(), &|uri| ctx.read_relative(uri))?;
+        let (document, buffers, images, keys) = read_document(ctx.bytes(), &|uri| ctx.read_relative(uri))?;
         let terrain = terrain::read_terrain(&document).and_then(|data| {
             terrain::load(&data, |uri| ctx.read_relative(&external_uri(uri).unwrap_or(Cow::Borrowed(uri))))
                 .inspect_err(|e| log::warn!("{}: terrain: {e}", ctx.path().display()))
                 .ok()
         });
-        Ok(GLTFAsset { document, buffers, images, terrain: terrain.map(Arc::new) })
+        Ok(GLTFAsset::with_image_keys(document, buffers, images, keys, terrain.map(Arc::new)))
     }
 
     fn dependencies(&self, ctx: &LoadContext<'_>) -> Result<Vec<String>, Self::Error> {
@@ -208,6 +247,9 @@ fn image_to_texture_asset(img: &gltf::image::Data) -> Option<Arc<TextureAsset>> 
     Some(Arc::new(TextureAsset::new(img.width, img.height, rgba)))
 }
 
+/// Live textures by image file content hash, shared across assets.
+static SHARED_TEXTURES: Mutex<Vec<(u64, std::sync::Weak<TextureAsset>)>> = Mutex::new(Vec::new());
+
 /// Decodes each image at most once, so primitives sharing a texture share one
 /// `Arc` (and one GPU texture).
 #[derive(Default)]
@@ -216,11 +258,21 @@ struct TextureCache {
 }
 
 impl TextureCache {
-    fn get(&mut self, images: &[gltf::image::Data], texture: gltf::Texture<'_>) -> Option<Arc<TextureAsset>> {
+    fn get(&mut self, images: &[gltf::image::Data], keys: &[Option<u64>], texture: gltf::Texture<'_>) -> Option<Arc<TextureAsset>> {
         let index = texture.source().index();
         self.textures
             .entry(index)
-            .or_insert_with(|| images.get(index).and_then(image_to_texture_asset))
+            .or_insert_with(|| {
+                let Some(key) = keys.get(index).copied().flatten() else { return images.get(index).and_then(image_to_texture_asset) };
+                let mut shared = SHARED_TEXTURES.lock().expect("shared textures poisoned");
+                shared.retain(|(_, t)| t.strong_count() > 0);
+                if let Some(texture) = shared.iter().find(|(k, _)| *k == key).and_then(|(_, t)| t.upgrade()) {
+                    return Some(texture);
+                }
+                let texture = images.get(index).and_then(image_to_texture_asset)?;
+                shared.push((key, Arc::downgrade(&texture)));
+                Some(texture)
+            })
             .clone()
     }
 }
@@ -231,6 +283,7 @@ fn build_mesh_primitives(
     mesh: &gltf::Mesh<'_>,
     buffers: &[gltf::buffer::Data],
     images: &[gltf::image::Data],
+    image_keys: &[Option<u64>],
     textures: &mut TextureCache,
 ) -> Vec<(Mesh, Option<usize>)> {
     let mut out = Vec::new();
@@ -308,24 +361,24 @@ fn build_mesh_primitives(
 
         let albedo_texture = pbr
             .base_color_texture()
-            .and_then(|info| textures.get(images, info.texture()));
+            .and_then(|info| textures.get(images, image_keys, info.texture()));
 
         let normal_texture = material
             .normal_texture()
-            .and_then(|info| textures.get(images, info.texture()));
+            .and_then(|info| textures.get(images, image_keys, info.texture()));
 
         let metallic_roughness_texture = pbr
             .metallic_roughness_texture()
-            .and_then(|info| textures.get(images, info.texture()));
+            .and_then(|info| textures.get(images, image_keys, info.texture()));
 
         let emissive_texture = material
             .emissive_texture()
-            .and_then(|info| textures.get(images, info.texture()));
+            .and_then(|info| textures.get(images, image_keys, info.texture()));
 
         // `KHR_materials_diffuse_transmission`'s textures, which the `gltf` crate doesn't parse.
         let mut extension_texture = |key: &str| {
             let index = material.extension_value(DIFFUSE_TRANSMISSION)?.get(key)?.get("index")?.as_u64()?;
-            textures.get(images, document.textures().nth(index as usize)?)
+            textures.get(images, image_keys, document.textures().nth(index as usize)?)
         };
         let diffuse_transmission_texture = extension_texture("diffuseTransmissionTexture");
         let diffuse_transmission_color_texture = extension_texture("diffuseTransmissionColorTexture");
@@ -593,13 +646,10 @@ fn spawn_builder(asset: &Arc<GLTFAsset>, queue: Arc<Mutex<VecDeque<usize>>>) -> 
     std::thread::Builder::new()
         .name("gltf_build".into())
         .spawn(move || {
-            let meshes: Vec<_> = asset.document.meshes().collect();
-            let mut textures = TextureCache::default();
             loop {
                 let next = queue.lock().expect("gltf build queue poisoned").pop_front();
                 let Some(index) = next else { return };
-                let built = build_mesh_primitives(&asset.document, &meshes[index], &asset.buffers, &asset.images, &mut textures);
-                if tx.send((index, built)).is_err() {
+                if tx.send((index, asset.archetype(index).to_vec())).is_err() {
                     return;
                 }
             }
@@ -674,17 +724,14 @@ impl GltfScene {
         self
     }
 
-    /// Has HLODs (`hlod`) built once streaming starts (`set_cell`): merged, simplified meshes of
-    /// each cell and of groups of cells, drawn instead of far cells and of cells still loading.
-    /// A far cell's nodes aren't wanted, and unload; a near cell's nodes go into the world
-    /// together, once none is still to load. The scene then never completes.
+    /// Draws HLODs (`hlod`) for far cells and for cells still loading. The scene then never
+    /// completes.
     pub fn with_hlods(mut self) -> Self {
         self.use_hlods = true;
         self
     }
 
-    /// Leaves out the nodes whose `blackbird_streaming` priority is below `lowest` (a quality
-    /// tier's optional levels, `streaming::Priority::lowest_kept`).
+    /// Leaves out the nodes whose `blackbird_streaming` priority is below `lowest`.
     pub fn with_lowest_priority(mut self, lowest: streaming::Priority) -> Self {
         let streaming = &self.streaming;
         self.pending.retain(|(n, _)| streaming.get(n).is_none_or(|s| s.priority <= lowest));
@@ -697,12 +744,8 @@ impl GltfScene {
         self.resident_bytes
     }
 
-    /// The camera moved to `eye`, looking along `forward` (zero for no direction), `delta` seconds
-    /// after the last call. Loads only the nodes whose streaming extents hold the eye, the point
-    /// its velocity reaches 1.5 s ahead or a requested point (`streaming::Cell`), best score
-    /// first (nearest, required content ahead, content behind the camera after; ties keep their
-    /// glTF order), and has their meshes built in that order. Cheap unless one of those points
-    /// entered another streaming cell (`origin::CELL_SIZE`) or the view turned to another quadrant.
+    /// The camera moved to `eye`, looking along `forward` (zero for none), `delta` seconds after
+    /// the last call. Loads only the nodes within reach (`streaming::Cell`), best score first.
     pub fn set_cell(&mut self, eye: DVec3, forward: DVec3, delta: f32) {
         let first = self.cell.is_none();
         let cell = self.cell.get_or_insert_with(Default::default);
@@ -711,8 +754,7 @@ impl GltfScene {
         self.resort();
     }
 
-    /// Starts the `gltf_hlod` thread, once, if `with_hlods`. Nodes animation moves (and those
-    /// under them) and skinned ones stay out of HLODs.
+    /// Starts the `gltf_hlod` thread once, if `with_hlods`. Animated nodes stay out of HLODs.
     fn start_hlods(&mut self) {
         if !self.use_hlods || self.hlod_build.is_some() || !self.hlods.is_empty() {
             return;
@@ -748,8 +790,7 @@ impl GltfScene {
         self.hlod_build = Some(rx);
     }
 
-    /// Streams content around `point` as well as around the camera, e.g. before a teleport or a
-    /// cut, until `release_cell(point)`. Poll `is_cell_ready(point)` to know when it has arrived.
+    /// Streams content around `point` too, until `release_cell(point)`.
     pub fn request_cell(&mut self, point: DVec3) {
         let cell = self.cell.get_or_insert_with(|| streaming::Cell { eye: point, ..Default::default() });
         cell.requested.push(point);
@@ -772,7 +813,7 @@ impl GltfScene {
         })
     }
 
-    /// Re-sorts the nodes still to come if the streaming cell changed enough (`streaming::CellKey`).
+    /// Re-sorts the nodes still to come if the streaming cell's key changed.
     fn resort(&mut self) {
         let key = self.cell.as_ref().map(streaming::Cell::key);
         if key == self.sorted_for || self.is_complete() {
@@ -946,8 +987,7 @@ impl GltfScene {
         }
     }
 
-    /// Unloads the loaded `nodes`: their entities, their share of the resident resources, and puts
-    /// them back to load.
+    /// Unloads the loaded `nodes` and puts them back to load.
     fn unload(&mut self, world: &mut World, nodes: &HashSet<usize>) {
         self.despawn_nodes(world, nodes);
         for &node in nodes {
@@ -979,9 +1019,8 @@ impl GltfScene {
         self.sort_pending();
     }
 
-    /// Takes in a finished HLOD build, then draws, top down, each HLOD far from the eye (its cells'
-    /// nodes then unwanted, and unloaded) and each level-0 one whose cell still has nodes to load
-    /// (its loaded nodes held out of the world meanwhile), and puts the other cells' nodes in.
+    /// Draws each HLOD far from the eye (unloading its cells' nodes) and each level-0 one whose
+    /// cell still has nodes to load (holding its loaded nodes out of the world).
     fn update_hlods(&mut self, world: &mut World) {
         if let Some(Ok(hlods)) = self.hlod_build.as_ref().map(Receiver::try_recv) {
             self.hlod_build = None;
@@ -1060,8 +1099,7 @@ impl GltfScene {
         });
     }
 
-    /// `streaming::NodeStreaming::score` of `node` placed at `world` under the root, from the
-    /// streaming cell; 0 for every node before `set_cell`, `None` for a far cell's (`update_hlods`).
+    /// `node`'s score from the streaming cell; 0 before `set_cell`, `None` in a far cell.
     fn score(&self, node: usize, world: DMat4) -> Option<f64> {
         if self.node_hlod.get(&node).is_some_and(|h| self.far_hlods.contains(h)) {
             return None;
@@ -1092,9 +1130,8 @@ impl GltfScene {
         needs.iter().filter(|(r, _)| !self.resident.contains_key(r)).map(|(_, &b)| b).sum()
     }
 
-    /// Unloads the loaded nodes scoring worse than `score` (out of reach first, then the worst),
-    /// until `needs` fits in the budget, and puts them back to load. Equal scores never evict each
-    /// other, so loading doesn't thrash. False if it still doesn't fit.
+    /// Unloads the loaded nodes scoring worse than `score`, worst first, until `needs` fits in the
+    /// budget. False if it still doesn't fit.
     fn make_room(&mut self, world: &mut World, needs: &HashMap<Resource, u64>, score: f64) -> bool {
         let Some(budget) = self.budget else { return true };
         if self.resident_bytes + self.missing(needs) <= budget {
@@ -1200,7 +1237,7 @@ mod tests {
             "nodes": [{ "mesh": 0 }, { "mesh": 0, "translation": [300, 0, 0] }, { "mesh": 0, "translation": [600, 0, 0] }]
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None }));
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset::new(document, buffers, images, None)));
         scene.set_cell(DVec3::new(610.0, 2.0, 5.0), DVec3::zero(), 0.0);
         let mut world = World::default();
         let mut loaded = Vec::new();
@@ -1225,7 +1262,7 @@ mod tests {
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
         let mesh_bytes = (3 * size_of::<rendering::mesh::Vertex>() + 3 * 4) as u64;
-        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None })).with_budget(2 * mesh_bytes);
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset::new(document, buffers, images, None))).with_budget(2 * mesh_bytes);
         let mut world = World::default();
         let load_until_settled = |scene: &mut GltfScene, world: &mut World| {
             for _ in 0..10_000 {
@@ -1262,7 +1299,7 @@ mod tests {
             ]
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None }))
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset::new(document, buffers, images, None)))
             .with_lowest_priority(streaming::Priority::lowest_kept(2));
         let mut world = World::default();
         let mut load_until_settled = |scene: &mut GltfScene| {
@@ -1297,7 +1334,7 @@ mod tests {
             "nodes": [{ "mesh": 0 }, { "mesh": 0, "translation": [700, 0, 0] }]
         }"#;
         let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None })).with_hlods();
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset::new(document, buffers, images, None))).with_hlods();
         let mut world = World::default();
         let mut settle = |scene: &mut GltfScene| {
             for _ in 0..10_000 {
@@ -1313,6 +1350,42 @@ mod tests {
         scene.set_cell(DVec3::new(700.5, 0.5, 0.0), DVec3::zero(), 0.1);
         assert_eq!(settle(&mut scene), (vec![1], 1, 2), "a teleport swaps them");
         assert!(!scene.is_complete());
+    }
+
+    #[test]
+    fn placements_share_archetypes_and_models_share_texture_files() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "images": [{ "uri": "trim.png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }]
+        }"#;
+        let model = || {
+            let Gltf { document, mut blob } = Gltf::from_slice(json.as_bytes()).expect("valid glTF");
+            let buffers = document.buffers().map(|b| buffer::Data::from_source_and_blob(b.source(), None, &mut blob).expect("data URI")).collect();
+            let image = image::Data { width: 1, height: 1, format: Format::R8G8B8A8, pixels: vec![200, 100, 50, 255] };
+            Arc::new(GLTFAsset::with_image_keys(document, buffers, vec![image], vec![Some(42)], None))
+        };
+        let load = |asset: &Arc<GLTFAsset>, world: &mut World| {
+            let mut scene = GltfScene::new(Arc::clone(asset));
+            while scene.load_batch(world, 10) {}
+            let key = scene.node_entities()[&0][0];
+            world.get_entity::<Mesh>(key).expect("mesh").clone()
+        };
+        let mut world = World::default();
+        let lamp = model();
+        let (a, b) = (load(&lamp, &mut world), load(&lamp, &mut world));
+        assert!(Arc::ptr_eq(&a.vertices, &b.vertices), "one archetype for both placements");
+        let other = load(&model(), &mut world);
+        assert!(!Arc::ptr_eq(&a.vertices, &other.vertices));
+        assert!(Arc::ptr_eq(a.albedo_texture.as_ref().unwrap(), other.albedo_texture.as_ref().unwrap()), "one texture per file content");
     }
 
     #[test]
@@ -1339,7 +1412,7 @@ mod tests {
         bytes.extend([0u16, 1, 5].iter().flat_map(|i| i.to_le_bytes()));
         bytes.resize(44, 0);
         let mesh = document.meshes().next().unwrap();
-        let primitives = build_mesh_primitives(&document, &mesh, &[buffer::Data(bytes)], &[], &mut TextureCache::default());
+        let primitives = build_mesh_primitives(&document, &mesh, &[buffer::Data(bytes)], &[], &[], &mut TextureCache::default());
         assert_eq!(primitives.len(), 1, "only the non-indexed primitive is kept");
     }
 }

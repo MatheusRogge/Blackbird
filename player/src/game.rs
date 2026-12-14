@@ -139,7 +139,8 @@ impl Game {
                     let uri = engine::gltf::external_uri(uri).map_or_else(|| uri.clone(), |u| u.into_owned());
                     let resolved = engine::assets::path::resolve_relative(Path::new(&self.scene_path), &uri);
                     let path = resolved.to_string_lossy().replace('\\', "/");
-                    let pending = Some(engine.assets().load_async::<GLTFAsset>(&path));
+                    let shared = self.models.iter().find(|m| m.path == path).and_then(|m| m.pending.clone());
+                    let pending = Some(shared.unwrap_or_else(|| engine.assets().load_async::<GLTFAsset>(&path)));
                     self.models.push(PlacedModel { path, root: object.matrix(), pending, scene: None });
                 }
                 ObjectKind::PlayerStart => {

@@ -36,7 +36,7 @@ collect(&roots) -> Result<AssetManifest, AssetError>   // BFS over resolver depe
 ```
 - Relative paths resolve against the source root. `DirectorySource` passes absolute paths straight to the filesystem, which the editor relies on. `PackSource` rejects them.
 - `collect` treats files without a resolver (`.bin`, `.png`) as leaves. It fails when a dependency is missing or climbs outside the root, and the error names the referencing asset.
-- No caching or dedup: loading the same path twice parses it twice.
+- No caching or dedup: loading the same path twice parses it twice. `AssetLoadHandle` is `Clone` (one load, many waiters), which is how the player shares a model among its placements.
 - Resolvers run on the executor thread, so they must be `Send + Sync` and must not touch the `World`.
 
 ## `.bbpak`

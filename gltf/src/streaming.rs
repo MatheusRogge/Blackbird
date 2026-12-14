@@ -1,9 +1,5 @@
-//! Streaming extents and priorities of a scene's mesh nodes, after GTA V's map containers: a node
-//! is wanted only while the streaming cell is within its reach of its bounds, and a node's optional
-//! priority lets low quality tiers leave it out. A node's `extras.blackbird_streaming
-//! { priority, distance }` sets both; without it a node is required and its reach follows its size.
-//! The streaming cell (`Cell`) is the camera, where its velocity takes it next, and points game code asked
-//! for.
+//! Streaming extents and priorities of a scene's mesh nodes, from a node's
+//! `extras.blackbird_streaming { priority, distance }`.
 
 use rendering::{
     mesh::DMat4,
@@ -15,8 +11,7 @@ use ultraviolet::DVec3;
 
 pub const EXTRAS_KEY: &str = "blackbird_streaming";
 
-/// Reach per metre of a node's radius when none is authored: about where its bounds shrink under
-/// 2 px at 1080p with a 60° field of view.
+/// Reach per metre of a node's radius when none is authored.
 const REACH_PER_RADIUS: f64 = 1000.0;
 
 /// Metres closer required content scores than optional content at the same distance.
@@ -28,19 +23,17 @@ const BEHIND_PENALTY: f64 = CELL_SIZE;
 /// Seconds ahead along the camera's velocity content is also requested for.
 const PREDICTION: f64 = 1.5;
 
-/// Speed (m/s) past which the camera is flying: optional content then loads only within
-/// `FLYING_REACH` (GTA V's high detail streaming while flying, off).
+/// Speed (m/s) past which optional content loads only within `FLYING_REACH`.
 const FLYING_SPEED: f64 = 50.0;
 const FLYING_REACH: f64 = 200.0;
 
 /// Speed (m/s) past which a move is a teleport, not motion.
 const TELEPORT_SPEED: f64 = 1000.0;
 
-/// What a node holds, least droppable first. Quality tiers drop optional levels from the end.
+/// Least droppable first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
-    /// Structure, collision, anything gameplay touches: always loaded.
     #[default]
     Required,
     High,
@@ -120,8 +113,7 @@ impl NodeStreaming {
     }
 }
 
-/// Where a scene streams content for: the camera, the point its velocity reaches in `PREDICTION`
-/// seconds, and points game code requested.
+/// Where a scene streams content for: the camera, where its velocity takes it, and requested points.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cell {
     pub(crate) eye: DVec3,
@@ -134,8 +126,7 @@ pub(crate) struct Cell {
     pub(crate) requests_changed: usize,
 }
 
-/// What a scene re-sorts its nodes on a change of: the eye's and the predicted point's streaming
-/// cells, the view's quadrant in XZ, and the requested points.
+/// A change of this re-sorts a scene's nodes.
 pub(crate) type CellKey = (origin::Cell, origin::Cell, (bool, bool), usize);
 
 impl Cell {
@@ -153,9 +144,7 @@ impl Cell {
         (cell_of(self.eye), cell_of(self.eye + self.velocity * PREDICTION), (self.forward.x < 0.0, self.forward.z < 0.0), self.requests_changed)
     }
 
-    /// The best score of `node` placed by `world` from the eye, the predicted point (one cell
-    /// worse wholly behind the camera; optional content within `FLYING_REACH` when flying) and the
-    /// requested points. `None` if none of them is within its reach.
+    /// The best score of `node` placed by `world` from any point; `None` if none is within reach.
     pub(crate) fn score(&self, node: &NodeStreaming, world: DMat4) -> Option<f64> {
         let bounds = node.bounds(world);
         let flying = self.velocity.mag() > FLYING_SPEED && node.priority != Priority::Required;

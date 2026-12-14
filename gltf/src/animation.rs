@@ -751,7 +751,7 @@ mod tests {
                 "keys": [{ "time": 0.0, "value": 40.0 }, { "time": 1.0, "value": 0.0 }] }] }] }
         }"#;
         let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset { document, buffers, images, terrain: None }));
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset::new(document, buffers, images, None)));
         let mut world = World::default();
         while scene.load_batch(&mut world, 10) {}
         let strength = |world: &World| world.get_entities::<Mesh>()[0].material.emissive_strength;
@@ -785,7 +785,7 @@ mod tests {
                     { "time": 0.0, "value": 1.0 }, { "time": 2.0, "value": 0.5 }] }] }] }
         }"#;
         let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset { document, buffers, images, terrain: None }));
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset::new(document, buffers, images, None)));
         let mut world = World::default();
         while scene.load_batch(&mut world, 10) {}
 
@@ -813,7 +813,7 @@ mod tests {
                     { "time": 0.0, "value": 0 }, { "time": 1.0, "value": 1, "interpolation": "linear" }, { "time": 2.0, "value": 7 }] }] }] }
         }"#;
         let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset { document, buffers, images, terrain: None }));
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset::new(document, buffers, images, None)));
         let mut world = World::default();
         while scene.load_batch(&mut world, 10) {}
         let eye = |world: &World| rendering::camera::active(world).map(|c| c.eye.x);
@@ -842,7 +842,7 @@ mod tests {
                     "keys": [{ "time": 0.0, "value": 1.0 }, { "time": 2.0, "value": 0.5 }] }] }] }
         }"#;
         let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
-        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset { document, buffers, images, terrain: None }));
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset::new(document, buffers, images, None)));
         let mut world = World::default();
         while scene.load_batch(&mut world, 10) {}
 
