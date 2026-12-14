@@ -69,6 +69,9 @@ pub struct QualityPreset {
     /// GPU memory (MiB) the streamed scene's geometry and textures may hold; past it the cells
     /// farthest from the camera unload. Read by the player, not the renderer.
     pub streaming_memory_mb: u32,
+    /// Optional levels of streamed content loaded (0–3: none, high, high and medium, all), as
+    /// nodes mark them (`blackbird_streaming`). Read by the player.
+    pub streaming_optional_levels: u32,
     /// Metres the sun's sharp shadow cascades reach; past it a coarse cached cascade takes over.
     pub shadow_distance: u32,
 }
@@ -88,11 +91,11 @@ impl QualityPreset {
             QualityTier::Medium => (90, 96, 20, 24),
             QualityTier::High | QualityTier::Ultra => (100, 128, 32, 32),
         };
-        let (skin_refit_triangles, streaming_memory_mb, shadow_distance) = match tier {
-            QualityTier::Low => (10_000, 1024, 150),
-            QualityTier::Medium => (20_000, 1536, 200),
-            QualityTier::High => (35_000, 2048, 300),
-            QualityTier::Ultra => (50_000, 3072, 400),
+        let (skin_refit_triangles, streaming_memory_mb, streaming_optional_levels, shadow_distance) = match tier {
+            QualityTier::Low => (10_000, 1024, 1, 150),
+            QualityTier::Medium => (20_000, 1536, 2, 200),
+            QualityTier::High => (35_000, 2048, 3, 300),
+            QualityTier::Ultra => (50_000, 3072, 3, 400),
         };
         Self {
             ssr: true,
@@ -114,6 +117,7 @@ impl QualityPreset {
             max_emissive_lights,
             skin_refit_triangles,
             streaming_memory_mb,
+            streaming_optional_levels,
             shadow_distance,
         }
     }

@@ -175,7 +175,7 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("Motion blur", |p| &mut p.motion_blur),
         ("Subsurface scattering", |p| &mut p.subsurface),
     ];
-    const COUNTS: [(&str, Count, u32, u32); 10] = [
+    const COUNTS: [(&str, Count, u32, u32); 11] = [
         ("Render scale (%)", |p| &mut p.render_scale, 50, 100),
         ("Shadowed lights", |p| &mut p.max_shadowed_lights, 0, 32),
         ("Lights with soft shadows", |p| &mut p.shadow_mask_lights, 0, 4),
@@ -185,6 +185,7 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("GI update interval (frames)", |p| &mut p.ddgi_update_interval, 1, 8),
         ("Skinned BVH triangles per frame", |p| &mut p.skin_refit_triangles, 0, 100_000),
         ("Streaming memory (MiB)", |p| &mut p.streaming_memory_mb, 256, 16_384),
+        ("Optional streaming levels", |p| &mut p.streaming_optional_levels, 0, 3),
         ("Sun shadow distance (m)", |p| &mut p.shadow_distance, 50, 2000),
     ];
 

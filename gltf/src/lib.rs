@@ -2,6 +2,7 @@ pub mod animation;
 pub mod camera;
 pub mod lights;
 pub mod objects;
+pub mod streaming;
 pub mod particles;
 pub mod subsurface;
 pub mod terrain;
@@ -494,8 +495,10 @@ pub struct GltfScene {
     builds: Option<Receiver<BuiltMesh>>,
     /// Meshes the `gltf_build` thread has yet to build, in the order it takes them.
     build_queue: Arc<Mutex<VecDeque<usize>>>,
-    /// The cell `set_focus` last sorted the remaining nodes around.
-    focus: Option<Cell>,
+    /// The cell `set_focus` last sorted the remaining nodes around, and the eye it was given then.
+    focus: Option<(Cell, DVec3)>,
+    /// Each mesh node's bounds and priority, by node index.
+    streaming: HashMap<usize, streaming::NodeStreaming>,
     /// Most bytes of geometry and textures the loaded nodes may hold (`with_budget`).
     budget: Option<u64>,
     /// What the loaded nodes hold, each counted once however many nodes share it: its bytes and
@@ -557,13 +560,6 @@ fn resources(mesh: usize, primitives: &[(Mesh, Option<usize>)]) -> HashMap<Resou
     out
 }
 
-/// Chebyshev distance in streaming cells between `focus` and a node at `world` under `root`.
-fn cell_distance(root: DMat4, focus: Option<Cell>, world: DMat4) -> i32 {
-    let Some(focus) = focus else { return 0 };
-    let (x, z) = cell_of((root * world).cols[3].xyz());
-    (x - focus.0).abs().max((z - focus.1).abs())
-}
-
 /// The meshes of `pending`'s nodes, each once, in the nodes' order.
 fn mesh_order(document: &gltf::Document, pending: &[(usize, DMat4)]) -> Vec<usize> {
     let nodes: Vec<_> = document.nodes().collect();
@@ -602,6 +598,7 @@ impl GltfScene {
             builds: Some(spawn_builder(&asset, Arc::clone(&build_queue))),
             build_queue,
             focus: None,
+            streaming: asset.document.nodes().filter_map(|n| Some((n.index(), streaming::NodeStreaming::read(&n)?))).collect(),
             budget: None,
             resident: HashMap::new(),
             resident_bytes: 0,
@@ -650,20 +647,30 @@ impl GltfScene {
         self
     }
 
+    /// Leaves out the nodes whose `blackbird_streaming` priority is below `lowest` (a quality
+    /// tier's optional levels, `streaming::Priority::lowest_kept`).
+    pub fn with_lowest_priority(mut self, lowest: streaming::Priority) -> Self {
+        let streaming = &self.streaming;
+        self.pending.retain(|(n, _)| streaming.get(n).is_none_or(|s| s.priority <= lowest));
+        *self.build_queue.lock().expect("gltf build queue poisoned") = mesh_order(&self.asset.document, &self.pending).into();
+        self
+    }
+
     /// Bytes of geometry and textures the loaded nodes hold (see `with_budget`).
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
     }
 
-    /// Loads the nodes still to come nearest `eye` first, by streaming cell (`origin::CELL_SIZE`;
-    /// ties keep their glTF order), and has their meshes built in that order. Cheap unless `eye`
-    /// entered another cell.
+    /// Loads only the nodes whose streaming extents hold `eye` (`streaming`), best score first
+    /// (nearest, required content ahead; ties keep their glTF order), and has their meshes built in
+    /// that order. Cheap unless `eye` entered another streaming cell (`origin::CELL_SIZE`), the
+    /// only time it is looked at again.
     pub fn set_focus(&mut self, eye: DVec3) {
         let cell = cell_of(eye);
-        if self.focus == Some(cell) || self.is_complete() {
+        if self.focus.is_some_and(|(c, _)| c == cell) || self.is_complete() {
             return;
         }
-        self.focus = Some(cell);
+        self.focus = Some((cell, eye));
         self.full = false;
         self.sort_pending();
         let order = mesh_order(&self.asset.document, &self.pending[self.next_node..]);
@@ -748,9 +755,14 @@ impl GltfScene {
                 self.next_node += 1;
                 continue;
             };
+            // Sorted, so every node after one out of reach is out of reach too.
+            let Some(score) = self.score(node_index, transform) else {
+                self.full = true;
+                break;
+            };
             let Some(primitives) = self.built_meshes.get(&mesh.index()) else { break };
             let needs = resources(mesh.index(), primitives);
-            if !self.make_room(world, &needs, cell_distance(self.root, self.focus, transform)) {
+            if !self.make_room(world, &needs, score) {
                 self.full = true;
                 break;
             }
@@ -798,10 +810,20 @@ impl GltfScene {
         !self.is_complete()
     }
 
-    /// Sorts the nodes still to come by their distance to the focus, keeping ties in order.
+    /// `streaming::NodeStreaming::score` of `node` placed at `world` under the root, from the
+    /// focus; 0 for every node before `set_focus`.
+    fn score(&self, node: usize, world: DMat4) -> Option<f64> {
+        match (self.focus, self.streaming.get(&node)) {
+            (Some((_, eye)), Some(streaming)) => streaming.score(self.root * world, eye),
+            _ => Some(0.0),
+        }
+    }
+
+    /// Sorts the nodes still to come by score, those out of reach last, keeping ties in order.
     fn sort_pending(&mut self) {
-        let (root, focus) = (self.root, self.focus);
-        self.pending[self.next_node..].sort_by_cached_key(|&(_, world)| cell_distance(root, focus, world));
+        let mut pending = std::mem::take(&mut self.pending);
+        pending[self.next_node..].sort_by_cached_key(|&(n, world)| self.score(n, world).map_or(i64::MAX, |s| (s * 1000.0) as i64));
+        self.pending = pending;
     }
 
     /// Bytes of `needs` no loaded node holds yet.
@@ -809,46 +831,42 @@ impl GltfScene {
         needs.iter().filter(|(r, _)| !self.resident.contains_key(r)).map(|(_, &b)| b).sum()
     }
 
-    /// Unloads the cells farther than `distance` from the focus, farthest first, until `needs`
-    /// fits in the budget, and puts their nodes back to load. False if it still doesn't fit.
-    fn make_room(&mut self, world: &mut World, needs: &HashMap<Resource, u64>, distance: i32) -> bool {
+    /// Unloads the loaded nodes scoring worse than `score` (out of reach first, then the worst),
+    /// until `needs` fits in the budget, and puts them back to load. Equal scores never evict each
+    /// other, so loading doesn't thrash. False if it still doesn't fit.
+    fn make_room(&mut self, world: &mut World, needs: &HashMap<Resource, u64>, score: f64) -> bool {
         let Some(budget) = self.budget else { return true };
         if self.resident_bytes + self.missing(needs) <= budget {
             return true;
         }
         let pinned = self.pinned_nodes();
-        let mut cells: HashMap<Cell, (i32, Vec<usize>)> = HashMap::new();
-        for &(node, transform) in &self.pending[..self.next_node] {
-            let d = cell_distance(self.root, self.focus, transform);
-            if d > distance && !pinned.contains(&node) {
-                let cell = cell_of((self.root * transform).cols[3].xyz());
-                cells.entry(cell).or_insert((d, Vec::new())).1.push(node);
-            }
-        }
-        let mut cells: Vec<_> = cells.into_values().collect();
-        cells.sort_by_key(|&(d, _)| std::cmp::Reverse(d));
+        let mut victims: Vec<(f64, usize)> = self.pending[..self.next_node]
+            .iter()
+            .filter(|(node, _)| !pinned.contains(node))
+            .map(|&(node, transform)| (self.score(node, transform).unwrap_or(f64::INFINITY), node))
+            .filter(|&(s, _)| s > score)
+            .collect();
+        victims.sort_by(|a, b| b.0.total_cmp(&a.0));
 
         let nodes: Vec<_> = self.asset.document.nodes().collect();
         let mut evicted = HashSet::new();
         let mut removed = HashSet::new();
-        for (_, cell_nodes) in cells {
+        for (_, node) in victims {
             if self.resident_bytes + self.missing(needs) <= budget {
                 break;
             }
-            for node in cell_nodes {
-                evicted.insert(node);
-                for key in self.node_entities.remove(&node).into_iter().flatten() {
-                    world.remove_entity(key);
-                    removed.insert(key);
-                }
-                let Some(mesh) = nodes[node].mesh().map(|m| m.index()) else { continue };
-                for resource in resources(mesh, &self.built_meshes[&mesh]).into_keys() {
-                    let Some((bytes, users)) = self.resident.get_mut(&resource) else { continue };
-                    *users -= 1;
-                    if *users == 0 {
-                        self.resident_bytes -= *bytes;
-                        self.resident.remove(&resource);
-                    }
+            evicted.insert(node);
+            for key in self.node_entities.remove(&node).into_iter().flatten() {
+                world.remove_entity(key);
+                removed.insert(key);
+            }
+            let Some(mesh) = nodes[node].mesh().map(|m| m.index()) else { continue };
+            for resource in resources(mesh, &self.built_meshes[&mesh]).into_keys() {
+                let Some((bytes, users)) = self.resident.get_mut(&resource) else { continue };
+                *users -= 1;
+                if *users == 0 {
+                    self.resident_bytes -= *bytes;
+                    self.resident.remove(&resource);
                 }
             }
         }
@@ -984,6 +1002,42 @@ mod tests {
 
         scene.set_focus(DVec3::new(-10.0, 0.0, 0.0));
         assert_eq!(load_until_settled(&mut scene, &mut world), (vec![0, 1], 2, 2 * mesh_bytes));
+    }
+
+    #[test]
+    fn loads_only_kept_priorities_within_reach() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2] }],
+            "nodes": [
+                { "mesh": 0 },
+                { "mesh": 0, "extras": { "blackbird_streaming": { "priority": "low" } } },
+                { "mesh": 0, "translation": [300, 0, 0], "extras": { "blackbird_streaming": { "priority": "high", "distance": 10 } } }
+            ]
+        }"#;
+        let (document, buffers, images) = ::gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mut scene = GltfScene::new(Arc::new(GLTFAsset { document, buffers, images, terrain: None }))
+            .with_lowest_priority(streaming::Priority::lowest_kept(2));
+        let mut world = World::default();
+        let mut load_until_settled = |scene: &mut GltfScene| {
+            for _ in 0..10_000 {
+                scene.load_batch(&mut world, 10);
+                std::thread::yield_now();
+            }
+            let mut nodes: Vec<usize> = scene.node_entities().keys().copied().collect();
+            nodes.sort();
+            nodes
+        };
+        scene.set_focus(DVec3::new(0.5, 0.0, 0.0));
+        assert_eq!(load_until_settled(&mut scene), [0]);
+        scene.set_focus(DVec3::new(305.0, 0.0, 0.0));
+        assert_eq!(load_until_settled(&mut scene), [0, 2]);
+        assert!(scene.is_complete());
     }
 
     #[test]
