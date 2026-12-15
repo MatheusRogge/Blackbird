@@ -570,6 +570,10 @@ pub struct GltfScene {
     far_hlods: HashSet<usize>,
     /// Loaded nodes held out of the world while their cell's HLOD stands in for them.
     staged: HashSet<usize>,
+    /// Mesh entities crossfading (with HLODs): whether each fades in, and how far along it is (0–1).
+    fades: Vec<(EntityKey, bool, f32)>,
+    /// Seconds `set_cell` has seen pass since `load_batch` last moved `fades` on.
+    fade_elapsed: f32,
     /// Most bytes of geometry and textures the loaded nodes may hold (`with_budget`).
     budget: Option<u64>,
     /// What the loaded nodes hold, each counted once however many nodes share it: its bytes and
@@ -599,6 +603,9 @@ pub struct GltfScene {
     /// Every node's world matrix in the glTF's rest pose, to place skins while loading.
     rest_worlds: HashMap<usize, DMat4>,
 }
+
+/// Seconds a mesh takes to fade in or out (`fades`).
+const FADE_TIME: f32 = 0.5;
 
 type BuiltMesh = (usize, Vec<(Mesh, Option<usize>)>);
 
@@ -676,6 +683,8 @@ impl GltfScene {
             hlod_entities: HashMap::new(),
             far_hlods: HashSet::new(),
             staged: HashSet::new(),
+            fades: Vec::new(),
+            fade_elapsed: 0.0,
             budget: None,
             resident: HashMap::new(),
             resident_bytes: 0,
@@ -750,6 +759,7 @@ impl GltfScene {
         let first = self.cell.is_none();
         let cell = self.cell.get_or_insert_with(Default::default);
         cell.move_to(eye, forward, if first { 0.0 } else { delta });
+        self.fade_elapsed += delta;
         self.start_hlods();
         self.resort();
     }
@@ -890,6 +900,7 @@ impl GltfScene {
         if let Some(builds) = &self.builds {
             self.built_meshes.extend(builds.try_iter());
         }
+        self.advance_fades(world);
         let asset = Arc::clone(&self.asset);
         for _ in 0..count {
             if self.full {
@@ -961,7 +972,13 @@ impl GltfScene {
                     }
                 }
                 let skinned = entity.skin.is_some();
+                if self.use_hlods {
+                    entity.fade = 0.0;
+                }
                 let key = world.add_entity(entity);
+                if self.use_hlods {
+                    self.fades.push((key, true, 0.0));
+                }
                 if let Some(skin) = skin.filter(|_| skinned) {
                     self.skinned.push((key, skin));
                 }
@@ -978,13 +995,45 @@ impl GltfScene {
         let mut removed = HashSet::new();
         for node in nodes {
             for key in self.node_entities.remove(node).into_iter().flatten() {
-                world.remove_entity(key);
+                self.retire(world, key);
                 removed.insert(key);
             }
         }
         for keys in self.material_meshes.values_mut() {
             keys.retain(|k| !removed.contains(k));
         }
+    }
+
+    /// Removes mesh entity `key` from `world`: with HLODs, once it has faded out.
+    fn retire(&mut self, world: &mut World, key: EntityKey) {
+        if !self.use_hlods {
+            world.remove_entity(key);
+            return;
+        }
+        let t = match self.fades.iter().position(|f| f.0 == key) {
+            Some(i) => 1.0 - self.fades.swap_remove(i).2,
+            None => 0.0,
+        };
+        if let Some(mesh) = world.get_entity_mut::<Mesh>(key) {
+            mesh.fade = t - 1.0;
+        }
+        self.fades.push((key, false, t));
+    }
+
+    /// Moves `fades` on by the time `set_cell` has seen pass, removing what has faded out.
+    fn advance_fades(&mut self, world: &mut World) {
+        let step = std::mem::take(&mut self.fade_elapsed) / FADE_TIME;
+        self.fades.retain_mut(|(key, fading_in, t)| {
+            *t = (*t + step).min(1.0);
+            let done = *t >= 1.0;
+            if !*fading_in && done {
+                world.remove_entity(*key);
+                return false;
+            }
+            let Some(mesh) = world.get_entity_mut::<Mesh>(*key) else { return false };
+            mesh.fade = if *fading_in { *t } else { *t - 1.0 };
+            !done
+        });
     }
 
     /// Unloads the loaded `nodes` and puts them back to load.
@@ -1086,17 +1135,22 @@ impl GltfScene {
         self.staged.extend(hold);
         for &i in &draw {
             if !self.hlod_entities.contains_key(&i) {
-                let key = world.add_entity(self.hlods[i].mesh.clone());
+                let key = world.add_entity(Mesh { fade: 0.0, ..self.hlods[i].mesh.clone() });
                 self.hlod_entities.insert(i, key);
+                self.fades.push((key, true, 0.0));
             }
         }
+        let mut retired = Vec::new();
         self.hlod_entities.retain(|i, &mut key| {
             let keep = draw.contains(i);
             if !keep {
-                world.remove_entity(key);
+                retired.push(key);
             }
             keep
         });
+        for key in retired {
+            self.retire(world, key);
+        }
     }
 
     /// `node`'s score from the streaming cell; 0 before `set_cell`, `None` in a far cell.
@@ -1348,7 +1402,9 @@ mod tests {
         scene.set_cell(DVec3::new(0.5, 0.5, 0.0), DVec3::zero(), 0.0);
         assert_eq!(settle(&mut scene), (vec![0], 1, 2), "the near cell's node, an HLOD for the far one");
         scene.set_cell(DVec3::new(700.5, 0.5, 0.0), DVec3::zero(), 0.1);
-        assert_eq!(settle(&mut scene), (vec![1], 1, 2), "a teleport swaps them");
+        assert_eq!(settle(&mut scene), (vec![1], 1, 4), "a teleport crossfades them");
+        scene.set_cell(DVec3::new(700.5, 0.5, 0.0), DVec3::zero(), FADE_TIME);
+        assert_eq!(settle(&mut scene), (vec![1], 1, 2), "and the faded out leave");
         assert!(!scene.is_complete());
     }
 

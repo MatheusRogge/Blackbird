@@ -338,7 +338,10 @@ fn write_gbuffer(
     let hair = in.hair.x > 0.0;
     let coverage = saturate((albedo.a - in.material.x) / max(fwidth(albedo.a), 1e-4) + 0.5);
     let dithered = hair && in.material.x > 0.0;
-    if select(albedo.a < in.material.x, coverage <= interleaved_gradient_noise(in.clip_position.xy, camera.depth_params.z), dithered) {
+    let noise = interleaved_gradient_noise(in.clip_position.xy, camera.depth_params.z);
+    // `Mesh::fade`: fading in keeps the pixels below its share, fading out (negative) those above.
+    let faded = select(noise >= in.wet.w, noise < 1.0 + in.wet.w, in.wet.w < 0.0);
+    if faded || select(albedo.a < in.material.x, coverage <= noise, dithered) {
         discard;
     }
 

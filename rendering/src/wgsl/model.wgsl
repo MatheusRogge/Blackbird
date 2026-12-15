@@ -17,7 +17,7 @@ struct Model {
     prev_model: mat4x4<f32>,
     // x: offset from a vertex to its position last frame in the vertex buffer (skinned meshes), 0 for itself.
     motion: vec4<i32>,
-    // x: wetness, y: 1 for streaks, z: wind sway (rendering::mesh::MaterialFactors::wind), w: unused.
+    // x: wetness, y: 1 for streaks, z: wind sway (rendering::mesh::MaterialFactors::wind), w: Mesh::fade.
     wet: vec4<f32>,
     // Rain ripples: density (rings / m² / s), speed (m/s), radius (m), strength (0 = none).
     ripples: vec4<f32>,

@@ -191,6 +191,9 @@ pub struct Mesh {
     /// A terrain tile: `gbuffer` shades it with these splat-blended layers instead of the textures
     /// above (which other passes, and the GI's averaged material, still use).
     pub terrain: Option<Arc<TerrainMaterial>>,
+    /// Share of its pixels drawn, dithered (`gbuffer`): 1 draws all of them; a mesh fading in at
+    /// `t` draws the pixels one fading out at `-(1 - t)` leaves, so the two crossfade.
+    pub fade: f32,
 }
 
 /// `count` indices from `start` in `Mesh::lod_indices`, the mesh simplified so its surface strays
@@ -240,6 +243,7 @@ impl Default for Mesh {
             transform: DMat4::identity(),
             skin: None,
             terrain: None,
+            fade: 1.0,
         }
     }
 }
@@ -268,6 +272,7 @@ impl Mesh {
             transform: DMat4::identity(),
             skin: None,
             terrain: None,
+            fade: 1.0,
         }
     }
 
