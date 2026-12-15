@@ -17,6 +17,7 @@ use rendering::{
         lighting::LightingPass,
         particle_sim::ParticleSimPass,
         particles::ParticlesPass,
+        distant_lights::DistantLightsPass,
         bloom::BloomPass,
         dof::DofPass,
         motion_blur::MotionBlurPass,
@@ -311,9 +312,18 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, particles_pass);
-        graph.add_pass(device, ExposurePass::new(particles_id, exposure));
+        let (distant_lights_pass, distant_lights_id) = DistantLightsPass::new(
+            &mut graph,
+            particles_id,
+            gbuffer_outputs.depth_id,
+            camera_buffer_id,
+            Arc::clone(&exposure),
+            Arc::clone(&debug_flags),
+        );
+        graph.add_pass(device, distant_lights_pass);
+        graph.add_pass(device, ExposurePass::new(distant_lights_id, exposure));
 
-        let (taa_pass, taa_id) = TaaPass::new(&mut graph, particles_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
+        let (taa_pass, taa_id) = TaaPass::new(&mut graph, distant_lights_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);
 
         let (motion_blur_pass, motion_blur_id) = MotionBlurPass::new(

@@ -111,8 +111,10 @@ pub struct SpotShadow {
 /// What the shadow pass needs to render a slot. Shared from `light_upload` to `shadow`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ShadowCaster {
-    /// `kind << 16 | index` into that kind's light list (`SHADOW_KIND_*`), CPU-side identity.
+    /// `kind << 16 | index` into that kind's light list this frame (`SHADOW_KIND_*`).
     pub entry: u32,
+    /// The light's identity across frames.
+    pub id: u64,
     pub origin: ultraviolet::Vec3,
     /// Far plane of the faces: the light's range, rounded up to a power of two
     /// (`shadow_slots::shadow_range`).

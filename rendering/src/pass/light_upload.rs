@@ -21,6 +21,31 @@ use crate::{
     resource::{ResourceDescriptor, ResourceId},
 };
 
+/// Point and spot lights whose range ends farther than this (m) from the camera aren't uploaded.
+pub const LOD_LIGHT_DISTANCE: f32 = 1000.0;
+
+/// A light's identity across frames, from its entity.
+fn light_id(key: EntityKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The `max` lights nearest `eye` whose range comes within `LOD_LIGHT_DISTANCE`, nearest first.
+fn nearest<'w, L: engine_core::entity::Entity>(lights: Vec<engine_core::world::EntityHandle<'w, L>>, eye: ultraviolet::Vec3, max: usize, reach: impl Fn(&L) -> (ultraviolet::Vec3, f32)) -> Vec<(u64, &'w L)> {
+    let mut near: Vec<(f32, u64, &L)> = lights
+        .into_iter()
+        .filter_map(|h| {
+            let (position, range) = reach(h.entity);
+            let distance = (position - eye).mag();
+            (distance - range < LOD_LIGHT_DISTANCE).then(|| (distance, light_id(h.id), h.entity))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.into_iter().take(max).map(|(_, id, l)| (id, l)).collect()
+}
+
 /// Emissive meshes dimmer than this (in lumens, emitting from one side) don't become lights.
 const MIN_EMISSIVE_FLUX: f32 = 0.01;
 /// Seconds an emissive light takes to fade in or out as it enters or leaves the ranked set.
@@ -294,14 +319,15 @@ impl Pass for LightUploadPass {
             [v.x, v.y, v.z]
         };
 
-        let points = world.get_entities::<PointLight>();
-        let spots = world.get_entities::<SpotLight>();
-        let mut areas: Vec<AreaLight> = world
-            .get_entities::<AreaLight>()
+        let eye = crate::origin::vec3(camera.eye);
+        let points = nearest(world.get_entity_handles::<PointLight>(), eye, MAX_POINT_LIGHTS, |l| (l.position, l.radius));
+        let spots = nearest(world.get_entity_handles::<SpotLight>(), eye, MAX_SPOT_LIGHTS, |l| (l.position, l.radius));
+        let (mut area_ids, mut areas): (Vec<u64>, Vec<AreaLight>) = world
+            .get_entity_handles::<AreaLight>()
             .into_iter()
             .take(MAX_AREA_LIGHTS)
-            .map(|l| AreaLight { ..*l })
-            .collect();
+            .map(|h| (light_id(h.id), AreaLight { ..*h.entity }))
+            .unzip();
         let (emissive_lights, shadows, mask_lights, max_shadowed, max_emissive) = {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
             (flags.emissive_lights, flags.shadows, flags.shadow_mask_lights, flags.max_shadowed_lights, flags.max_emissive_lights)
@@ -315,14 +341,14 @@ impl Pass for LightUploadPass {
             if let Some(&fade) = self.emissive_fades.get(&key) {
                 light.intensity *= fade * fade * (3.0 - 2.0 * fade);
                 areas.push(light);
+                area_ids.push(light_id(key));
             }
         }
         *self.emissive_lights.write().expect("emissive lights poisoned") = self.emissive_fades.keys().copied().collect();
 
         let mut point_lights: Vec<GpuPointLight> = points
             .iter()
-            .take(MAX_POINT_LIGHTS)
-            .map(|l| GpuPointLight {
+            .map(|&(_, l)| GpuPointLight {
                 position_vs: to_vs(l.position),
                 radius: l.radius,
                 color: l.color.into(),
@@ -336,8 +362,7 @@ impl Pass for LightUploadPass {
 
         let mut spot_lights: Vec<GpuSpotLight> = spots
             .iter()
-            .take(MAX_SPOT_LIGHTS)
-            .map(|l| GpuSpotLight {
+            .map(|&(_, l)| GpuSpotLight {
                 position_vs: to_vs(l.position),
                 radius: l.radius,
                 direction_vs: dir_to_vs(l.direction),
@@ -367,11 +392,12 @@ impl Pass for LightUploadPass {
         let mut area_lights: Vec<GpuAreaLight> = areas.iter().enumerate().map(to_gpu).collect();
 
         // The lights most likely to matter on screen: flux over squared distance to the camera.
-        let candidate = |kind: u32, i: usize, position: ultraviolet::Vec3, origin, range: f32, flux: f32, half_size, spot, front| {
-            let distance = (position - crate::origin::vec3(camera.eye)).mag();
+        let candidate = |kind: u32, i: usize, id: u64, position: ultraviolet::Vec3, origin, range: f32, flux: f32, half_size, spot, front| {
+            let distance = (position - eye).mag();
             ShadowCandidate {
                 score: flux / (distance * distance + 1.0),
                 entry: kind << 16 | i as u32,
+                id,
                 origin,
                 range,
                 spot,
@@ -382,18 +408,17 @@ impl Pass for LightUploadPass {
         let four_pi = 4.0 * std::f32::consts::PI;
         let mut candidates: Vec<ShadowCandidate> = points
             .iter()
-            .take(MAX_POINT_LIGHTS)
             .enumerate()
-            .map(|(i, l)| {
-                candidate(SHADOW_KIND_POINT, i, l.position, l.position, l.radius, four_pi * l.intensity, l.source_radius, None, None)
+            .map(|(i, &(id, l))| {
+                candidate(SHADOW_KIND_POINT, i, id, l.position, l.position, l.radius, four_pi * l.intensity, l.source_radius, None, None)
             })
-            .chain(spots.iter().take(MAX_SPOT_LIGHTS).enumerate().map(|(i, l)| {
+            .chain(spots.iter().enumerate().map(|(i, &(id, l))| {
                 let spot = (l.outer_angle <= MAX_SPOT_SHADOW_ANGLE).then(|| SpotShadow {
                     direction: l.direction.normalized(),
                     tan_half_fov: (l.outer_angle + SPOT_SHADOW_MARGIN).tan(),
                 });
                 let flux = four_pi * l.intensity;
-                candidate(SHADOW_KIND_SPOT, i, l.position, l.position, l.radius, flux, l.source_radius, spot, None)
+                candidate(SHADOW_KIND_SPOT, i, id, l.position, l.position, l.radius, flux, l.source_radius, spot, None)
             }))
             .chain(areas.iter().enumerate().map(|(i, l)| {
                 let sides = if l.two_sided { 2.0 } else { 1.0 };
@@ -404,7 +429,7 @@ impl Pass for LightUploadPass {
                 let front = (!l.two_sided).then(|| l.right.cross(l.up).normalized());
                 let origin = l.position + front.unwrap_or_default() * AREA_SHADOW_OFFSET;
                 let half_size = l.right.mag().max(l.up.mag());
-                candidate(SHADOW_KIND_AREA, i, l.position, origin, range, flux, half_size, None, front)
+                candidate(SHADOW_KIND_AREA, i, area_ids[i], l.position, origin, range, flux, half_size, None, front)
             }))
             .filter(|c| c.score > 0.0)
             .collect();
@@ -478,6 +503,19 @@ impl Pass for LightUploadPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_nearest_lights_within_reach_are_uploaded() {
+        let mut world = World::default();
+        let light = |x: f32, radius: f32| PointLight { position: ultraviolet::Vec3::new(x, 0.0, 0.0), color: ultraviolet::Vec3::one(), intensity: 1.0, radius, source_radius: 0.0 };
+        for (x, radius) in [(900.0, 10.0), (5.0, 10.0), (1200.0, 300.0), (1500.0, 10.0), (50.0, 10.0)] {
+            world.add_entity(light(x, radius));
+        }
+        let picked = |max| nearest(world.get_entity_handles::<PointLight>(), ultraviolet::Vec3::zero(), max, |l: &PointLight| (l.position, l.radius));
+        let xs: Vec<f32> = picked(8).iter().map(|(_, l)| l.position.x).collect();
+        assert_eq!(xs, [5.0, 50.0, 900.0, 1200.0], "nearest first; one whose range reaches back within 1 km stays");
+        assert_eq!(picked(2).len(), 2);
+    }
 
     #[test]
     fn emissive_lights_swap_through_a_fade() {

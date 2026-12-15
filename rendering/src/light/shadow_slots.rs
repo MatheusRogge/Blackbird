@@ -10,6 +10,8 @@ pub struct ShadowCandidate {
     /// Higher is more important; candidates come sorted by it, highest first.
     pub score: f32,
     pub entry: u32,
+    /// The light's identity across frames, which keeps its slot.
+    pub id: u64,
     pub origin: Vec3,
     pub range: f32,
     pub spot: Option<SpotShadow>,
@@ -42,6 +44,7 @@ impl ShadowSlots {
         let selected = &candidates[..candidates.len().min(MAX_SHADOWED_LIGHTS)];
         let caster = |c: &ShadowCandidate, rank: usize, current: Option<&ShadowCaster>| ShadowCaster {
             entry: c.entry,
+            id: c.id,
             origin: c.origin,
             range: shadow_range(c.range, current.map(|s| s.range)),
             spot: c.spot,
@@ -53,7 +56,7 @@ impl ShadowSlots {
         let mut placed = [false; MAX_SHADOWED_LIGHTS];
         for slot in &mut self.slots {
             let Some(current) = *slot else { continue };
-            match selected.iter().position(|c| c.entry == current.entry && c.spot.is_some() == current.spot.is_some()) {
+            match selected.iter().position(|c| c.id == current.id && c.spot.is_some() == current.spot.is_some()) {
                 Some(r) => {
                     *slot = Some(caster(&selected[r], r, Some(&current)));
                     placed[r] = true;
@@ -74,7 +77,7 @@ mod tests {
     use super::*;
 
     fn candidate(entry: u32, score: f32, range: f32) -> ShadowCandidate {
-        ShadowCandidate { score, entry, origin: Vec3::zero(), range, spot: None, half_size: 0.0, front: None }
+        ShadowCandidate { score, entry, id: u64::from(entry), origin: Vec3::zero(), range, spot: None, half_size: 0.0, front: None }
     }
 
     #[test]
@@ -90,6 +93,16 @@ mod tests {
             }
         }
         assert_eq!(second[0].map(|c| c.rank), Some(1));
+    }
+
+    #[test]
+    fn a_light_keeps_its_slot_by_identity_when_its_index_moves() {
+        let mut slots = ShadowSlots::default();
+        let first = slots.update(&[ShadowCandidate { id: 7, ..candidate(0, 3.0, 5.0) }, ShadowCandidate { id: 9, ..candidate(1, 2.0, 5.0) }]);
+        let second = slots.update(&[ShadowCandidate { id: 9, ..candidate(0, 3.0, 5.0) }, ShadowCandidate { id: 7, ..candidate(1, 2.0, 5.0) }]);
+        let slot_of = |result: &[Option<ShadowCaster>; MAX_SHADOWED_LIGHTS], id| result.iter().position(|c| c.is_some_and(|c| c.id == id));
+        assert_eq!(slot_of(&first, 7), slot_of(&second, 7));
+        assert_eq!(second[slot_of(&second, 7).unwrap()].unwrap().entry, 1, "the slot follows the light to its new index");
     }
 
     #[test]
