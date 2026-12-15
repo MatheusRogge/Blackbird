@@ -345,6 +345,7 @@ impl Plugin for Game {
             if let Some((eye, forward)) = cell {
                 scene.set_cell(eye, forward, delta);
             }
+            scene.set_view_height(engine.view_height());
             scene.load_batch(&mut engine.world(), 10);
             if !self.camera_ready {
                 self.ensure_camera(engine);

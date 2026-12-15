@@ -22,8 +22,9 @@ const SWITCH: [f64; 3] = [300.0, 1000.0, 3000.0];
 /// Merged meshes under this many triangles are kept whole.
 const MIN_TRIANGLES: usize = 64;
 
-/// Metres of distance per metre of error at which the error is about a pixel.
-const SWITCH_PER_ERROR: f64 = 1000.0;
+/// Metres of distance per metre of error at which the error is about a pixel at 1080p and 60°,
+/// what the levels are simplified for.
+pub(crate) const SWITCH_PER_ERROR: f64 = 1000.0;
 
 pub(crate) struct Hlod {
     pub(crate) level: usize,
@@ -37,11 +38,12 @@ pub(crate) struct Hlod {
 }
 
 impl Hlod {
-    /// Whether the camera at `eye` is far enough to draw this instead of its children, with 10 %
-    /// hysteresis once drawn.
-    pub(crate) fn is_far(&self, eye: DVec3, drawn: bool) -> bool {
+    /// Whether the camera at `eye` is far enough to draw this instead of its children: past its
+    /// level's switch and where its error is under a pixel, the view's `pixels_per_radian` (its
+    /// height over 2 tan(fov / 2)), with 10 % hysteresis once drawn.
+    pub(crate) fn is_far(&self, eye: DVec3, drawn: bool, pixels_per_radian: f64) -> bool {
         let gap = (eye.clamped(self.min, self.max) - eye).mag();
-        let switch = (self.error * SWITCH_PER_ERROR).max(SWITCH[self.level]);
+        let switch = (self.error * pixels_per_radian).max(SWITCH[self.level]);
         gap > if drawn { switch * 0.9 } else { switch }
     }
 }
@@ -217,9 +219,13 @@ mod tests {
     fn far_hlods_draw_and_hold_near_their_line() {
         let hlod = Hlod { level: 0, mesh: Mesh::default(), error: 0.5, min: DVec3::zero(), max: DVec3::one(), children: Vec::new() };
         let at = |x: f64| DVec3::new(1.0 + x, 0.5, 0.5);
-        assert!(!hlod.is_far(at(400.0), false));
-        assert!(hlod.is_far(at(600.0), false));
-        assert!(hlod.is_far(at(480.0), true));
-        assert!(!hlod.is_far(at(440.0), true));
+        assert!(!hlod.is_far(at(400.0), false, SWITCH_PER_ERROR));
+        assert!(hlod.is_far(at(600.0), false, SWITCH_PER_ERROR));
+        assert!(hlod.is_far(at(480.0), true, SWITCH_PER_ERROR));
+        assert!(!hlod.is_far(at(440.0), true, SWITCH_PER_ERROR));
+        // At 4K the error shows twice as far; the level's switch stays the nearest.
+        assert!(!hlod.is_far(at(900.0), false, 2.0 * SWITCH_PER_ERROR));
+        assert!(hlod.is_far(at(1100.0), false, 2.0 * SWITCH_PER_ERROR));
+        assert!(hlod.is_far(at(310.0), false, 100.0));
     }
 }

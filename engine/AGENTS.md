@@ -29,6 +29,7 @@ engine.ui_wants_pointer() / ui_wants_keyboard() -> bool
 engine.assets() / assets_mut()              // feature "assets"; executor + resolvers already set up
 engine.executor() -> Arc<dyn Executor>      // shared background executor
 engine.frame_stats() -> rendering::FrameStats // feature "window"; CPU+GPU timings per pass
+engine.view_height() -> u32                   // feature "window"; pixels tall the last frame rendered to (FrameStats::view_height), 0 before the first
 ```
 `register_asset_resolvers(&mut AssetManager)` registers every resolver the enabled features provide. `Engine::new` calls it, and `build_tool` calls it so that a build's dependency walk matches what the game can load. Register new built-in resolvers there, not in a plugin.
 

@@ -145,4 +145,10 @@ impl Engine {
     pub fn frame_stats(&self) -> rendering::FrameStats {
         self.frame_stats.read().expect("frame_stats RwLock poisoned").clone()
     }
+
+    /// Pixels tall the last frame rendered to; 0 before the first.
+    #[cfg(feature = "window")]
+    pub fn view_height(&self) -> u32 {
+        self.frame_stats.read().expect("frame_stats RwLock poisoned").view_height
+    }
 }

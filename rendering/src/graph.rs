@@ -716,7 +716,7 @@ impl RenderGraph {
         self.gpu_resolved = self.gpu_profiler.as_mut().is_some_and(|gpu| gpu.resolve(&mut encoder, names));
 
         self.profiler.end_frame();
-        self.profiler.set_arena_stats(self.ctx.arena_stats());
+        self.profiler.set_arena_stats(self.ctx.arena_stats(), self.surface_size.1);
         encoder.finish()
     }
 

@@ -574,6 +574,8 @@ pub struct GltfScene {
     fades: Vec<(EntityKey, bool, f32)>,
     /// Seconds `set_cell` has seen pass since `load_batch` last moved `fades` on.
     fade_elapsed: f32,
+    /// Pixels tall the view renders to (`set_view_height`); 0 for unknown.
+    view_height: u32,
     /// Most bytes of geometry and textures the loaded nodes may hold (`with_budget`).
     budget: Option<u64>,
     /// What the loaded nodes hold, each counted once however many nodes share it: its bytes and
@@ -685,6 +687,7 @@ impl GltfScene {
             staged: HashSet::new(),
             fades: Vec::new(),
             fade_elapsed: 0.0,
+            view_height: 0,
             budget: None,
             resident: HashMap::new(),
             resident_bytes: 0,
@@ -762,6 +765,12 @@ impl GltfScene {
         self.fade_elapsed += delta;
         self.start_hlods();
         self.resort();
+    }
+
+    /// The view's height in pixels: HLODs switch where their error projects under a pixel at it
+    /// and the active camera's field of view.
+    pub fn set_view_height(&mut self, pixels: u32) {
+        self.view_height = pixels;
     }
 
     /// Starts the `gltf_hlod` thread once, if `with_hlods`. Animated nodes stay out of HLODs.
@@ -1078,6 +1087,10 @@ impl GltfScene {
             self.sorted_for = None;
         }
         let Some(eye) = self.cell.as_ref().map(|c| c.eye).filter(|_| !self.hlods.is_empty()) else { return };
+        let pixels_per_radian = match (self.view_height, rendering::camera::active(world)) {
+            (height @ 1.., Some(camera)) => f64::from(height) / (2.0 * f64::from(camera.fovy * 0.5).tan()),
+            _ => hlod::SWITCH_PER_ERROR,
+        };
         let mut is_child = vec![false; self.hlods.len()];
         for h in self.hlods.iter().filter(|h| h.level > 0) {
             for &c in &h.children {
@@ -1088,7 +1101,7 @@ impl GltfScene {
         let mut stack: Vec<usize> = (0..self.hlods.len()).filter(|&i| !is_child[i]).collect();
         while let Some(i) = stack.pop() {
             let h = &self.hlods[i];
-            if h.is_far(eye, self.hlod_entities.contains_key(&i)) {
+            if h.is_far(eye, self.hlod_entities.contains_key(&i), pixels_per_radian) {
                 draw.insert(i);
                 let mut under = vec![i];
                 while let Some(j) = under.pop() {

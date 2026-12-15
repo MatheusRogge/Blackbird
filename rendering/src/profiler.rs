@@ -55,6 +55,8 @@ pub struct FrameStats {
     pub cpu_ms: f32,
     pub passes: Vec<PassStats>,
     pub memory: ArenaStats,
+    /// Pixels tall the graph renders to, which mesh LODs are picked for.
+    pub view_height: u32,
 }
 
 impl fmt::Display for FrameStats {
@@ -190,11 +192,13 @@ impl FrameProfiler {
             cpu_ms: rolling_avg(&self.cpu_times),
             passes,
             memory: ArenaStats::default(),
+            view_height: 0,
         };
     }
 
-    pub fn set_arena_stats(&mut self, memory: ArenaStats) {
+    pub fn set_arena_stats(&mut self, memory: ArenaStats, view_height: u32) {
         self.last_stats.memory = memory;
+        self.last_stats.view_height = view_height;
     }
 
     /// GPU times from a read-back frame, kept until newer ones arrive: the stats are rebuilt every
