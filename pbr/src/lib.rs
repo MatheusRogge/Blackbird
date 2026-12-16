@@ -9,6 +9,7 @@ use rendering::{
         shadow_pages::ShadowPagesPass,
         bvh_upload::BvhUploadPass,
         camera::CameraPass,
+        clouds::CloudsPass,
         cluster_assignment::ClusterAssignmentPass,
         debug_overlay::DebugOverlayPass,
         fullscreen::{FullscreenInput, FullscreenPass},
@@ -195,6 +196,15 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         );
         graph.add_pass(device, fog_volume_pass);
 
+        let (clouds_pass, clouds_id) = CloudsPass::new(
+            &mut graph,
+            camera_buffer_id,
+            cluster_outputs.cluster_params_id,
+            light_buffers.sky_view_id,
+            ShaderAsset::from_raw(include_str!("../shaders/clouds.wgsl")),
+        );
+        graph.add_pass(device, clouds_pass);
+
         let prev_frame = FrameHistory::default();
         let prev_glass_frame = FrameHistory::default();
         let (ssr_pass, ssr_id, ssr_ray_length_id) = SsrPass::new(
@@ -256,6 +266,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Color(ssr_id),
                 FullscreenInput::Volume(light_buffers.aerial_perspective_id),
                 FullscreenInput::Volume(fog_volume_id),
+                FullscreenInput::Color(clouds_id),
             ],
             vec![lighting_outputs.debug_flags_id, camera_buffer_id, cluster_outputs.cluster_params_id],
             wgpu::TextureFormat::Rgba16Float,

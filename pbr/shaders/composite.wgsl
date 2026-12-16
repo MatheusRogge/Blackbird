@@ -5,8 +5,8 @@
 #import sky
 
 // Adds reflections to the lit image: SSR where it hit, blurred by roughness, else the probe
-// fallback; then the air between the camera and each surface (aerial perspective), and the
-// scene's height fog over it all, sky included (rendering::pass::fog_volume).
+// fallback; then the clouds over the sky, the air between the camera and each surface (aerial
+// perspective), and the scene's height fog over it all, sky included (rendering::pass::fog_volume).
 
 @group(0) @binding(0) var t_lit:               texture_2d<f32>;
 // rgb: reflection weight (0 = nothing to reflect), a: roughness. Written by lighting.wgsl.
@@ -24,12 +24,14 @@
 @group(0) @binding(6) var t_aerial:            texture_3d<f32>;
 // The lit height fog (rendering::pass::fog_volume): rgb in-scattered radiance, a transmittance.
 @group(0) @binding(7) var t_fog:               texture_3d<f32>;
+// The clouds (rendering::pass::clouds): rgb exposed radiance, a transmittance.
+@group(0) @binding(8) var t_clouds:            texture_2d<f32>;
 
-@group(0) @binding(8) var<uniform> debug: DebugFlags;
-@group(0) @binding(9) var<uniform> camera: CameraUniform;
+@group(0) @binding(9) var<uniform> debug: DebugFlags;
+@group(0) @binding(10) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(10) var<uniform> cp: ClusterParams;
-@group(0) @binding(11) var s_linear:           sampler;
+@group(0) @binding(11) var<uniform> cp: ClusterParams;
+@group(0) @binding(12) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -84,8 +86,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let depth = load_depth(px);
     let far = camera.inv_view_proj * vec4f(ndc, select(depth, 1e-7, depth <= 0.0), 1.0);
     let to_point = far.xyz / far.w - camera.inv_view[3].xyz;
-    // The sky's own radiance already holds its air.
-    if depth > 0.0 {
+    // The sky's own radiance already holds its air; clouds lie over it.
+    if depth <= 0.0 {
+        let clouds = textureLoad(t_clouds, px, 0);
+        color = vec4f(color.rgb * clouds.a + clouds.rgb, color.a);
+    } else {
         let coord = aerial_coord(in.pos.xy / dims, length(to_point));
         let air = textureSampleLevel(t_aerial, s_linear, coord.xyz, 0.0);
         color = vec4f(color.rgb * mix(1.0, air.a, coord.w) + air.rgb * coord.w * cp.exposure, color.a);
