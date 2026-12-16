@@ -4,15 +4,15 @@ use std::sync::Arc;
 use engine::assets::AssetLoadHandle;
 use engine::gltf::camera::PhysicalCamera;
 use engine::gltf::objects::{self, ObjectKind, PLAYER_EYE_HEIGHT, SceneObject};
+use engine::gltf::interactions::{self, Interaction};
 use engine::gltf::{GLTFAsset, GltfScene, lights};
 use engine::player_controller::PlayerController;
 use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
 use engine::camera_controller::CameraController;
 use engine::{Engine, EntityKey};
-use engine::rendering::origin::{dmat4, dvec3};
+use engine::rendering::origin::{dmat4, dvec3, vec3};
 use ultraviolet::{DVec3, Mat4, Vec3};
-#[cfg(feature = "dev")]
 use engine::{InputEvent, Key};
 use project::Project;
 
@@ -21,6 +21,8 @@ use crate::dev_tools::{FreeCamera, SharedDevState};
 
 /// Vertical field of view of the player-start camera.
 const PLAYER_FOV_Y_DEG: f32 = 60.0;
+/// The E key (set-1 scancode, as `PlayerController` reads WASD) uses what the player aims at.
+const INTERACT_SCANCODE: u32 = 18;
 
 /// A model placed by one of the scene's objects: loading, then streaming in under `root`.
 struct PlacedModel {
@@ -68,6 +70,7 @@ pub struct Game {
     scene: Option<GltfScene>,
     models: Vec<PlacedModel>,
     player_start: Option<SceneObject>,
+    interactions: Vec<Interaction>,
     walker: Option<Walker>,
     camera_ready: bool,
     #[cfg(feature = "dev")]
@@ -85,6 +88,7 @@ impl Game {
             scene: None,
             models: Vec::new(),
             player_start: None,
+            interactions: Vec::new(),
             walker: None,
             camera_ready: false,
             #[cfg(feature = "dev")]
@@ -111,6 +115,10 @@ impl Game {
                 match objects::read_objects(&asset.document) {
                     Ok(scene_objects) => self.spawn_objects(engine, scene_objects),
                     Err(e) => log::error!("{}: invalid objects: {e}", self.scene_path),
+                }
+                match interactions::read_interactions(&asset.document) {
+                    Ok(list) => self.interactions = list,
+                    Err(e) => log::error!("{}: invalid interactions: {e}", self.scene_path),
                 }
                 let quality = &self.project.quality;
                 let preset = quality.presets.get(quality.tier);
@@ -264,6 +272,24 @@ impl Game {
         self.camera_ready = true;
     }
 
+    /// On E, plays the clip of the interaction the active camera aims at.
+    fn interact(&mut self, engine: &mut Engine, events: &[InputEvent]) {
+        let pressed = events.iter().any(|e| matches!(e, InputEvent::KeyPressed { key: Key::Scancode(INTERACT_SCANCODE), .. }));
+        let Some(scene) = self.scene.as_mut().filter(|_| pressed) else { return };
+        let view = {
+            let world = engine.world();
+            engine::rendering::camera::active_key(&world)
+                .and_then(|key| world.get_entity::<Camera>(key))
+                .map(|c| (vec3(c.eye), vec3((c.target - c.eye).normalized())))
+        };
+        let Some((eye, forward)) = view else { return };
+        if let Some(aimed) = interactions::aimed(&self.interactions, eye, forward)
+            && !interactions::trigger(scene.clips_mut(), aimed)
+        {
+            log::warn!("{}: interaction {:?} names no clip {:?}", self.scene_path, aimed.name, aimed.clip);
+        }
+    }
+
     #[cfg(feature = "dev")]
     fn set_status(&self) {
         let status = match (&self.pending, &self.scene) {
@@ -294,6 +320,9 @@ impl Game {
             }
             dev.free_camera
         };
+        if keyboard_free {
+            self.interact(engine, &events);
+        }
 
         match (free_camera_wanted, self.free_camera.is_some()) {
             (true, false) => {
@@ -320,7 +349,12 @@ impl Game {
 
     #[cfg(not(feature = "dev"))]
     fn handle_input(&mut self, engine: &mut Engine, delta: f32) {
+        let events: Vec<InputEvent> = std::iter::from_fn(|| engine.input().pop()).collect();
+        self.interact(engine, &events);
         if let Some(walker) = &mut self.walker {
+            for event in events {
+                engine.input().push(event);
+            }
             walker.tick(engine, delta);
         }
         while engine.input().pop().is_some() {}
@@ -356,6 +390,9 @@ impl Plugin for Game {
             let mut world = engine.world();
             for scene in self.scene.iter_mut().chain(self.models.iter_mut().filter_map(|m| m.scene.as_mut())) {
                 scene.animate(&mut world, delta);
+            }
+            if let Some(scene) = &mut self.scene {
+                interactions::settle(scene.clips_mut(), &self.interactions);
             }
         }
 

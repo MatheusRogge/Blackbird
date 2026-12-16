@@ -10,6 +10,7 @@ pub mod weather;
 pub mod hair;
 mod hlod;
 mod lod;
+pub mod interactions;
 pub mod wet;
 
 use assets::{Asset, AssetError, AssetResolver, LoadContext};
