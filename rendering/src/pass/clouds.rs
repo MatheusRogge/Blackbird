@@ -63,7 +63,6 @@ pub struct CloudsPass {
     gpu: Option<Gpu>,
     /// This frame's and last frame's targets, swapped every frame, and their size.
     targets: Option<((u32, u32), [Target; 2])>,
-    current: usize,
     /// How far (m) the wind has carried the clouds, wrapped to the weather map.
     wind: [f64; 2],
 }
@@ -83,7 +82,6 @@ impl CloudsPass {
             shader,
             gpu: None,
             targets: None,
-            current: 0,
             wind: [0.0; 2],
         };
         (pass, output_id)
@@ -240,13 +238,13 @@ impl Pass for CloudsPass {
             self.targets = Some((size, Self::create_targets(device, size)));
         }
         let gpu = self.gpu.as_ref().expect("clouds gpu");
-        let Some((_, targets)) = &self.targets else { return };
+        let Some((_, targets)) = &mut self.targets else { return };
 
         let delta = f64::from(crate::camera::active(world).map_or(0.0, |c| c.frame_time));
         self.wind = std::array::from_fn(|i| (self.wind[i] + WIND[i] * delta).rem_euclid(WEATHER_METRES));
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&cloud_params(world, self.wind, fresh)));
 
-        let (current, previous) = (&targets[self.current], &targets[1 - self.current]);
+        let [current, previous] = &*targets;
         let view = wgpu::BindingResource::TextureView;
         let group = |pipeline: &wgpu::ComputePipeline, entries: &[(u32, wgpu::BindingResource)]| {
             let entries: Vec<_> = entries.iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding: *binding, resource: resource.clone() }).collect();
@@ -273,7 +271,7 @@ impl Pass for CloudsPass {
         dispatch(encoder, &gpu.march, &march, [size.0, size.1, 1], [8, 8, 1]);
         let upsample = group(&gpu.upsample, &[(8, wgpu::BindingResource::Sampler(&gpu.clamp)), (16, view(&current.color)), (17, view(output))]);
         dispatch(encoder, &gpu.upsample, &upsample, [ctx.surface_size.0, ctx.surface_size.1, 1], [8, 8, 1]);
-        self.current = 1 - self.current;
+        targets.swap(0, 1);
     }
 }
 
