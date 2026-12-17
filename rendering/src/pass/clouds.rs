@@ -56,6 +56,7 @@ struct Gpu {
 pub struct CloudsPass {
     node_id: Option<NodeId>,
     camera_buffer_id: ResourceId,
+    depth_id: ResourceId,
     cluster_params_id: ResourceId,
     sky_view_id: ResourceId,
     output_id: ResourceId,
@@ -68,7 +69,7 @@ pub struct CloudsPass {
 }
 
 impl CloudsPass {
-    pub fn new(graph: &mut RenderGraph, camera_buffer_id: ResourceId, cluster_params_id: ResourceId, sky_view_id: ResourceId, shader: ShaderAsset) -> (Self, ResourceId) {
+    pub fn new(graph: &mut RenderGraph, camera_buffer_id: ResourceId, depth_id: ResourceId, cluster_params_id: ResourceId, sky_view_id: ResourceId, shader: ShaderAsset) -> (Self, ResourceId) {
         let output_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: FORMAT,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -76,6 +77,7 @@ impl CloudsPass {
         let pass = Self {
             node_id: None,
             camera_buffer_id,
+            depth_id,
             cluster_params_id,
             sky_view_id,
             output_id,
@@ -203,7 +205,7 @@ impl PassDesc for CloudsPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        vec![self.camera_buffer_id, self.cluster_params_id, self.sky_view_id]
+        vec![self.camera_buffer_id, self.depth_id, self.cluster_params_id, self.sky_view_id]
     }
 
     fn writes(&self) -> Vec<ResourceId> {
@@ -221,8 +223,9 @@ impl Pass for CloudsPass {
     }
 
     fn execute(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, ctx: &PassContext<'_>, world: &World) {
-        let (Some(camera), Some(cluster_params), Some(&sky_view), Some(&output)) = (
+        let (Some(camera), Some(&depth), Some(cluster_params), Some(&sky_view), Some(&output)) = (
             ctx.buffers.get(&self.camera_buffer_id),
+            ctx.views.get(&self.depth_id),
             ctx.buffers.get(&self.cluster_params_id),
             ctx.views.get(&self.sky_view_id),
             ctx.views.get(&self.output_id),
@@ -263,10 +266,11 @@ impl Pass for CloudsPass {
                 (13, view(&previous.distance)),
                 (14, view(&current.color)),
                 (15, view(&current.distance)),
+                (18, view(depth)),
             ],
         );
         dispatch(encoder, &gpu.march, &march, [size.0, size.1, 1], [8, 8, 1]);
-        let upsample = group(&gpu.upsample, &[(8, wgpu::BindingResource::Sampler(&gpu.clamp)), (16, view(&current.color)), (17, view(output))]);
+        let upsample = group(&gpu.upsample, &[(16, view(&current.color)), (17, view(output))]);
         dispatch(encoder, &gpu.upsample, &upsample, [ctx.surface_size.0, ctx.surface_size.1, 1], [8, 8, 1]);
         targets.swap(0, 1);
     }

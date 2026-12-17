@@ -199,6 +199,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (clouds_pass, clouds_id) = CloudsPass::new(
             &mut graph,
             camera_buffer_id,
+            gbuffer_outputs.depth_id,
             cluster_outputs.cluster_params_id,
             light_buffers.sky_view_id,
             ShaderAsset::from_raw(include_str!("../shaders/clouds.wgsl")),

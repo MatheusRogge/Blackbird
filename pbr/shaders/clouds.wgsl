@@ -5,7 +5,8 @@
 // Volumetric clouds (rendering::pass::clouds): a layer CLOUD_BOTTOM to CLOUD_TOP above the ground
 // on the sky pass's planet, ray-marched at half width and half height. Each frame marches one
 // pixel in every CHECKER × CHECKER block and reprojects the rest from last frame by their cloud
-// distance; the result is upsampled for composite, which lays it over the sky.
+// distance; the result is upsampled for composite, which lays it over the sky. Half-resolution
+// pixels with no sky in their 2 × 2 block skip all of it and store COVERED.
 
 // Mirrors rendering::pass::clouds::CloudParams.
 struct CloudParams {
@@ -37,6 +38,8 @@ struct CloudParams {
 @group(0) @binding(15) var out_distance: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(16) var t_clouds: texture_2d<f32>;
 @group(0) @binding(17) var out_full: texture_storage_2d<rgba16float, write>;
+// G-buffer depth (reversed-Z, 0 = sky).
+@group(0) @binding(18) var t_depth: texture_depth_2d;
 
 // Mirror rendering::atmosphere's BOTTOM_RADIUS, in metres.
 const PLANET_RADIUS: f32 = 6360000.0;
@@ -62,6 +65,8 @@ const SUN_LONG: f32 = 3000.0;
 const CHECKER: u32 = 2u;
 // Sky light scattered in, as a share of the sky's radiance (the rest is shadowed by cloud above).
 const AMBIENT: f32 = 0.6;
+// Stored where geometry hides every full-resolution pixel: never reprojected or upsampled.
+const COVERED: vec4<f32> = vec4f(0.0, 0.0, 0.0, -1.0);
 
 // ── Noise (built once) ──────────────────────────────────────────────────────
 
@@ -313,10 +318,25 @@ fn view_dir(uv: vec2<f32>) -> vec3<f32> {
     return normalize(far.xyz / far.w - camera.inv_view[3].xyz);
 }
 
+// Whether any full-resolution pixel of half-resolution pixel `id`'s 2 × 2 block shows the sky.
+fn shows_sky(id: vec2<u32>) -> bool {
+    let last = textureDimensions(t_depth) - 1u;
+    var sky = false;
+    for (var i = 0u; i < 4u; i++) {
+        sky = sky || textureLoad(t_depth, min(id * 2u + vec2u(i & 1u, i >> 1u), last), 0) <= 0.0;
+    }
+    return sky;
+}
+
 @compute @workgroup_size(8, 8)
 fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(out_color);
     if any(id.xy >= size) { return; }
+    if !shows_sky(id.xy) {
+        textureStore(out_color, id.xy, COVERED);
+        textureStore(out_distance, id.xy, vec4f(0.0));
+        return;
+    }
     let dims = vec2<f32>(size);
     let uv = (vec2<f32>(id.xy) + 0.5) / dims;
     let dir = view_dir(uv);
@@ -331,7 +351,9 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let prev = camera.prev_view_proj * vec4f(point, 1.0);
         if prev.w > 0.0 {
             let prev_uv = vec2f(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5);
-            if all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0)) {
+            // Sky uncovered since last frame has no history: march it.
+            let uncovered = any(textureGather(3, t_history, s_clamp, prev_uv) < vec4f(0.0));
+            if all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0)) && !uncovered {
                 textureStore(out_color, id.xy, textureSampleLevel(t_history, s_clamp, prev_uv, 0.0));
                 textureStore(out_distance, id.xy, textureSampleLevel(t_history_distance, s_clamp, prev_uv, 0.0));
                 return;
@@ -344,11 +366,25 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_distance, id.xy, vec4f(clouds.distance * 0.001, 0.0, 0.0, 1.0));
 }
 
-// The clouds at full resolution, for composite.
+// The clouds at full resolution, for composite: bilinear over the half-resolution pixels that
+// aren't COVERED, so the clear they hold doesn't thin clouds along silhouettes.
 @compute @workgroup_size(8, 8)
 fn cs_upsample(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(out_full);
     if any(id.xy >= size) { return; }
-    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
-    textureStore(out_full, id.xy, textureSampleLevel(t_clouds, s_clamp, uv, 0.0));
+    let half_size = textureDimensions(t_clouds);
+    let f = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(half_size) / vec2<f32>(size) - 0.5;
+    let base = vec2<i32>(floor(f));
+    let w = fract(f);
+    var sum = vec4f(0.0);
+    var total = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1);
+        let c = textureLoad(t_clouds, clamp(base + o, vec2<i32>(0), vec2<i32>(half_size) - 1), 0);
+        let bw = mix(1.0 - w, w, vec2<f32>(o));
+        let weight = select(0.0, bw.x * bw.y, c.a >= 0.0);
+        sum += c * weight;
+        total += weight;
+    }
+    textureStore(out_full, id.xy, select(vec4f(0.0, 0.0, 0.0, 1.0), sum / total, total > 0.0));
 }
