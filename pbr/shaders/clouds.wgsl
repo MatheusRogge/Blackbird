@@ -196,10 +196,10 @@ fn phase(c: f32, scale: f32) -> f32 {
     return mix(henyey_greenstein(c, 0.8 * scale), henyey_greenstein(c, -0.3 * scale), 0.3);
 }
 
-// Sun light reaching `pos` per lux, scattered toward the camera (`c`: cosine between the view ray
-// and the sun), multiple scattering as three octaves of weaker extinction and flatter phase
+// Sun light reaching `pos` per lux, scattered toward the camera (`phases`: `phase` of the view ray's
+// angle to the sun at each octave's scale), multiple scattering as three octaves of weaker extinction and flatter phase
 // (Wrenninge 2013), with a powder term darkening the sunlit edges of thick cloud.
-fn sun_scattering(pos: vec3<f32>, planet_pos: vec3<f32>, c: f32, local_density: f32) -> f32 {
+fn sun_scattering(pos: vec3<f32>, planet_pos: vec3<f32>, phases: vec3<f32>, local_density: f32) -> f32 {
     let sun = params.sun.xyz;
     var depth = 0.0;
     var t = 0.0;
@@ -219,7 +219,7 @@ fn sun_scattering(pos: vec3<f32>, planet_pos: vec3<f32>, c: f32, local_density: 
     var light = 0.0;
     var scale = 1.0;
     for (var o = 0; o < 3; o++) {
-        light += scale * phase(c, scale) * exp(-depth * scale);
+        light += scale * phases[o] * exp(-depth * scale);
         scale *= 0.5;
     }
     let powder = 1.0 - exp(-local_density * EXTINCTION * 200.0);
@@ -273,6 +273,7 @@ fn march(dir: vec3<f32>, jitter: f32) -> Clouds {
     let end = min(span.y, start + MAX_MARCH);
     let dt = (end - start) / f32(STEPS);
     let c = dot(dir, params.sun.xyz);
+    let phases = vec3f(phase(c, 1.0), phase(c, 0.5), phase(c, 0.25));
     let sun = params.sun_illuminance.rgb;
     let zenith = textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 1.0), 0.0).rgb;
     let horizon = textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 0.0), 0.0).rgb;
@@ -291,7 +292,7 @@ fn march(dir: vec3<f32>, jitter: f32) -> Clouds {
         let extinction = d * EXTINCTION;
         let step_transmittance = exp(-extinction * dt);
         let ambient = mix(horizon, zenith, saturate(h)) * AMBIENT;
-        let source = sun * sun_scattering(pos, planet_pos, c, d) + ambient;
+        let source = sun * sun_scattering(pos, planet_pos, phases, d) + ambient;
         // Scattering = extinction (albedo 1): the step's in-scattering, integrated exactly.
         let absorbed = transmittance * (1.0 - step_transmittance);
         radiance += source * absorbed;
