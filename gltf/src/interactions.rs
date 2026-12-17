@@ -80,6 +80,14 @@ pub fn trigger(clips: &mut [PlayingClip], interaction: &Interaction) -> bool {
     true
 }
 
+/// Stops the clips interactions play, so one authored with `autoplay` (the default) waits for the
+/// player. Call once the scene is built.
+pub fn hold(clips: &mut [PlayingClip], interactions: &[Interaction]) {
+    for playing in clips.iter_mut().filter(|c| interactions.iter().any(|i| i.clip == c.clip.name)) {
+        playing.playback.playing = false;
+    }
+}
+
 /// Stops the clips interactions play once they reach either end, so they hold there instead of
 /// running on. Call after `GltfScene::animate`.
 pub fn settle(clips: &mut [PlayingClip], interactions: &[Interaction]) {
@@ -123,6 +131,14 @@ mod tests {
         trigger(&mut clips, &i);
         assert_eq!(clips[0].playback.speed, 1.0, "reverses mid-way");
         assert!((clips[0].playback.elapsed - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hold_stops_autoplaying_clips() {
+        let mut clips = door();
+        clips[0].playback.playing = true;
+        hold(&mut clips, &[interaction(Mode::Toggle)]);
+        assert!(!clips[0].playback.playing);
     }
 
     #[test]

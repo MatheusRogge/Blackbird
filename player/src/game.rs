@@ -127,6 +127,7 @@ impl Game {
                     .with_lowest_priority(engine::gltf::streaming::Priority::lowest_kept(preset.streaming_optional_levels))
                     .with_hlods();
                 scene.bind_lights(lights);
+                interactions::hold(scene.clips_mut(), &self.interactions);
                 self.scene = Some(scene);
                 log::info!("Loaded {}", self.scene_path);
             }
