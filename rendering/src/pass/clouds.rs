@@ -88,8 +88,8 @@ impl CloudsPass {
     }
 
     /// Pipelines, and the noise textures generated into `encoder`.
-    fn create_gpu(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) -> Gpu {
-        let module = self.shader.compile(device).expect("clouds shader compilation failed");
+    fn create_gpu(shader: &ShaderAsset, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) -> Gpu {
+        let module = shader.compile(device).expect("clouds shader compilation failed");
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -221,9 +221,6 @@ impl Pass for CloudsPass {
     }
 
     fn execute(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, ctx: &PassContext<'_>, world: &World) {
-        if self.gpu.is_none() {
-            self.gpu = Some(self.create_gpu(device, encoder));
-        }
         let (Some(camera), Some(cluster_params), Some(&sky_view), Some(&output)) = (
             ctx.buffers.get(&self.camera_buffer_id),
             ctx.buffers.get(&self.cluster_params_id),
@@ -237,7 +234,7 @@ impl Pass for CloudsPass {
         if fresh {
             self.targets = Some((size, Self::create_targets(device, size)));
         }
-        let gpu = self.gpu.as_ref().expect("clouds gpu");
+        let gpu = self.gpu.get_or_insert_with(|| Self::create_gpu(&self.shader, device, encoder));
         let Some((_, targets)) = &mut self.targets else { return };
 
         let delta = f64::from(crate::camera::active(world).map_or(0.0, |c| c.frame_time));
