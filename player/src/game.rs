@@ -276,7 +276,10 @@ impl Game {
     /// On E, plays the clip of the interaction the active camera aims at.
     fn interact(&mut self, engine: &mut Engine, events: &[InputEvent]) {
         let pressed = events.iter().any(|e| matches!(e, InputEvent::KeyPressed { key: Key::Scancode(INTERACT_SCANCODE), .. }));
-        let Some(scene) = self.scene.as_mut().filter(|_| pressed) else { return };
+        if !pressed {
+            return;
+        }
+        let Some(scene) = &mut self.scene else { return };
         let view = {
             let world = engine.world();
             engine::rendering::camera::active_key(&world)
