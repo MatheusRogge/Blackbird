@@ -188,6 +188,11 @@ impl MaterialTextures {
         let mut live: HashSet<u64> = HashSet::from([0]);
         let mut live_keys: HashSet<MaterialKey> = HashSet::new();
         for mesh in meshes {
+            // A key names all six textures, so meshes sharing one add nothing.
+            let key = material_key(mesh);
+            if !live_keys.insert(key) {
+                continue;
+            }
             for (texture, kind) in mesh_textures(mesh) {
                 if let Some(tex) = texture {
                     live.insert(tex.id());
@@ -198,8 +203,6 @@ impl MaterialTextures {
                 }
             }
 
-            let key = material_key(mesh);
-            live_keys.insert(key);
             if !self.bind_groups.contains_key(&key) {
                 let (albedo, normal, mr, emissive, transmission, transmission_color) = key;
                 let textures = &self.textures;
