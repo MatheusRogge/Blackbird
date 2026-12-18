@@ -33,6 +33,14 @@ fn mesh_cell(transform: DMat4, center: Vec3) -> Cell {
     cell_of(transform.transform_point3(crate::origin::dvec3(center)))
 }
 
+/// Whether to re-place every BLAS from the start: the pending ones don't fit after `cursor`, and
+/// the placed ones use less than it (holes left by freed BLASes).
+fn should_compact(cursor: (u32, u32), pending: (u64, u64), placed: (u64, u64)) -> bool {
+    let (nodes, tris) = (u64::from(cursor.0), u64::from(cursor.1));
+    let full = nodes + pending.0 > MAX_BVH_NODES || tris + pending.1 > MAX_BVH_TRIS;
+    full && (placed.0 < nodes || placed.1 < tris)
+}
+
 /// The centre of the mesh's local bounds.
 fn local_center(mesh: &Mesh) -> Vec3 {
     let bounds = Aabb::from_points(mesh.vertices.iter().map(|v| Vec3::from(v.position)));
@@ -212,6 +220,8 @@ pub struct BvhUploadPass {
     builds: Mutex<Receiver<StaticBuild>>,
     /// Next free BLAS node (relative to `TLAS_NODES`) and triangle in the buffers.
     cursor: (u32, u32),
+    /// Triangles of BLASes that didn't fit in the buffers, as last reported.
+    left_out: u64,
     /// The uploaded TLAS and its instances.
     tlas: Option<(bvh::Tree, Vec<Instance>)>,
     node_count: Arc<AtomicU32>,
@@ -274,6 +284,7 @@ impl BvhUploadPass {
                 requests,
                 builds: Mutex::new(builds),
                 cursor: (0, 0),
+                left_out: 0,
                 tlas: None,
                 node_count,
                 ready,
@@ -555,21 +566,24 @@ impl BvhUploadPass {
     /// when they don't fit. A BLAS that can't fit at all stays unplaced, out of the TLAS.
     fn place(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>) {
         let used = |b: &Blas| (b.nodes.len() as u32, b.triangles.len() as u32);
-        let pending = self.blases().filter(|b| b.placed.is_none()).map(|b| used(b)).fold((0u64, 0u64), |a, b| (a.0 + u64::from(b.0), a.1 + u64::from(b.1)));
+        let sum = |a: (u64, u64), b: (u32, u32)| (a.0 + u64::from(b.0), a.1 + u64::from(b.1));
+        let pending = self.blases().filter(|b| b.placed.is_none()).map(|b| used(b)).fold((0, 0), sum);
         if pending == (0, 0) {
             return;
         }
+        let placed = self.blases().filter(|b| b.placed.is_some()).map(|b| used(b)).fold((0, 0), sum);
         let mut cursor = self.cursor;
-        if u64::from(cursor.0) + pending.0 > MAX_BVH_NODES || u64::from(cursor.1) + pending.1 > MAX_BVH_TRIS {
+        if should_compact(cursor, pending, placed) {
             cursor = (0, 0);
             for blas in self.blases() {
                 blas.placed = None;
             }
         }
+        let mut left_out = 0;
         for blas in self.blases().filter(|b| b.placed.is_none()) {
             let (node_count, tri_count) = used(blas);
             if u64::from(cursor.0 + node_count) > MAX_BVH_NODES || u64::from(cursor.1 + tri_count) > MAX_BVH_TRIS {
-                log::warn!("bvh_upload: BVH buffers full, {tri_count} triangles are left out of traces");
+                left_out += u64::from(tri_count);
                 continue;
             }
             let (first_node, first_tri) = cursor;
@@ -578,6 +592,12 @@ impl BvhUploadPass {
             cursor = (first_node + node_count, first_tri + tri_count);
         }
         self.cursor = cursor;
+        if left_out != self.left_out {
+            self.left_out = left_out;
+            if left_out > 0 {
+                log::warn!("bvh_upload: BVH buffers full, {left_out} triangles are left out of traces");
+            }
+        }
     }
 
     /// Rewrites the emissive word of the triangles of `keys`' meshes where it differs from their
@@ -879,6 +899,16 @@ fn emissive_of(key: EntityKey, mesh: &Mesh, emitters: &HashSet<EntityKey>, textu
 mod tests {
     use super::*;
     use crate::mesh::Skin;
+
+    #[test]
+    fn compacts_only_when_it_frees_room() {
+        let full = (MAX_BVH_NODES as u32, MAX_BVH_TRIS as u32);
+        // Full of placed BLASes, one that doesn't fit: compacting gains nothing, so not every frame.
+        assert!(!should_compact(full, (10, 5), (MAX_BVH_NODES, MAX_BVH_TRIS)));
+        // Holes left by freed BLASes: compact.
+        assert!(should_compact(full, (10, 5), (MAX_BVH_NODES / 2, MAX_BVH_TRIS / 2)));
+        assert!(!should_compact((10, 5), (10, 5), (10, 5)));
+    }
 
     #[test]
     fn far_cells_build_near_their_corner() {
