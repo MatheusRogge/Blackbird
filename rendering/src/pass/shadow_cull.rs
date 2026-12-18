@@ -148,6 +148,9 @@ impl PageCuller {
         pages: &[Frustum],
     ) {
         self.page_groups = None;
+        if pages.is_empty() {
+            return;
+        }
         // Keyed by geometry and LOD: meshes sharing data can be drawn at different levels.
         let mut group_of: HashMap<(u32, u32), u32> = HashMap::new();
         let mut groups: Vec<GpuGroup> = Vec::new();
@@ -165,7 +168,7 @@ impl PageCuller {
             groups[group as usize].offset += 1;
             gpu_casters.push(GpuCaster { min: bounds.min.into(), instance: draw.instance, max: bounds.max.into(), group });
         }
-        if gpu_casters.is_empty() || pages.is_empty() {
+        if gpu_casters.is_empty() {
             return;
         }
         // Group sizes into where each group's slots start.

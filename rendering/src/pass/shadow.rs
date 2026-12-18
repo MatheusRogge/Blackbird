@@ -316,8 +316,9 @@ pub struct ShadowPass {
     clear_tint_pipeline: Option<wgpu::RenderPipeline>,
     /// What each slot's pages are rendered for.
     rendered: [Option<ShadowCaster>; MAX_SHADOWED_LIGHTS],
-    /// Every caster's transform and world bounds last frame, to find what moved.
-    last_casters: HashMap<EntityKey, (ultraviolet::DMat4, Aabb)>,
+    /// Every caster's transform and world bounds last frame, to find what moved, and the frame it
+    /// was last seen.
+    last_casters: HashMap<EntityKey, (ultraviolet::DMat4, Aabb, u64)>,
     /// When each moving caster last moved; one still for `SETTLE_FRAMES` leaves.
     last_moved: HashMap<EntityKey, u64>,
     /// Pages moving casters changed under while nobody was looking them up: redrawn once asked for.
@@ -549,19 +550,22 @@ impl ShadowPass {
         let frame = self.frame + 1;
         let mut static_changes = Vec::new();
         let mut moving_changes = Vec::new();
-        let mut casters_now = HashMap::with_capacity(self.last_casters.len());
         let can_move = opaque.iter().chain(masked).map(|c| (c, true));
         for (caster, can_move) in can_move.chain(glass.iter().map(|c| (c, false))) {
             let last_moved = self.last_moved.get(&caster.id).copied();
-            match self.last_casters.remove(&caster.id) {
+            let last = self.last_casters.entry(caster.id).or_insert((caster.transform, Aabb::empty(), 0));
+            let (transform, old, seen) = (last.0, last.1, last.2);
+            *last = (caster.transform, caster.bounds, frame);
+            match seen {
+                0 => static_changes.push(caster.bounds),
                 // A skinned mesh moves without its transform changing, but its bounds follow it.
-                Some((transform, old)) if transform == caster.transform && old == caster.bounds => {
+                _ if transform == caster.transform && old == caster.bounds => {
                     if last_moved.is_some_and(|f| frame - f >= SETTLE_FRAMES) {
                         self.last_moved.remove(&caster.id);
                         static_changes.push(caster.bounds);
                     }
                 }
-                Some((_, old)) if can_move => {
+                _ if can_move => {
                     if last_moved.is_some() {
                         moving_changes.push(old.union(&caster.bounds));
                     } else {
@@ -570,13 +574,19 @@ impl ShadowPass {
                     }
                     self.last_moved.insert(caster.id, frame);
                 }
-                Some((_, old)) => static_changes.push(old.union(&caster.bounds)),
-                None => static_changes.push(caster.bounds),
+                _ => static_changes.push(old.union(&caster.bounds)),
             }
-            casters_now.insert(caster.id, (caster.transform, caster.bounds));
         }
-        for (id, (_, old)) in std::mem::replace(&mut self.last_casters, casters_now) {
-            if self.last_moved.remove(&id).is_some() { moving_changes.push(old) } else { static_changes.push(old) }
+        let seen = opaque.len() + masked.len() + glass.len();
+        if self.last_casters.len() > seen {
+            let last_moved = &mut self.last_moved;
+            self.last_casters.retain(|id, &mut (_, old, seen)| {
+                if seen == frame {
+                    return true;
+                }
+                if last_moved.remove(id).is_some() { moving_changes.push(old) } else { static_changes.push(old) }
+                false
+            });
         }
         let static_changes = merge_by_cell(static_changes);
         let moving_changes = merge_by_cell(moving_changes);
