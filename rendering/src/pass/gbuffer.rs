@@ -464,7 +464,7 @@ impl Pass for GBufferPass {
                 in_view.then_some(((handle.entity.terrain.is_some(), handle.entity.double_sided), bounds, draw, handle.entity))
             })
             .collect();
-        visible.sort_by_key(|(key, _, draw, _)| (*key, draw.geometry, draw.indices.start));
+        visible.sort_by_cached_key(|(key, _, draw, _)| (*key, draw.geometry, draw.indices.start));
         let slot_count = visible.iter().map(|(_, _, d, _)| d.instance as usize + 1).max().unwrap_or(1);
         let mut slots = vec![[0u32; MATERIAL_RECORD]; slot_count];
         for (_, _, draw, mesh) in &visible {
