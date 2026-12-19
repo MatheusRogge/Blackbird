@@ -17,7 +17,7 @@ use crate::lod::build_lods;
 const CELLS: [i32; 3] = [1, 4, 16];
 
 /// Metres from an HLOD past which it is drawn, by level.
-const SWITCH: [f64; 3] = [300.0, 1000.0, 3000.0];
+const SWITCH: [f64; 3] = [600.0, 1000.0, 3000.0];
 
 /// Merged meshes under this many triangles are kept whole.
 const MIN_TRIANGLES: usize = 64;
@@ -219,13 +219,13 @@ mod tests {
     fn far_hlods_draw_and_hold_near_their_line() {
         let hlod = Hlod { level: 0, mesh: Mesh::default(), error: 0.5, min: DVec3::zero(), max: DVec3::one(), children: Vec::new() };
         let at = |x: f64| DVec3::new(1.0 + x, 0.5, 0.5);
-        assert!(!hlod.is_far(at(400.0), false, SWITCH_PER_ERROR));
-        assert!(hlod.is_far(at(600.0), false, SWITCH_PER_ERROR));
-        assert!(hlod.is_far(at(480.0), true, SWITCH_PER_ERROR));
-        assert!(!hlod.is_far(at(440.0), true, SWITCH_PER_ERROR));
+        assert!(!hlod.is_far(at(500.0), false, SWITCH_PER_ERROR));
+        assert!(hlod.is_far(at(700.0), false, SWITCH_PER_ERROR));
+        assert!(hlod.is_far(at(560.0), true, SWITCH_PER_ERROR));
+        assert!(!hlod.is_far(at(520.0), true, SWITCH_PER_ERROR));
         // At 4K the error shows twice as far; the level's switch stays the nearest.
         assert!(!hlod.is_far(at(900.0), false, 2.0 * SWITCH_PER_ERROR));
         assert!(hlod.is_far(at(1100.0), false, 2.0 * SWITCH_PER_ERROR));
-        assert!(hlod.is_far(at(310.0), false, 100.0));
+        assert!(hlod.is_far(at(610.0), false, 100.0));
     }
 }
