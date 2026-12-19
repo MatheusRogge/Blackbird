@@ -19,6 +19,7 @@ pub struct GltfScene;
 GltfScene::new(Arc<GLTFAsset>)
 scene.with_root(DMat4) -> GltfScene       // place the whole scene under a transform (a placed model)
 scene.load_batch(&mut World, count) -> bool   // true while more mesh nodes remain; spawns only nodes whose meshes the gltf_build thread has built
+scene.load_tick(&mut World) -> bool          // load_batch for 1 ms (`TICK_BUDGET`, ~400 nodes in release) instead of a count: what the player, editor and sandbox call each tick
                                               // each glTF mesh is built once and cloned per node, so nodes share geometry (instanced draws)
 scene.set_cell(eye, forward, delta)      // the camera's eye, view direction (zero: none) and seconds since the last call: load only nodes within reach of it or of where its velocity takes it, best score first (`streaming`)
 scene.request_cell(DVec3) / release_cell(DVec3)   // also stream around a point (before a teleport or cut)

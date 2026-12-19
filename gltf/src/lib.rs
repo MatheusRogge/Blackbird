@@ -31,6 +31,7 @@ use std::{
         Arc, Mutex, OnceLock,
         mpsc::{self, Receiver},
     },
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use ultraviolet::{DVec3, Vec4};
@@ -610,6 +611,9 @@ pub struct GltfScene {
 /// Seconds a mesh takes to fade in or out (`fades`).
 const FADE_TIME: f32 = 0.5;
 
+/// Game-thread time `load_tick` spends spawning nodes; it holds the world's write lock meanwhile.
+const TICK_BUDGET: Duration = Duration::from_millis(1);
+
 type BuiltMesh = (usize, Vec<(Mesh, Option<usize>)>);
 
 /// GPU memory a loaded node holds: its glTF mesh's geometry and each texture it samples.
@@ -889,6 +893,21 @@ impl GltfScene {
     /// transform, in order and as far as the `gltf_build` thread has built their meshes and the
     /// budget allows (`with_budget`). Returns `true` if more remain.
     pub fn load_batch(&mut self, world: &mut World, count: usize) -> bool {
+        let mut spawned = 0;
+        self.load(world, || {
+            spawned += 1;
+            spawned <= count
+        })
+    }
+
+    /// `load_batch` for as many nodes as fit in `TICK_BUDGET`, so loading keeps pace whatever the
+    /// frame rate (a fixed 10 nodes a tick took a minute to fill MountainCity at 9 fps).
+    pub fn load_tick(&mut self, world: &mut World) -> bool {
+        let start = Instant::now();
+        self.load(world, || start.elapsed() < TICK_BUDGET)
+    }
+
+    fn load(&mut self, world: &mut World, mut more: impl FnMut() -> bool) -> bool {
         if !self.cameras_loaded {
             self.node_cameras = load_cameras(&self.asset.document, self.root, world);
             if let Some(camera) = self.main_camera().and_then(|key| world.get_entity_mut::<Camera>(key)) {
@@ -912,7 +931,7 @@ impl GltfScene {
         }
         self.advance_fades(world);
         let asset = Arc::clone(&self.asset);
-        for _ in 0..count {
+        while more() {
             if self.full {
                 break;
             }

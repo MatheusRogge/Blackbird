@@ -190,7 +190,7 @@ impl Game {
                     scene.set_cell(eye, forward, delta);
                 }
                 let mut world = engine.world();
-                scene.load_batch(&mut world, 10);
+                scene.load_tick(&mut world);
                 for &key in scene.node_cameras().values() {
                     world.remove_entity(key);
                 }
@@ -384,7 +384,7 @@ impl Plugin for Game {
                 scene.set_cell(eye, forward, delta);
             }
             scene.set_view_height(engine.view_height());
-            scene.load_batch(&mut engine.world(), 10);
+            scene.load_tick(&mut engine.world());
             if !self.camera_ready {
                 self.ensure_camera(engine);
             }

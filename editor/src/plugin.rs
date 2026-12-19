@@ -253,7 +253,7 @@ impl Plugin for EditorPlugin {
             && !scene.is_complete()
         {
             let mut world = engine.world();
-            scene.load_batch(&mut world, 10);
+            scene.load_tick(&mut world);
             // The renderer draws from the first camera, which after `World::clear` can be a scene
             // camera rather than the editor's. Camera nodes are edited through `node_edits` instead.
             for &key in scene.node_cameras().values() {
@@ -964,7 +964,7 @@ impl EditorPlugin {
                     if let Some(scene) = &mut entities.scene
                         && !scene.is_complete()
                     {
-                        scene.load_batch(&mut world, 10);
+                        scene.load_tick(&mut world);
                         // Placed models never bring their own cameras along.
                         for &key in scene.node_cameras().values() {
                             world.remove_entity(key);
