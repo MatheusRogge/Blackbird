@@ -18,7 +18,7 @@ use ultraviolet::{DVec3, Vec3};
 
 use crate::{
     atmosphere,
-    clouds::Clouds,
+    clouds::{CloudVolume, Clouds},
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     light::SkyLight,
@@ -33,6 +33,8 @@ const DETAIL_SIZE: u32 = 32;
 const WEATHER_SIZE: u32 = 512;
 /// Metres the weather map tiles over; mirrors `WEATHER_SIZE` in the shader.
 const WEATHER_METRES: f64 = 32000.0;
+/// `CloudVolume`s that apply; mirrors `MAX_VOLUMES` in the shader.
+pub const MAX_VOLUMES: usize = 8;
 /// Mirror `CLOUD_BOTTOM` and `CLOUD_TOP` in the shader (m above y = 0).
 const CLOUD_BOTTOM: f64 = 1500.0;
 const CLOUD_TOP: f32 = 5000.0;
@@ -50,8 +52,11 @@ struct CloudParams {
     sun: [f32; 4],
     sun_illuminance: [f32; 4],
     wind: [f32; 4],
-    /// x: most steps through the layer; y: side of the blocks one pixel of is marched per frame.
+    /// x: most steps through the layer; y: side of the blocks one pixel of is marched per frame;
+    /// z: `CloudVolume`s in `volumes`.
     march: [f32; 4],
+    /// Per `CloudVolume`: centre x, z (world), radius, coverage; then precipitation.
+    volumes: [[f32; 4]; 2 * MAX_VOLUMES],
 }
 
 /// Mirrors `CloudShadow` in `wgsl/sky.wgsl`.
@@ -268,12 +273,19 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
     let clouds = world.get_entities::<Clouds>().first().copied();
     let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
     let (Some(_), Some(light)) = (clouds, world.get_entities::<SkyLight>().first().copied()) else {
-        return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4] };
+        return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4], volumes: [[0.0; 4]; 2 * MAX_VOLUMES] };
     };
     let direction = light.direction.normalized();
     let sun = -direction;
     let illuminance: Vec3 = atmosphere::ground_color(light.color, direction) * light.intensity;
-    CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march: [0.0; 4] }
+    let mut volumes = [[0.0; 4]; 2 * MAX_VOLUMES];
+    let storms = world.get_entities::<CloudVolume>();
+    for (i, v) in storms.iter().take(MAX_VOLUMES).enumerate() {
+        volumes[2 * i] = [v.center.x as f32, v.center.y as f32, v.radius, v.coverage];
+        volumes[2 * i + 1] = [v.precipitation, 0.0, 0.0, 0.0];
+    }
+    let march = [0.0, 0.0, storms.len().min(MAX_VOLUMES) as f32, 0.0];
+    CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march, volumes }
 }
 
 fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 3], workgroup: [u32; 3]) {
@@ -337,7 +349,9 @@ impl Pass for CloudsPass {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
             (flags.cloud_steps.max(1), flags.cloud_checker.clamp(1, 4), flags.cloud_shadow_interval.max(1))
         };
-        let params = CloudParams { march: [steps as f32, checker as f32, 0.0, 0.0], ..cloud_params(world, self.wind, fresh) };
+        let mut params = cloud_params(world, self.wind, fresh);
+        params.march[0] = steps as f32;
+        params.march[1] = checker as f32;
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
         let sun = Vec3::new(params.sun[0], params.sun[1], params.sun[2]);
@@ -432,6 +446,10 @@ mod tests {
         assert_eq!(params.sun, [0.0, 1.0, 0.0, 1.0]);
         assert!((params.sun_illuminance[1] - 1000.0).abs() < 50.0, "{:?}", params.sun_illuminance);
         assert_eq!(params.wind, [5.0, 6.0, 0.3, 0.0]);
+        assert_eq!(params.march[2], 0.0);
+        world.add_entity(CloudVolume { center: ultraviolet::DVec2::new(100.0, -50.0), radius: 2000.0, coverage: 0.9, precipitation: 0.7 });
+        let params = cloud_params(&world, [0.0; 2], false);
+        assert_eq!((params.march[2], params.volumes[0], params.volumes[1][0]), (1.0, [100.0, -50.0, 2000.0, 0.9], 0.7));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use engine_core::entity::Entity;
+use ultraviolet::DVec2;
 
 /// The scene's volumetric cloud layer (`pass::clouds`), 1.5 to 5 km above the ground, lit by the
 /// first `SkyLight` and shadowing it. The first one in the world applies; with none there are no
@@ -18,3 +19,20 @@ impl Default for Clouds {
 }
 
 impl Entity for Clouds {}
+
+/// A local storm: within `radius` of `center` the clouds cover at least `coverage` of the sky and
+/// grow dark and tall with `precipitation`, fading out over the outer half along the weather's own
+/// coverage. Only the first
+/// `pass::clouds::MAX_VOLUMES` apply; game code moves them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudVolume {
+    /// World x and z (m).
+    pub center: DVec2,
+    pub radius: f32,
+    /// 0 … 1.
+    pub coverage: f32,
+    /// 0 … 1.
+    pub precipitation: f32,
+}
+
+impl Entity for CloudVolume {}

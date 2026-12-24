@@ -21,8 +21,12 @@ struct CloudParams {
     // xy: how far (m) the wind has carried the clouds, wrapped to WEATHER_SIZE; z: coverage
     // (0 … 1); w: 1 to march every pixel (no history).
     wind: vec4<f32>,
-    // x: most steps through the layer; y: side of the blocks one pixel of is marched per frame.
+    // x: most steps through the layer; y: side of the blocks one pixel of is marched per frame;
+    // z: storms in `volumes`.
     march: vec4<f32>,
+    // Per storm (rendering::clouds::CloudVolume): centre x, z (world), radius, coverage; then
+    // precipitation.
+    volumes: array<vec4<f32>, 16>,
 }
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
@@ -187,8 +191,20 @@ fn cs_weather(@builtin(global_invocation_id) gid: vec3<u32>) {
 // skips the detail erosion.
 fn density(pos: vec3<f32>, height: f32, cheap: bool) -> f32 {
     let drift = vec3f(params.wind.x, 0.0, params.wind.y);
-    let weather = textureSampleLevel(t_weather, s_repeat, (pos.xz + params.wind.xy) / WEATHER_SIZE, 0.0);
-    let coverage = saturate(remap(weather.r, 1.0 - params.wind.z, 1.0, 0.0, 1.0));
+    var weather = textureSampleLevel(t_weather, s_repeat, (pos.xz + params.wind.xy) / WEATHER_SIZE, 0.0);
+    // Storms raise the coverage and grow wet, tall cumulonimbus.
+    // shortcut: a storm reads as one smooth mass (high coverage leaves the shape noise little to
+    // carve); give storms their own shape noise if they need inner structure.
+    var sky_coverage = params.wind.z;
+    for (var i = 0u; i < u32(params.march.z); i++) {
+        let v = params.volumes[2u * i];
+        // Full over the inner half, then a ragged edge where the weather map's own coverage holds out.
+        let f = smoothstep(0.0, 1.0, (1.0 - distance(pos.xz, v.xy) / v.z) * 2.0 - 0.6 + weather.r * 0.6);
+        let wet = f * params.volumes[2u * i + 1u].x;
+        sky_coverage = max(sky_coverage, f * v.w);
+        weather = vec4f(weather.r, max(weather.gb, vec2f(wet)), weather.a);
+    }
+    let coverage = saturate(remap(weather.r, 1.0 - sky_coverage, 1.0, 0.0, 1.0));
     if coverage <= 0.0 { return 0.0; }
     // Stratus stays low and flat, cumulonimbus fills the layer; bases round off.
     let top = mix(0.25, 1.0, weather.b);
