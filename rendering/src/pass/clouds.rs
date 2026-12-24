@@ -6,10 +6,12 @@
 //! Marches stop at the farthest geometry in their 2 × 2 block, and the sky pass's aerial
 //! perspective is applied at the cloud distance. It also lays the clouds over the sky view in the
 //! light buffers' sky panorama, an eighth of its rows a frame, which reflections, probe captures and
-//! probe rays read for the sky.
+//! probe rays read for the sky. Every `SHADOW_INTERVAL` frames it also renders the cloud shadow
+//! map: the sun's transmittance through the layer over the ground around the camera, which the
+//! first sky light's direct light is multiplied by (`wgsl/sky.wgsl`'s `cloud_shadow_coord`).
 
 use engine_core::world::World;
-use ultraviolet::Vec3;
+use ultraviolet::{DVec3, Vec3};
 
 use crate::{
     atmosphere,
@@ -30,6 +32,16 @@ const WEATHER_METRES: f64 = 32000.0;
 const WIND: [f64; 2] = [10.0, 4.0];
 /// Share of the sky clouds may cover.
 const COVERAGE: f32 = 0.45;
+/// Mirror `CLOUD_BOTTOM` and `CLOUD_TOP` in the shader (m above y = 0).
+const CLOUD_BOTTOM: f64 = 1500.0;
+const CLOUD_TOP: f32 = 5000.0;
+const SHADOW_SIZE: u32 = 512;
+/// Half the width (m) of the cloud base the shadow map covers, centred where the sun crosses it on
+/// its way to the camera.
+const SHADOW_HALF_EXTENT: f64 = 8000.0;
+const SHADOW_INTERVAL: u32 = 4;
+/// Lower suns light the camera through clouds beyond the map, so they cast no cloud shadow.
+const SHADOW_MIN_SUN_HEIGHT: f32 = 0.05;
 
 /// Mirrors `CloudParams` in the shader.
 #[repr(C)]
@@ -38,6 +50,45 @@ struct CloudParams {
     sun: [f32; 4],
     sun_illuminance: [f32; 4],
     wind: [f32; 4],
+}
+
+/// Mirrors `CloudShadow` in `wgsl/sky.wgsl`.
+#[repr(C)]
+#[derive(Copy, Clone, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct CloudShadowParams {
+    /// xy: the map's centre on the cloud base (world xz, origin-relative); z: half its width, 0
+    /// for no map; w: the clouds' top.
+    center: [f32; 4],
+    /// xyz: toward the sun; w: the clouds' base.
+    sun: [f32; 4],
+}
+
+/// The cloud shadow map and its `CloudShadowParams`, allocated with the light buffers that carry
+/// them.
+pub(crate) fn alloc_shadow(graph: &mut RenderGraph) -> (ResourceId, ResourceId) {
+    let map = graph.alloc_resource_id(ResourceDescriptor::FixedTexture {
+        size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        format: FORMAT,
+    });
+    let params = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
+        size: size_of::<CloudShadowParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    (map, params)
+}
+
+/// The cloud shadow map's centre (world xz): where the sun (`sun`, toward it) crosses the cloud
+/// base on its way to `eye`, or to the base below it from inside or above the layer, snapped to the
+/// map's texels so the shadows don't shimmer. None with the sun too low.
+fn shadow_center(eye: DVec3, sun: Vec3) -> Option<[f64; 2]> {
+    if sun.y < SHADOW_MIN_SUN_HEIGHT {
+        return None;
+    }
+    let t = (CLOUD_BOTTOM - eye.y.min(CLOUD_BOTTOM)) / f64::from(sun.y);
+    let texel = 2.0 * SHADOW_HALF_EXTENT / f64::from(SHADOW_SIZE);
+    let snap = |v: f64| (v / texel).round() * texel;
+    Some([snap(eye.x + f64::from(sun.x) * t), snap(eye.z + f64::from(sun.z) * t)])
 }
 
 /// The marched clouds at half resolution: colour (exposed radiance, transmittance) and distance.
@@ -49,6 +100,7 @@ struct Target {
 struct Gpu {
     march: wgpu::ComputePipeline,
     panorama: wgpu::ComputePipeline,
+    shadow: wgpu::ComputePipeline,
     upsample: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     repeat: wgpu::Sampler,
@@ -66,6 +118,8 @@ pub struct CloudsPass {
     sky_view_id: ResourceId,
     aerial_perspective_id: ResourceId,
     sky_panorama_id: ResourceId,
+    cloud_shadow_id: ResourceId,
+    cloud_shadow_params_id: ResourceId,
     output_id: ResourceId,
     shader: ShaderAsset,
     gpu: Option<Gpu>,
@@ -73,6 +127,8 @@ pub struct CloudsPass {
     targets: Option<((u32, u32), [Target; 2])>,
     /// How far (m) the wind has carried the clouds, wrapped to the weather map.
     wind: [f64; 2],
+    /// The shadow map's centre (world xz) when it was last rendered, and frames since.
+    shadow: (Option<[f64; 2]>, u32),
 }
 
 impl CloudsPass {
@@ -96,11 +152,14 @@ impl CloudsPass {
             sky_view_id: light_buffers.sky_view_id,
             aerial_perspective_id: light_buffers.aerial_perspective_id,
             sky_panorama_id: light_buffers.sky_panorama_id,
+            cloud_shadow_id: light_buffers.cloud_shadow_id,
+            cloud_shadow_params_id: light_buffers.cloud_shadow_params_id,
             output_id,
             shader,
             gpu: None,
             targets: None,
             wind: [0.0; 2],
+            shadow: (None, 0),
         };
         (pass, output_id)
     }
@@ -163,6 +222,7 @@ impl CloudsPass {
         Gpu {
             march: pipeline("cs_march"),
             panorama: pipeline("cs_panorama"),
+            shadow: pipeline("cs_shadow"),
             upsample: pipeline("cs_upsample"),
             params: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cloud_params"),
@@ -226,7 +286,7 @@ impl PassDesc for CloudsPass {
     }
 
     fn writes(&self) -> Vec<ResourceId> {
-        vec![self.output_id, self.sky_panorama_id]
+        vec![self.output_id, self.sky_panorama_id, self.cloud_shadow_id, self.cloud_shadow_params_id]
     }
 }
 
@@ -251,6 +311,9 @@ impl Pass for CloudsPass {
         ) else {
             return;
         };
+        let (Some(&shadow_map), Some(shadow_params)) = (ctx.views.get(&self.cloud_shadow_id), ctx.buffers.get(&self.cloud_shadow_params_id)) else {
+            return;
+        };
         let size = (ctx.surface_size.0.div_ceil(2).max(1), ctx.surface_size.1.div_ceil(2).max(1));
         let fresh = self.targets.as_ref().is_none_or(|(s, _)| *s != size);
         if fresh {
@@ -259,9 +322,24 @@ impl Pass for CloudsPass {
         let gpu = self.gpu.get_or_insert_with(|| Self::create_gpu(&self.shader, device, encoder));
         let Some((_, targets)) = &mut self.targets else { return };
 
-        let delta = f64::from(crate::camera::active(world).map_or(0.0, |c| c.frame_time));
+        let active = crate::camera::active(world);
+        let delta = f64::from(active.map_or(0.0, |c| c.frame_time));
         self.wind = std::array::from_fn(|i| (self.wind[i] + WIND[i] * delta).rem_euclid(WEATHER_METRES));
-        queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&cloud_params(world, self.wind, fresh)));
+        let params = cloud_params(world, self.wind, fresh);
+        queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
+
+        let sun = Vec3::new(params.sun[0], params.sun[1], params.sun[2]);
+        let refresh_shadow = self.shadow.1.is_multiple_of(SHADOW_INTERVAL);
+        if refresh_shadow {
+            self.shadow.0 = active.filter(|_| params.sun[3] > 0.0).and_then(|c| shadow_center(c.eye, sun));
+        }
+        self.shadow.1 = self.shadow.1.wrapping_add(1);
+        // Written every frame: the centre is relative to this frame's origin.
+        let shadow = self.shadow.0.map_or_else(CloudShadowParams::default, |[x, z]| CloudShadowParams {
+            center: [(x - ctx.origin.offset.x) as f32, (z - ctx.origin.offset.z) as f32, SHADOW_HALF_EXTENT as f32, CLOUD_TOP],
+            sun: [sun.x, sun.y, sun.z, CLOUD_BOTTOM as f32],
+        });
+        shadow_params.write(queue, bytemuck::bytes_of(&shadow));
 
         let [current, previous] = &*targets;
         let view = wgpu::BindingResource::TextureView;
@@ -306,6 +384,22 @@ impl Pass for CloudsPass {
             ],
         );
         dispatch(encoder, &gpu.panorama, &panorama, [PANORAMA_SIZE.0, rows, 1], [8, 8, 1]);
+        if refresh_shadow && self.shadow.0.is_some() {
+            let shadow = group(
+                &gpu.shadow,
+                &[
+                    (0, camera.binding()),
+                    (2, gpu.params.as_entire_binding()),
+                    (3, view(&gpu.shape)),
+                    (4, view(&gpu.detail)),
+                    (5, view(&gpu.weather)),
+                    (6, wgpu::BindingResource::Sampler(&gpu.repeat)),
+                    (23, shadow_params.binding()),
+                    (24, view(shadow_map)),
+                ],
+            );
+            dispatch(encoder, &gpu.shadow, &shadow, [SHADOW_SIZE, SHADOW_SIZE, 1], [8, 8, 1]);
+        }
         let upsample = group(&gpu.upsample, &[(0, camera.binding()), (16, view(&current.color)), (17, view(output)), (18, view(depth)), (20, view(&current.distance))]);
         dispatch(encoder, &gpu.upsample, &upsample, [ctx.surface_size.0, ctx.surface_size.1, 1], [8, 8, 1]);
         targets.swap(0, 1);
@@ -325,5 +419,16 @@ mod tests {
         assert_eq!(params.sun, [0.0, 1.0, 0.0, 1.0]);
         assert!((params.sun_illuminance[1] - 1000.0).abs() < 50.0, "{:?}", params.sun_illuminance);
         assert_eq!(params.wind, [5.0, 6.0, COVERAGE, 0.0]);
+    }
+
+    #[test]
+    fn the_shadow_map_centres_where_the_sun_crosses_the_cloud_base_toward_the_camera() {
+        let texel = 2.0 * SHADOW_HALF_EXTENT / f64::from(SHADOW_SIZE);
+        let sun = Vec3::new(1.0, 1.0, 0.0).normalized();
+        let [x, z] = shadow_center(DVec3::new(100.0, 500.0, -40.0), sun).unwrap();
+        assert!((x - 1100.0).abs() <= texel / 2.0 && z.abs() <= texel / 2.0 + 40.0, "{x} {z}");
+        assert_eq!(x % texel, 0.0);
+        assert_eq!(shadow_center(DVec3::new(64.0, 7000.0, 0.0), sun), Some([62.5, 0.0]));
+        assert_eq!(shadow_center(DVec3::zero(), Vec3::new(1.0, 0.01, 0.0).normalized()), None);
     }
 }

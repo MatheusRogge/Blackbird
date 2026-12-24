@@ -98,6 +98,10 @@ pub struct LightBuffers {
     /// The sky with its clouds by world direction (`wgsl/sky.wgsl`'s `panorama_uv`), written by
     /// `CloudsPass`: what reflections, probe captures and probe rays see of the sky.
     pub sky_panorama_id: ResourceId,
+    /// The sun's transmittance through the clouds and where it applies (`wgsl/sky.wgsl`'s
+    /// `CloudShadow`), written by `CloudsPass`.
+    pub cloud_shadow_id: ResourceId,
+    pub cloud_shadow_params_id: ResourceId,
 }
 
 pub struct LightUploadPass {
@@ -156,6 +160,7 @@ impl LightUploadPass {
         });
 
         let (sky_view_id, aerial_perspective_id, sky_panorama_id) = crate::pass::sky::alloc_luts(graph);
+        let (cloud_shadow_id, cloud_shadow_params_id) = crate::pass::clouds::alloc_shadow(graph);
         let buffers = LightBuffers {
             point_buffer_id,
             spot_buffer_id,
@@ -166,6 +171,8 @@ impl LightUploadPass {
             sky_view_id,
             aerial_perspective_id,
             sky_panorama_id,
+            cloud_shadow_id,
+            cloud_shadow_params_id,
         };
 
         let pass = Self {
@@ -188,6 +195,8 @@ impl LightUploadPass {
                 sky_view_id,
                 aerial_perspective_id,
                 sky_panorama_id,
+                cloud_shadow_id,
+                cloud_shadow_params_id,
             },
         };
 

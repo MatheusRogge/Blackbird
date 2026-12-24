@@ -49,6 +49,8 @@ pub struct ProbeTracePass {
     probe_params_id: ResourceId,
     sky_buffer_id: ResourceId,
     sky_panorama_id: ResourceId,
+    cloud_shadow_id: ResourceId,
+    cloud_shadow_params_id: ResourceId,
     point_buffer_id: ResourceId,
     spot_buffer_id: ResourceId,
     area_buffer_id: ResourceId,
@@ -103,6 +105,8 @@ impl ProbeTracePass {
                 probe_params_id: probe_atlas.probe_params_id,
                 sky_buffer_id: light_buffers.sky_buffer_id,
                 sky_panorama_id: light_buffers.sky_panorama_id,
+                cloud_shadow_id: light_buffers.cloud_shadow_id,
+                cloud_shadow_params_id: light_buffers.cloud_shadow_params_id,
                 point_buffer_id: light_buffers.point_buffer_id,
                 spot_buffer_id: light_buffers.spot_buffer_id,
                 area_buffer_id: light_buffers.area_buffer_id,
@@ -188,6 +192,8 @@ impl PassDesc for ProbeTracePass {
             self.probe_params_id,
             self.sky_buffer_id,
             self.sky_panorama_id,
+            self.cloud_shadow_id,
+            self.cloud_shadow_params_id,
             self.point_buffer_id,
             self.spot_buffer_id,
             self.area_buffer_id,
@@ -342,6 +348,14 @@ impl Pass for ProbeTracePass {
                     storage_entry(15),
                     // 16: the sky with its clouds by direction
                     texture_entry(16),
+                    // 17, 18: the cloud shadow map and its CloudShadow
+                    texture_entry(17),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 18,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
                 ],
             });
 
@@ -395,6 +409,8 @@ impl Pass for ProbeTracePass {
         let Some(&irradiance_view) = ctx.views.get(&self.irradiance_atlas_ids[atlas]) else { return };
         let Some(&visibility_view) = ctx.views.get(&self.visibility_atlas_ids[atlas]) else { return };
         let Some(&sky) = ctx.views.get(&self.sky_panorama_id) else { return };
+        let Some(&cloud_shadow) = ctx.views.get(&self.cloud_shadow_id) else { return };
+        let Some(&cloud_shadow_params) = ctx.buffers.get(&self.cloud_shadow_params_id) else { return };
 
         let camera = crate::camera::active(world);
         let inv_view = camera
@@ -435,6 +451,8 @@ impl Pass for ProbeTracePass {
                     wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 15, resource: bvh_instances_buf.binding() },
                     wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(sky) },
+                    wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(cloud_shadow) },
+                    wgpu::BindGroupEntry { binding: 18, resource: cloud_shadow_params.binding() },
                 ],
             }));
         }

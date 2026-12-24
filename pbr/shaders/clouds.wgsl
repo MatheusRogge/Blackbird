@@ -9,7 +9,8 @@
 // distance; the result is upsampled for composite, which lays it over the scene. Each march stops at
 // the farthest geometry in its half-resolution pixel's 2 × 2 block, and pixels whose block lies
 // wholly before the layer skip all of it and store COVERED. `cs_panorama` lays the clouds over the
-// sky view in a world-direction panorama, an eighth of its rows a frame, for what reflects the sky.
+// sky view in a world-direction panorama, an eighth of its rows a frame, for what reflects the sky;
+// `cs_shadow` renders the sun's transmittance through the layer from the cloud base (CloudShadow).
 
 // Mirrors rendering::pass::clouds::CloudParams.
 struct CloudParams {
@@ -49,6 +50,9 @@ struct CloudParams {
 @group(0) @binding(20) var t_cloud_distance: texture_2d<f32>;
 // The sky with its clouds by world direction (`panorama_uv`), unexposed.
 @group(0) @binding(21) var out_panorama: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(23) var<uniform> shadow: CloudShadow;
+// r: the share of sunlight the layer lets through, from each point of the cloud base.
+@group(0) @binding(24) var out_shadow: texture_storage_2d<rgba16float, write>;
 
 // Mirror rendering::atmosphere's BOTTOM_RADIUS, in metres.
 const PLANET_RADIUS: f32 = 6360000.0;
@@ -70,6 +74,9 @@ const FADE_END: f32 = 30000.0;
 const SUN_SAMPLES: u32 = 6u;
 const SUN_STEP: f32 = 40.0;
 const SUN_LONG: f32 = 3000.0;
+// Steps through the layer toward the sun for the shadow map, over at most SHADOW_MARCH m.
+const SHADOW_STEPS: u32 = 32u;
+const SHADOW_MARCH: f32 = 10000.0;
 // Pixels marched per frame: one in each CHECKER × CHECKER block, cycling.
 const CHECKER: u32 = 2u;
 // Sky light scattered in, as a share of the sky's radiance (the rest is shadowed by cloud above).
@@ -409,6 +416,24 @@ fn cs_panorama(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sky = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(dir, params.sun.xyz), 0.0).rgb;
     let clouds = march(dir, 1e30, interleaved_gradient_noise(vec2<f32>(id)));
     textureStore(out_panorama, id, vec4f(sky * clouds.color.a + clouds.color.rgb, 1.0));
+}
+
+// The cloud shadow map: from each texel's point on the cloud base (flat over the map's 16 km),
+// the sunlight left after crossing the layer, without detail erosion (finer than a texel).
+@compute @workgroup_size(8, 8)
+fn cs_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(out_shadow);
+    if any(gid.xy >= size) { return; }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(size);
+    let q = shadow.center.xy + camera.origin.xz + (uv * 2.0 - 1.0) * shadow.center.z;
+    let sun = shadow.sun.xyz;
+    let dt = min((CLOUD_TOP - CLOUD_BOTTOM) / sun.y, SHADOW_MARCH) / f32(SHADOW_STEPS);
+    var depth = 0.0;
+    for (var i = 0u; i < SHADOW_STEPS; i++) {
+        let p = vec3f(q.x, CLOUD_BOTTOM, q.y) + sun * ((f32(i) + 0.5) * dt);
+        depth += density(p, (p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM), true) * dt;
+    }
+    textureStore(out_shadow, gid.xy, vec4f(exp(-depth * EXTINCTION), 0.0, 0.0, 1.0));
 }
 
 // The clouds at full resolution, for composite: bilinear over the half-resolution pixels that

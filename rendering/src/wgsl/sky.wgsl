@@ -31,6 +31,28 @@ fn panorama_dir(uv: vec2<f32>) -> vec3<f32> {
     return vec3f(sin(polar) * cos(azimuth), cos(polar), sin(polar) * sin(azimuth));
 }
 
+// Where the cloud shadow map (rendering::pass::clouds) lies. Mirrors CloudShadowParams.
+struct CloudShadow {
+    // xy: its centre on the cloud base (world xz, origin-relative); z: half its width (m), 0 for
+    // no map; w: the clouds' top (m).
+    center: vec4<f32>,
+    // xyz: toward the sun (world, unit); w: the clouds' base (m).
+    sun: vec4<f32>,
+}
+
+// The cloud shadow map's coordinate above `pos` (world, origin-relative), where the sun's path to
+// it crosses the cloud base, and how much of the map's transmittance applies there (z): fading out
+// toward the map's edges and up through the layer, 0 without a map.
+// shortcut: a point inside the layer takes the whole layer's shadow, scaled by its depth in it;
+// march from the point itself if mountain tops in cloud look wrong.
+fn cloud_shadow_coord(s: CloudShadow, pos: vec3<f32>) -> vec3<f32> {
+    if s.center.z <= 0.0 { return vec3f(0.0); }
+    let q = pos.xz + s.sun.xz * ((s.sun.w - pos.y) / s.sun.y);
+    let uv = (q - s.center.xy) / (2.0 * s.center.z) + 0.5;
+    let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
+    return vec3f(uv, saturate(edge * 10.0) * saturate((s.center.w - pos.y) / (s.center.w - s.sun.w)));
+}
+
 // The fog volume spans this far (m), its slices spaced like the aerial perspective's.
 const FOG_VOLUME_DISTANCE: f32 = 128.0;
 

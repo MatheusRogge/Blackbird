@@ -57,6 +57,9 @@ struct ReflectionProbeParams {
 // lays the clouds over; and the sky with its clouds by world direction (`panorama_uv`).
 @group(3) @binding(9) var t_sky_view: texture_2d<f32>;
 @group(3) @binding(10) var t_sky: texture_2d<f32>;
+// The sun's transmittance through the clouds (rendering::pass::clouds) and where it lies.
+@group(3) @binding(11) var t_cloud_shadow: texture_2d<f32>;
+@group(3) @binding(12) var<uniform> cloud_shadow: CloudShadow;
 
 @group(4) @binding(0) var<uniform> debug: DebugFlags;
 
@@ -1339,7 +1342,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         } else if sky_shift == 0.0 {
             lit = min(lit, contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, contact_glass));
         }
-        let sky_radiance = sky.color * (sky.intensity * lit);
+        let sky_radiance = sky.color * (sky.intensity * lit * select(1.0, cloud_transmittance(pos_ws), i == 0u));
         color += light_brdf(surf_ws, L, 1.0, 0.0, lobes) * sky_radiance;
         if lobes == LOBES_SKIN {
             skin_specular_sum += last_specular * sky_radiance;
@@ -1378,6 +1381,13 @@ const SUN_RADIUS: f32 = 0.00465;
 
 fn sun_direction() -> vec3<f32> {
     return normalize((camera.inv_view * vec4f(-sky_lights[0].direction_vs, 0.0)).xyz);
+}
+
+// The share of the first sky light the clouds let through to `pos_ws`.
+fn cloud_transmittance(pos_ws: vec3<f32>) -> f32 {
+    let c = cloud_shadow_coord(cloud_shadow, pos_ws);
+    if c.z <= 0.0 { return 1.0; }
+    return mix(1.0, textureSampleLevel(t_cloud_shadow, probe_sampler, c.xy, 0.0).r, c.z);
 }
 
 // The sky's radiance along `ray_dir` (world, unit), clouds included, without the sun's disc.
@@ -2502,7 +2512,7 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
         let L = normalize((camera.inv_view * vec4f(-sky.direction_vs, 0.0)).xyz);
         if L.y < 0.0 { continue; }
         // The whole layer above: 10 km stands in for infinity.
-        let vis = particle_sky_shadow(pos_vs, depth_vs) * fog_shadow(pos_ws, L, 1e4);
+        let vis = particle_sky_shadow(pos_vs, depth_vs) * fog_shadow(pos_ws, L, 1e4) * select(1.0, cloud_transmittance(pos_ws), i == 0u);
         color += sky.color * vis * (sky.intensity * particle_phase(dot(-L, view_dir)));
     }
 

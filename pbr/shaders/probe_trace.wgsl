@@ -41,6 +41,9 @@ struct TraceResult {
 @group(0) @binding(15) var<storage, read> bvh_instances: array<BvhInstance>;
 // The sky's radiance by direction (rendering::pass::sky).
 @group(0) @binding(16) var t_sky: texture_2d<f32>;
+// The sun's transmittance through the clouds (rendering::pass::clouds) and where it lies.
+@group(0) @binding(17) var t_cloud_shadow: texture_2d<f32>;
+@group(0) @binding(18) var<uniform> cloud_shadow: CloudShadow;
 
 // Shadow rays start this far off the surface, as a fraction of the probe spacing.
 const SHADOW_BIAS: f32 = 0.002;
@@ -410,7 +413,12 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
         let n_dot_l = dot(normal, L);
         let behind = n_dot_l < 0.0;
         if facing_cosine(n_dot_l, transmits) <= 0.0 || bvh_trace(select(origin, back, behind), L, SKY_SHADOW_DISTANCE, true).hit { continue; }
-        radiance += select(brdf, vec3f(through / PI), behind) * sky_lights[i].color * sky_lights[i].intensity * abs(n_dot_l);
+        var clouds = 1.0;
+        let c = cloud_shadow_coord(cloud_shadow, pos);
+        if i == 0u && c.z > 0.0 {
+            clouds = mix(1.0, textureSampleLevel(t_cloud_shadow, probe_sampler, c.xy, 0.0).r, c.z);
+        }
+        radiance += select(brdf, vec3f(through / PI), behind) * sky_lights[i].color * sky_lights[i].intensity * abs(n_dot_l) * clouds;
     }
 
     let num_local = light_counts.num_point + light_counts.num_spot + light_counts.num_area;
