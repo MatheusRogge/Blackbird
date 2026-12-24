@@ -5,7 +5,7 @@
 
 // Volumetric clouds (rendering::pass::clouds): a layer CLOUD_BOTTOM to CLOUD_TOP above the ground
 // on the sky pass's planet, ray-marched at half width and half height. Each frame marches one
-// pixel in every CHECKER × CHECKER block and reprojects the rest from last frame by their cloud
+// pixel in every params.march.y-sided block and reprojects the rest from last frame by their cloud
 // distance; the result is upsampled for composite, which lays it over the scene. Each march stops at
 // the farthest geometry in its half-resolution pixel's 2 × 2 block, and pixels whose block lies
 // wholly before the layer skip all of it and store COVERED. `cs_panorama` lays the clouds over the
@@ -21,6 +21,8 @@ struct CloudParams {
     // xy: how far (m) the wind has carried the clouds, wrapped to WEATHER_SIZE; z: coverage
     // (0 … 1); w: 1 to march every pixel (no history).
     wind: vec4<f32>,
+    // x: most steps through the layer; y: side of the blocks one pixel of is marched per frame.
+    march: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
@@ -64,7 +66,6 @@ const SHAPE_SIZE: f32 = 8000.0;
 const DETAIL_SIZE: f32 = 500.0;
 // Extinction (per m) at density 1.
 const EXTINCTION: f32 = 0.04;
-const STEPS: u32 = 64u;
 // Metres of the longest stretch of the layer a ray marches, and where clouds fade out before the
 // march's horizon (aerial perspective has made them haze by then).
 const MAX_MARCH: f32 = 20000.0;
@@ -77,8 +78,6 @@ const SUN_LONG: f32 = 3000.0;
 // Steps through the layer toward the sun for the shadow map, over at most SHADOW_MARCH m.
 const SHADOW_STEPS: u32 = 32u;
 const SHADOW_MARCH: f32 = 10000.0;
-// Pixels marched per frame: one in each CHECKER × CHECKER block, cycling.
-const CHECKER: u32 = 2u;
 // Sky light scattered in, as a share of the sky's radiance (the rest is shadowed by cloud above).
 const AMBIENT: f32 = 0.6;
 // Stored where geometry hides every full-resolution pixel: never reprojected or upsampled.
@@ -293,7 +292,8 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     if span.y <= span.x || span.x > FADE_END || span.x >= limit { return out; }
     let start = span.x;
     let end = min(min(span.y, start + MAX_MARCH), limit);
-    let dt = (end - start) / f32(STEPS);
+    let steps = u32(params.march.x);
+    let dt = (end - start) / f32(steps);
     let c = dot(dir, params.sun.xyz);
     let phases = vec3f(phase(c, 1.0), phase(c, 0.5), phase(c, 0.25));
     let sun = params.sun_illuminance.rgb;
@@ -304,7 +304,7 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     var transmittance = 1.0;
     var weighted = 0.0;
     var weight = 0.0;
-    for (var i = 0u; i < STEPS; i++) {
+    for (var i = 0u; i < steps; i++) {
         let t = start + (f32(i) + jitter) * dt;
         let planet_pos = origin + dir * t;
         let h = (length(planet_pos) - PLANET_RADIUS - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM);
@@ -374,8 +374,9 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let frame = u32(camera.depth_params.z);
-    let turn = frame % (CHECKER * CHECKER);
-    let marched = (id.x % CHECKER) + (id.y % CHECKER) * CHECKER == turn;
+    let checker = u32(params.march.y);
+    let turn = frame % (checker * checker);
+    let marched = (id.x % checker) + (id.y % checker) * checker == turn;
 
     if !marched && params.wind.w <= 0.0 {
         // Last frame's clouds where this pixel's lay, at their distance.

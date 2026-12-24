@@ -2,14 +2,16 @@
 //! 5 km above the ground, shaped
 //! by noise generated on the GPU once (128³ Perlin-Worley, 32³ Worley detail, a 512² weather map
 //! over 32 km) and lit by the first `SkyLight` and the sky view. Marched at half width and half
-//! height, one pixel in each 2 × 2 block per frame, the rest reprojected from last frame by
+//! height, one pixel in each block per frame (`cloud_checker` wide), the rest reprojected from last frame by
 //! their cloud distance, then upsampled into a screen texture that composite lays over the scene.
 //! Marches stop at the farthest geometry in their 2 × 2 block, and the sky pass's aerial
 //! perspective is applied at the cloud distance. It also lays the clouds over the sky view in the
 //! light buffers' sky panorama, an eighth of its rows a frame, which reflections, probe captures and
-//! probe rays read for the sky. Every `SHADOW_INTERVAL` frames it also renders the cloud shadow
+//! probe rays read for the sky. Every `cloud_shadow_interval` frames it also renders the cloud shadow
 //! map: the sun's transmittance through the layer over the ground around the camera, which the
 //! first sky light's direct light is multiplied by (`wgsl/sky.wgsl`'s `cloud_shadow_coord`).
+
+use std::sync::{Arc, RwLock};
 
 use engine_core::world::World;
 use ultraviolet::{DVec3, Vec3};
@@ -17,6 +19,7 @@ use ultraviolet::{DVec3, Vec3};
 use crate::{
     atmosphere,
     clouds::Clouds,
+    debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     light::SkyLight,
     pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers, sky::PANORAMA_SIZE},
@@ -37,7 +40,6 @@ const SHADOW_SIZE: u32 = 512;
 /// Half the width (m) of the cloud base the shadow map covers, centred where the sun crosses it on
 /// its way to the camera.
 const SHADOW_HALF_EXTENT: f64 = 8000.0;
-const SHADOW_INTERVAL: u32 = 4;
 /// Lower suns light the camera through clouds beyond the map, so they cast no cloud shadow.
 const SHADOW_MIN_SUN_HEIGHT: f32 = 0.05;
 
@@ -48,6 +50,8 @@ struct CloudParams {
     sun: [f32; 4],
     sun_illuminance: [f32; 4],
     wind: [f32; 4],
+    /// x: most steps through the layer; y: side of the blocks one pixel of is marched per frame.
+    march: [f32; 4],
 }
 
 /// Mirrors `CloudShadow` in `wgsl/sky.wgsl`.
@@ -120,6 +124,7 @@ pub struct CloudsPass {
     cloud_shadow_params_id: ResourceId,
     output_id: ResourceId,
     shader: ShaderAsset,
+    debug_flags: Arc<RwLock<RenderDebugFlags>>,
     gpu: Option<Gpu>,
     /// This frame's and last frame's targets, swapped every frame, and their size.
     targets: Option<((u32, u32), [Target; 2])>,
@@ -137,6 +142,7 @@ impl CloudsPass {
         cluster_params_id: ResourceId,
         light_buffers: &LightBuffers,
         shader: ShaderAsset,
+        debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, ResourceId) {
         let output_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: FORMAT,
@@ -154,6 +160,7 @@ impl CloudsPass {
             cloud_shadow_params_id: light_buffers.cloud_shadow_params_id,
             output_id,
             shader,
+            debug_flags,
             gpu: None,
             targets: None,
             wind: [0.0; 2],
@@ -261,12 +268,12 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
     let clouds = world.get_entities::<Clouds>().first().copied();
     let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
     let (Some(_), Some(light)) = (clouds, world.get_entities::<SkyLight>().first().copied()) else {
-        return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind };
+        return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4] };
     };
     let direction = light.direction.normalized();
     let sun = -direction;
     let illuminance: Vec3 = atmosphere::ground_color(light.color, direction) * light.intensity;
-    CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind }
+    CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march: [0.0; 4] }
 }
 
 fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 3], workgroup: [u32; 3]) {
@@ -326,11 +333,15 @@ impl Pass for CloudsPass {
         let delta = f64::from(active.map_or(0.0, |c| c.frame_time));
         let drift = world.get_entities::<Clouds>().first().map_or([0.0; 2], |c| c.wind);
         self.wind = std::array::from_fn(|i| (self.wind[i] + f64::from(drift[i]) * delta).rem_euclid(WEATHER_METRES));
-        let params = cloud_params(world, self.wind, fresh);
+        let (steps, checker, shadow_interval) = {
+            let flags = self.debug_flags.read().expect("debug_flags poisoned");
+            (flags.cloud_steps.max(1), flags.cloud_checker.clamp(1, 4), flags.cloud_shadow_interval.max(1))
+        };
+        let params = CloudParams { march: [steps as f32, checker as f32, 0.0, 0.0], ..cloud_params(world, self.wind, fresh) };
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
         let sun = Vec3::new(params.sun[0], params.sun[1], params.sun[2]);
-        let refresh_shadow = self.shadow.1.is_multiple_of(SHADOW_INTERVAL);
+        let refresh_shadow = self.shadow.1.is_multiple_of(shadow_interval);
         if refresh_shadow {
             self.shadow.0 = active.filter(|_| params.sun[3] > 0.0).and_then(|c| shadow_center(c.eye, sun));
         }

@@ -203,6 +203,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             cluster_outputs.cluster_params_id,
             &light_buffers,
             ShaderAsset::from_raw(include_str!("../shaders/clouds.wgsl")),
+            Arc::clone(&debug_flags),
         );
         graph.add_pass(device, clouds_pass);
 

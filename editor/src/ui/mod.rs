@@ -175,7 +175,7 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("Motion blur", |p| &mut p.motion_blur),
         ("Subsurface scattering", |p| &mut p.subsurface),
     ];
-    const COUNTS: [(&str, Count, u32, u32); 11] = [
+    const COUNTS: [(&str, Count, u32, u32); 14] = [
         ("Render scale (%)", |p| &mut p.render_scale, 50, 100),
         ("Shadowed lights", |p| &mut p.max_shadowed_lights, 0, 32),
         ("Lights with soft shadows", |p| &mut p.shadow_mask_lights, 0, 4),
@@ -187,6 +187,9 @@ fn draw_quality_window(ctx: &egui::Context, state: &mut crate::state::EditorStat
         ("Streaming memory (MiB)", |p| &mut p.streaming_memory_mb, 256, 16_384),
         ("Optional streaming levels", |p| &mut p.streaming_optional_levels, 0, 3),
         ("Sun shadow distance (m)", |p| &mut p.shadow_distance, 50, 2000),
+        ("Cloud steps", |p| &mut p.cloud_steps, 16, 256),
+        ("Cloud block (1 pixel marched per N×N)", |p| &mut p.cloud_checker, 1, 4),
+        ("Cloud shadow interval (frames)", |p| &mut p.cloud_shadow_interval, 1, 32),
     ];
 
     let mut open = state.show_quality_panel;

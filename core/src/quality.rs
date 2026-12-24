@@ -74,6 +74,12 @@ pub struct QualityPreset {
     pub streaming_optional_levels: u32,
     /// Metres the sun's sharp shadow cascades reach; past it a coarse cached cascade takes over.
     pub shadow_distance: u32,
+    /// Most steps a cloud ray takes through the layer.
+    pub cloud_steps: u32,
+    /// Side of the pixel blocks clouds march one pixel of per frame (1–4); the rest reproject.
+    pub cloud_checker: u32,
+    /// Frames between cloud shadow map updates.
+    pub cloud_shadow_interval: u32,
 }
 
 impl QualityPreset {
@@ -97,6 +103,12 @@ impl QualityPreset {
             QualityTier::High => (35_000, 2048, 3, 300),
             QualityTier::Ultra => (50_000, 3072, 3, 400),
         };
+        let (cloud_steps, cloud_checker, cloud_shadow_interval) = match tier {
+            QualityTier::Low => (48, 4, 16),
+            QualityTier::Medium => (64, 4, 8),
+            QualityTier::High => (96, 2, 4),
+            QualityTier::Ultra => (128, 2, 4),
+        };
         Self {
             ssr: true,
             traced_reflections: detail,
@@ -119,6 +131,9 @@ impl QualityPreset {
             streaming_memory_mb,
             streaming_optional_levels,
             shadow_distance,
+            cloud_steps,
+            cloud_checker,
+            cloud_shadow_interval,
         }
     }
 }

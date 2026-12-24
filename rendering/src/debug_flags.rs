@@ -185,6 +185,12 @@ pub struct RenderDebugFlags {
     pub ddgi_rays_per_probe: u32,
     /// Metres the sun's sharp cascades reach (`shadow`); past it a cached coarse cascade.
     pub shadow_distance: u32,
+    /// Most steps a cloud ray takes through the layer (`clouds`).
+    pub cloud_steps: u32,
+    /// Side of the pixel blocks `clouds` marches one pixel of per frame (1–4).
+    pub cloud_checker: u32,
+    /// Frames between cloud shadow map updates (`clouds`).
+    pub cloud_shadow_interval: u32,
 }
 
 impl Default for RenderDebugFlags {
@@ -245,6 +251,9 @@ impl Default for RenderDebugFlags {
             ddgi_update_interval: 2,
             ddgi_rays_per_probe: 128,
             shadow_distance: 400,
+            cloud_steps: 128,
+            cloud_checker: 2,
+            cloud_shadow_interval: 4,
         }
     }
 }
@@ -318,6 +327,9 @@ impl RenderDebugFlags {
         self.max_emissive_lights = p.max_emissive_lights as usize;
         self.skin_refit_triangles = p.skin_refit_triangles as usize;
         self.shadow_distance = p.shadow_distance;
+        self.cloud_steps = p.cloud_steps;
+        self.cloud_checker = p.cloud_checker;
+        self.cloud_shadow_interval = p.cloud_shadow_interval;
     }
 
     pub fn to_gpu(&self) -> DebugFlagsGpu {
@@ -363,6 +375,9 @@ mod tests {
             max_emissive_lights: f.max_emissive_lights as u32,
             skin_refit_triangles: f.skin_refit_triangles as u32,
             shadow_distance: f.shadow_distance,
+            cloud_steps: f.cloud_steps,
+            cloud_checker: f.cloud_checker,
+            cloud_shadow_interval: f.cloud_shadow_interval,
             // Not a render flag: the player reads it from the preset.
             ..*f.presets.get(f.quality)
         }
