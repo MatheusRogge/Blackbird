@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use engine::gltf::camera::{MAIN_CAMERA_KEY, PHYSICAL_KEY};
 use engine::gltf::particles::{self, ParticleData};
 use engine::gltf::weather;
-use engine::rendering::fog::HeightFog;
 use gltf_api::json::camera::Perspective;
 use gltf_api::json::extras::Extras;
 use gltf_api::json::material::{EmissiveFactor, PbrBaseColorFactor, StrengthFactor};
@@ -75,7 +74,10 @@ pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     set_extra(&mut root.extras, engine::gltf::animation::EXTRAS_KEY, clips)?;
     write_main_camera(&mut root, state.main_camera)?;
     write_objects(&mut root, state, path)?;
-    write_fog(&mut root.extras, state.fog)?;
+    let fog = state.fog.map(|f| serde_json::json!({ "density": f.density, "height_falloff": f.height_falloff, "height": f.height, "color": <[f32; 3]>::from(f.color) }));
+    write_weather(&mut root.extras, "fog", fog)?;
+    let clouds = state.clouds.map(|c| serde_json::json!({ "coverage": c.coverage, "wind": c.wind }));
+    write_weather(&mut root.extras, "clouds", clouds)?;
     write_terrain(&mut root.extras, state.terrain.as_ref(), path)?;
 
     let json = serde_json::to_string_pretty(&root).context("JSON serialization failed")?;
@@ -110,9 +112,9 @@ fn write_particles(extras: &mut Extras, data: &ParticleData) -> Result<()> {
     set_extra(extras, particles::EXTRAS_KEY, Some(Value::Object(merged)))
 }
 
-/// Writes the fog into the root `blackbird_weather` (removing it when `None`), keeping the
+/// Writes `value` as `key` of the root `blackbird_weather` (removing it when `None`), keeping the
 /// weather's other keys (e.g. `rain`).
-fn write_fog(extras: &mut Extras, fog: Option<HeightFog>) -> Result<()> {
+fn write_weather(extras: &mut Extras, key: &str, value: Option<Value>) -> Result<()> {
     let mut weather = match extras.as_ref().and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok()) {
         Some(Value::Object(mut map)) => match map.remove(weather::EXTRAS_KEY) {
             Some(Value::Object(weather)) => weather,
@@ -120,12 +122,9 @@ fn write_fog(extras: &mut Extras, fog: Option<HeightFog>) -> Result<()> {
         },
         _ => Map::new(),
     };
-    match fog {
-        Some(f) => weather.insert(
-            "fog".to_string(),
-            serde_json::json!({ "density": f.density, "height_falloff": f.height_falloff, "height": f.height, "color": <[f32; 3]>::from(f.color) }),
-        ),
-        None => weather.remove("fog"),
+    match value {
+        Some(v) => weather.insert(key.to_string(), v),
+        None => weather.remove(key),
     };
     set_extra(extras, weather::EXTRAS_KEY, (!weather.is_empty()).then_some(Value::Object(weather)))
 }
@@ -338,7 +337,8 @@ mod tests {
     }
 
     #[test]
-    fn save_writes_the_fog_beside_the_rain() {
+    fn save_writes_the_fog_and_clouds_beside_the_rain() {
+        use engine::rendering::{clouds::Clouds, fog::HeightFog};
         let json = r#"{ "asset": { "version": "2.0" }, "extras": { "blackbird_weather": { "rain": 0.75 } } }"#;
         let doc = gltf_api::Gltf::from_slice(json.as_bytes()).unwrap().document;
         let dir = std::env::temp_dir().join(format!("blackbird_fog_test_{}", std::process::id()));
@@ -350,13 +350,17 @@ mod tests {
         state.document = Some(doc);
         let fog = HeightFog { density: 0.5, height_falloff: 0.25, height: 2.0, color: ultraviolet::Vec3::new(1.0, 0.5, 0.25) };
         state.fog = Some(fog);
+        let clouds = Clouds { coverage: 0.7, wind: [-3.0, 5.0] };
+        state.clouds = Some(clouds);
         write_gltf(&state, &scene_path).unwrap();
         let saved = gltf_api::Gltf::open(&scene_path).unwrap().document;
         assert_eq!(weather::read_fog(&saved), Some(fog));
+        assert_eq!(weather::read_clouds(&saved), Some(clouds));
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert_eq!(raw["extras"]["blackbird_weather"]["rain"], 0.75);
 
         state.fog = None;
+        state.clouds = None;
         write_gltf(&state, &scene_path).unwrap();
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert_eq!(raw["extras"]["blackbird_weather"], serde_json::json!({ "rain": 0.75 }));

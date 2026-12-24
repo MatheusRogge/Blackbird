@@ -69,6 +69,14 @@ pub fn items(ui: &mut Ui, state: &EditorState) -> Option<AddKind> {
         picked = Some(AddKind::Fog);
         ui.close();
     }
+    if ui.add_enabled(state.clouds.is_none(), egui::Button::new("☁ Clouds"))
+        .on_hover_text("A volumetric cloud layer 1.5 to 5 km up, shadowing the sun; one per scene.")
+        .on_disabled_hover_text("The scene already has clouds.")
+        .clicked()
+    {
+        picked = Some(AddKind::Clouds);
+        ui.close();
+    }
     if ui.add_enabled(state.terrain.is_none(), egui::Button::new("⛰ Terrain"))
         .on_hover_text("A heightmap terrain centred here, shaded by splat-blended layers; one per scene.")
         .on_disabled_hover_text("The scene already has a terrain.")

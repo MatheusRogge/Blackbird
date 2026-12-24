@@ -1,4 +1,5 @@
-//! Volumetric clouds (`pbr/shaders/clouds.wgsl`): a layer 1.5 to 5 km above the ground, shaped
+//! Volumetric clouds (`pbr/shaders/clouds.wgsl`) for the first `clouds::Clouds`: a layer 1.5 to
+//! 5 km above the ground, shaped
 //! by noise generated on the GPU once (128³ Perlin-Worley, 32³ Worley detail, a 512² weather map
 //! over 32 km) and lit by the first `SkyLight` and the sky view. Marched at half width and half
 //! height, one pixel in each 2 × 2 block per frame, the rest reprojected from last frame by
@@ -15,6 +16,7 @@ use ultraviolet::{DVec3, Vec3};
 
 use crate::{
     atmosphere,
+    clouds::Clouds,
     graph::{NodeId, RenderGraph},
     light::SkyLight,
     pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers, sky::PANORAMA_SIZE},
@@ -28,10 +30,6 @@ const DETAIL_SIZE: u32 = 32;
 const WEATHER_SIZE: u32 = 512;
 /// Metres the weather map tiles over; mirrors `WEATHER_SIZE` in the shader.
 const WEATHER_METRES: f64 = 32000.0;
-/// Metres per second the clouds drift.
-const WIND: [f64; 2] = [10.0, 4.0];
-/// Share of the sky clouds may cover.
-const COVERAGE: f32 = 0.45;
 /// Mirror `CLOUD_BOTTOM` and `CLOUD_TOP` in the shader (m above y = 0).
 const CLOUD_BOTTOM: f64 = 1500.0;
 const CLOUD_TOP: f32 = 5000.0;
@@ -257,10 +255,12 @@ impl CloudsPass {
     }
 }
 
-/// `CloudParams` for the first sky light; none draws no clouds.
+/// `CloudParams` for the first `Clouds` (`wind`: how far it has carried them) and sky light;
+/// without either, no clouds.
 fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
-    let wind = [wind[0] as f32, wind[1] as f32, COVERAGE, if fresh { 1.0 } else { 0.0 }];
-    let Some(light) = world.get_entities::<SkyLight>().first().copied() else {
+    let clouds = world.get_entities::<Clouds>().first().copied();
+    let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
+    let (Some(_), Some(light)) = (clouds, world.get_entities::<SkyLight>().first().copied()) else {
         return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind };
     };
     let direction = light.direction.normalized();
@@ -324,7 +324,8 @@ impl Pass for CloudsPass {
 
         let active = crate::camera::active(world);
         let delta = f64::from(active.map_or(0.0, |c| c.frame_time));
-        self.wind = std::array::from_fn(|i| (self.wind[i] + WIND[i] * delta).rem_euclid(WEATHER_METRES));
+        let drift = world.get_entities::<Clouds>().first().map_or([0.0; 2], |c| c.wind);
+        self.wind = std::array::from_fn(|i| (self.wind[i] + f64::from(drift[i]) * delta).rem_euclid(WEATHER_METRES));
         let params = cloud_params(world, self.wind, fresh);
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
@@ -411,14 +412,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clouds_follow_the_first_sky_light_and_none_draws_none() {
+    fn clouds_need_a_clouds_entity_and_follow_the_first_sky_light() {
         let mut world = World::default();
-        assert_eq!(cloud_params(&world, [0.0; 2], true).sun[3], 0.0);
         world.add_entity(SkyLight { direction: Vec3::new(0.0, -1.0, 0.0), color: Vec3::one(), intensity: 1000.0 });
+        assert_eq!(cloud_params(&world, [0.0; 2], true).sun[3], 0.0);
+        world.add_entity(Clouds { coverage: 0.3, wind: [1.0, 2.0] });
         let params = cloud_params(&world, [5.0, 6.0], false);
         assert_eq!(params.sun, [0.0, 1.0, 0.0, 1.0]);
         assert!((params.sun_illuminance[1] - 1000.0).abs() < 50.0, "{:?}", params.sun_illuminance);
-        assert_eq!(params.wind, [5.0, 6.0, COVERAGE, 0.0]);
+        assert_eq!(params.wind, [5.0, 6.0, 0.3, 0.0]);
     }
 
     #[test]

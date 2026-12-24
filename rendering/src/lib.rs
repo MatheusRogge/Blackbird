@@ -2,6 +2,7 @@ pub mod arena;
 pub mod atmosphere;
 pub mod bounds;
 pub mod bvh;
+pub mod clouds;
 #[cfg(feature = "debug")]
 pub mod debug_layer;
 pub mod debug_flags;

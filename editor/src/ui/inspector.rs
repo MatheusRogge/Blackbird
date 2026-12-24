@@ -4,7 +4,7 @@ use std::path::Path;
 
 use engine::gltf::objects::PLAYER_EYE_HEIGHT;
 use engine::gltf::particles::{Collision, Lighting, ParticleData, Render, ShapeKind};
-use engine::rendering::fog::HeightFog;
+use engine::rendering::{clouds::Clouds, fog::HeightFog};
 use engine::rendering::pass::particle_sim::MAX_PARTICLES;
 
 use engine::gltf::animation::{LightProperty, ParticleProperty, Target};
@@ -44,6 +44,11 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                 Some(Selection::Fog) => {
                     if let Some(fog) = &mut state.fog {
                         draw_fog(ui, fog);
+                    }
+                }
+                Some(Selection::Clouds) => {
+                    if let Some(clouds) = &mut state.clouds {
+                        draw_clouds(ui, clouds);
                     }
                 }
                 Some(Selection::Terrain) => {
@@ -133,6 +138,25 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
             }
             keys.apply(state);
         });
+}
+
+fn draw_clouds(ui: &mut egui::Ui, clouds: &mut Clouds) {
+    ui.label(egui::RichText::new("☁ Clouds").strong());
+    ui.separator();
+    egui::Grid::new("clouds_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Coverage").on_hover_text("Share of the sky the clouds may cover.");
+        ui.add(egui::Slider::new(&mut clouds.coverage, 0.0..=1.0));
+        ui.end_row();
+
+        ui.label("Wind").on_hover_text("How fast the clouds drift along world X and Z.");
+        ui.horizontal(|ui| {
+            for v in &mut clouds.wind {
+                ui.add(egui::DragValue::new(v).speed(0.1).range(-100.0..=100.0).suffix(" m/s"));
+            }
+        });
+        ui.end_row();
+    });
+    ui.label(egui::RichText::new("Lit by the first sky light, whose sunlight they shadow.").weak());
 }
 
 fn draw_fog(ui: &mut egui::Ui, fog: &mut HeightFog) {

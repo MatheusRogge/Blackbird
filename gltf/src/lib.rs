@@ -917,6 +917,9 @@ impl GltfScene {
             if let Some(fog) = weather::read_fog(&self.asset.document) {
                 world.add_entity(fog);
             }
+            if let Some(clouds) = weather::read_clouds(&self.asset.document) {
+                world.add_entity(clouds);
+            }
             // A placed model's terrain stays out: it would overlap the scene's.
             if self.root == DMat4::identity()
                 && let Some(terrain) = &self.asset.terrain

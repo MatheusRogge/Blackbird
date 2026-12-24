@@ -8,7 +8,7 @@ use ultraviolet::{Mat4, Vec3};
 
 pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
-use engine::rendering::fog::HeightFog;
+use engine::rendering::{clouds::Clouds, fog::HeightFog};
 pub use engine::gltf::terrain::{LayerData, TerrainData, VegetationData};
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
@@ -106,6 +106,8 @@ pub enum Selection {
     Object(u64),
     /// The scene's volumetric fog (`EditorState::fog`).
     Fog,
+    /// The scene's clouds (`EditorState::clouds`).
+    Clouds,
     /// The scene's terrain (`EditorState::terrain`).
     Terrain,
 }
@@ -250,6 +252,8 @@ pub enum AddKind {
     Camera,
     /// The scene's volumetric fog (one per scene).
     Fog,
+    /// The scene's clouds (one per scene).
+    Clouds,
     /// The scene's terrain (one per scene), centred on the placement.
     Terrain,
 }
@@ -321,6 +325,7 @@ pub struct Snapshot {
     main_camera: Option<usize>,
     clips: Vec<EditorClip>,
     fog: Option<HeightFog>,
+    clouds: Option<Clouds>,
     terrain: Option<TerrainData>,
 }
 
@@ -386,6 +391,8 @@ pub struct EditorState {
     pub objects: Vec<EditorObject>,
     /// The scene's volumetric fog, saved in the root `extras.blackbird_weather.fog`.
     pub fog: Option<HeightFog>,
+    /// The scene's clouds, saved in the root `extras.blackbird_weather.clouds`.
+    pub clouds: Option<Clouds>,
     /// The scene's terrain, saved in the root `extras.blackbird_terrain`, with absolute file paths
     /// (export writes them relative to the file, like models).
     pub terrain: Option<TerrainData>,
@@ -471,6 +478,7 @@ impl EditorState {
             lights: Vec::new(),
             objects: Vec::new(),
             fog: None,
+            clouds: None,
             terrain: None,
             terrain_pick: None,
             entity_objects: HashMap::new(),
@@ -580,6 +588,7 @@ impl EditorState {
             main_camera: self.main_camera,
             clips: self.clips.clone(),
             fog: self.fog,
+            clouds: self.clouds,
             terrain: self.terrain.clone(),
         }
     }
@@ -600,6 +609,7 @@ impl EditorState {
         self.main_camera = snapshot.main_camera;
         self.clips = snapshot.clips;
         self.fog = snapshot.fog;
+        self.clouds = snapshot.clouds;
         self.terrain = snapshot.terrain;
         self.timeline.clamp(&self.clips);
 
@@ -610,6 +620,7 @@ impl EditorState {
             Some(Selection::Light(idx)) => *idx < self.lights.len(),
             Some(Selection::Object(id)) => self.objects.iter().any(|o| o.id == *id),
             Some(Selection::Fog) => self.fog.is_some(),
+            Some(Selection::Clouds) => self.clouds.is_some(),
             Some(Selection::Terrain) => self.terrain.is_some(),
             None => true,
         };
@@ -679,6 +690,7 @@ impl EditorState {
             }
             Some(Selection::Object(id)) => self.objects.retain(|o| o.id != id),
             Some(Selection::Fog) => self.fog = None,
+            Some(Selection::Clouds) => self.clouds = None,
             Some(Selection::Terrain) => self.terrain = None,
             _ => {}
         }
@@ -744,6 +756,11 @@ impl EditorState {
             AddKind::Fog => {
                 self.fog.get_or_insert(DEFAULT_FOG);
                 self.selected = Some(Selection::Fog);
+                return;
+            }
+            AddKind::Clouds => {
+                self.clouds.get_or_insert_with(Clouds::default);
+                self.selected = Some(Selection::Clouds);
                 return;
             }
             AddKind::Terrain => {

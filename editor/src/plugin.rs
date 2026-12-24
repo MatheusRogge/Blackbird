@@ -11,7 +11,6 @@ use engine::gltf::camera::INFINITE_FAR;
 use engine::gltf::{GLTFAsset, GltfScene};
 use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
-use engine::rendering::fog::HeightFog;
 use engine::rendering::mesh::Mesh;
 use engine::gltf::animation::ClipData;
 use engine::gltf::particles::ParticleData;
@@ -242,7 +241,12 @@ impl Plugin for EditorPlugin {
         self.check_file_changes(engine);
         self.sync_lights(engine);
         self.sync_objects(engine);
-        self.sync_fog(engine);
+        let (fog, clouds) = {
+            let s = self.state.lock().expect("editor state mutex poisoned");
+            (s.fog, s.clouds)
+        };
+        sync_one(engine, fog);
+        sync_one(engine, clouds);
         self.sync_terrain(engine);
         self.apply_edits(engine);
         self.sync_project(false);
@@ -640,6 +644,7 @@ impl EditorPlugin {
         s.lights.clear();
         s.objects.clear();
         s.fog = None;
+        s.clouds = None;
         s.terrain = None;
         s.terrain_pick = None;
         s.entity_objects.clear();
@@ -715,6 +720,7 @@ impl EditorPlugin {
                         .map(|(node, data)| SceneLight { id: s.new_id(), data, node })
                         .collect();
                     s.fog = engine::gltf::weather::read_fog(&doc);
+                    s.clouds = engine::gltf::weather::read_clouds(&doc);
                     // The scene loader spawns the file's terrain itself.
                     let scene_file = s.file_path.clone().unwrap_or_default();
                     s.terrain = terrain::read_terrain(&doc).map(|mut data| {
@@ -805,21 +811,6 @@ impl EditorPlugin {
         }
     }
 
-    /// Keeps the world's one `HeightFog` equal to `fog` (the scene loader adds the file's own too).
-    fn sync_fog(&mut self, engine: &mut Engine) {
-        let fog = self.state.lock().expect("editor state mutex poisoned").fog;
-        let mut world = engine.world();
-        let live: Vec<_> = world.get_entity_handles::<HeightFog>().iter().map(|h| (h.id, *h.entity)).collect();
-        if live.len() == usize::from(fog.is_some()) && live.first().map(|&(_, f)| f) == fog {
-            return;
-        }
-        for (key, _) in live {
-            world.remove_entity(key);
-        }
-        if let Some(fog) = fog {
-            world.add_entity(fog);
-        }
-    }
 
     /// Keeps the world's terrain in line with `EditorState::terrain`: opens the inspector's file
     /// dialog, and rebuilds the terrain on a `terrain-build` thread when it changes (one build at a
@@ -1511,4 +1502,20 @@ fn model_path(scene_file: &Path, uri: &str) -> String {
 /// Deletes the scene's recovery copy, if any: it holds nothing the scene file doesn't.
 fn remove_recovery(scene: &Path) {
     let _ = std::fs::remove_file(recovery_path(scene));
+}
+
+/// Keeps the world's one `T` (the scene's fog or clouds) equal to `value`; the scene loader adds
+/// the file's own too.
+fn sync_one<T: engine::Entity + Copy + PartialEq>(engine: &mut Engine, value: Option<T>) {
+    let mut world = engine.world();
+    let live: Vec<_> = world.get_entity_handles::<T>().iter().map(|h| (h.id, *h.entity)).collect();
+    if live.len() == usize::from(value.is_some()) && live.first().map(|&(_, v)| v) == value {
+        return;
+    }
+    for (key, _) in live {
+        world.remove_entity(key);
+    }
+    if let Some(value) = value {
+        world.add_entity(value);
+    }
 }
