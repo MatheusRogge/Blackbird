@@ -4,7 +4,9 @@
 //! height, one pixel in each 2 × 2 block per frame, the rest reprojected from last frame by
 //! their cloud distance, then upsampled into a screen texture that composite lays over the scene.
 //! Marches stop at the farthest geometry in their 2 × 2 block, and the sky pass's aerial
-//! perspective is applied at the cloud distance.
+//! perspective is applied at the cloud distance. It also lays the clouds over the sky view in the
+//! light buffers' sky panorama, an eighth of its rows a frame, which reflections, probe captures and
+//! probe rays read for the sky.
 
 use engine_core::world::World;
 use ultraviolet::Vec3;
@@ -13,7 +15,7 @@ use crate::{
     atmosphere,
     graph::{NodeId, RenderGraph},
     light::SkyLight,
-    pass::{Pass, PassContext, PassDesc},
+    pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers, sky::PANORAMA_SIZE},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
 };
@@ -46,6 +48,7 @@ struct Target {
 
 struct Gpu {
     march: wgpu::ComputePipeline,
+    panorama: wgpu::ComputePipeline,
     upsample: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     repeat: wgpu::Sampler,
@@ -62,6 +65,7 @@ pub struct CloudsPass {
     cluster_params_id: ResourceId,
     sky_view_id: ResourceId,
     aerial_perspective_id: ResourceId,
+    sky_panorama_id: ResourceId,
     output_id: ResourceId,
     shader: ShaderAsset,
     gpu: Option<Gpu>,
@@ -77,8 +81,7 @@ impl CloudsPass {
         camera_buffer_id: ResourceId,
         depth_id: ResourceId,
         cluster_params_id: ResourceId,
-        sky_view_id: ResourceId,
-        aerial_perspective_id: ResourceId,
+        light_buffers: &LightBuffers,
         shader: ShaderAsset,
     ) -> (Self, ResourceId) {
         let output_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
@@ -90,8 +93,9 @@ impl CloudsPass {
             camera_buffer_id,
             depth_id,
             cluster_params_id,
-            sky_view_id,
-            aerial_perspective_id,
+            sky_view_id: light_buffers.sky_view_id,
+            aerial_perspective_id: light_buffers.aerial_perspective_id,
+            sky_panorama_id: light_buffers.sky_panorama_id,
             output_id,
             shader,
             gpu: None,
@@ -158,6 +162,7 @@ impl CloudsPass {
         };
         Gpu {
             march: pipeline("cs_march"),
+            panorama: pipeline("cs_panorama"),
             upsample: pipeline("cs_upsample"),
             params: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cloud_params"),
@@ -221,7 +226,7 @@ impl PassDesc for CloudsPass {
     }
 
     fn writes(&self) -> Vec<ResourceId> {
-        vec![self.output_id]
+        vec![self.output_id, self.sky_panorama_id]
     }
 }
 
@@ -235,13 +240,14 @@ impl Pass for CloudsPass {
     }
 
     fn execute(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, ctx: &PassContext<'_>, world: &World) {
-        let (Some(camera), Some(&depth), Some(cluster_params), Some(&sky_view), Some(&aerial), Some(&output)) = (
+        let (Some(camera), Some(&depth), Some(cluster_params), Some(&sky_view), Some(&aerial), Some(&output), Some(&panorama)) = (
             ctx.buffers.get(&self.camera_buffer_id),
             ctx.views.get(&self.depth_id),
             ctx.buffers.get(&self.cluster_params_id),
             ctx.views.get(&self.sky_view_id),
             ctx.views.get(&self.aerial_perspective_id),
             ctx.views.get(&self.output_id),
+            ctx.views.get(&self.sky_panorama_id),
         ) else {
             return;
         };
@@ -284,6 +290,22 @@ impl Pass for CloudsPass {
             ],
         );
         dispatch(encoder, &gpu.march, &march, [size.0, size.1, 1], [8, 8, 1]);
+        let rows = if fresh { PANORAMA_SIZE.1 } else { PANORAMA_SIZE.1 / 8 };
+        let panorama = group(
+            &gpu.panorama,
+            &[
+                (0, camera.binding()),
+                (2, gpu.params.as_entire_binding()),
+                (3, view(&gpu.shape)),
+                (4, view(&gpu.detail)),
+                (5, view(&gpu.weather)),
+                (6, wgpu::BindingResource::Sampler(&gpu.repeat)),
+                (7, view(sky_view)),
+                (8, wgpu::BindingResource::Sampler(&gpu.clamp)),
+                (21, view(panorama)),
+            ],
+        );
+        dispatch(encoder, &gpu.panorama, &panorama, [PANORAMA_SIZE.0, rows, 1], [8, 8, 1]);
         let upsample = group(&gpu.upsample, &[(0, camera.binding()), (16, view(&current.color)), (17, view(output)), (18, view(depth)), (20, view(&current.distance))]);
         dispatch(encoder, &gpu.upsample, &upsample, [ctx.surface_size.0, ctx.surface_size.1, 1], [8, 8, 1]);
         targets.swap(0, 1);

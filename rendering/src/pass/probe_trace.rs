@@ -48,7 +48,7 @@ pub struct ProbeTracePass {
     bvh_instances_id: ResourceId,
     probe_params_id: ResourceId,
     sky_buffer_id: ResourceId,
-    sky_view_id: ResourceId,
+    sky_panorama_id: ResourceId,
     point_buffer_id: ResourceId,
     spot_buffer_id: ResourceId,
     area_buffer_id: ResourceId,
@@ -102,7 +102,7 @@ impl ProbeTracePass {
                 bvh_instances_id: bvh.instances_id,
                 probe_params_id: probe_atlas.probe_params_id,
                 sky_buffer_id: light_buffers.sky_buffer_id,
-                sky_view_id: light_buffers.sky_view_id,
+                sky_panorama_id: light_buffers.sky_panorama_id,
                 point_buffer_id: light_buffers.point_buffer_id,
                 spot_buffer_id: light_buffers.spot_buffer_id,
                 area_buffer_id: light_buffers.area_buffer_id,
@@ -187,7 +187,7 @@ impl PassDesc for ProbeTracePass {
             self.bvh_instances_id,
             self.probe_params_id,
             self.sky_buffer_id,
-            self.sky_view_id,
+            self.sky_panorama_id,
             self.point_buffer_id,
             self.spot_buffer_id,
             self.area_buffer_id,
@@ -340,7 +340,7 @@ impl Pass for ProbeTracePass {
                     },
                     // 15: BVH instances
                     storage_entry(15),
-                    // 16: the sky's radiance by direction
+                    // 16: the sky with its clouds by direction
                     texture_entry(16),
                 ],
             });
@@ -394,7 +394,7 @@ impl Pass for ProbeTracePass {
         let atlas = self.current_atlas.load(Ordering::Relaxed);
         let Some(&irradiance_view) = ctx.views.get(&self.irradiance_atlas_ids[atlas]) else { return };
         let Some(&visibility_view) = ctx.views.get(&self.visibility_atlas_ids[atlas]) else { return };
-        let Some(&sky_view) = ctx.views.get(&self.sky_view_id) else { return };
+        let Some(&sky) = ctx.views.get(&self.sky_panorama_id) else { return };
 
         let camera = crate::camera::active(world);
         let inv_view = camera
@@ -434,7 +434,7 @@ impl Pass for ProbeTracePass {
                     wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(visibility_view) },
                     wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 15, resource: bvh_instances_buf.binding() },
-                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(sky_view) },
+                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(sky) },
                 ],
             }));
         }

@@ -8,7 +8,8 @@
 // pixel in every CHECKER × CHECKER block and reprojects the rest from last frame by their cloud
 // distance; the result is upsampled for composite, which lays it over the scene. Each march stops at
 // the farthest geometry in its half-resolution pixel's 2 × 2 block, and pixels whose block lies
-// wholly before the layer skip all of it and store COVERED.
+// wholly before the layer skip all of it and store COVERED. `cs_panorama` lays the clouds over the
+// sky view in a world-direction panorama, an eighth of its rows a frame, for what reflects the sky.
 
 // Mirrors rendering::pass::clouds::CloudParams.
 struct CloudParams {
@@ -46,6 +47,8 @@ struct CloudParams {
 @group(0) @binding(19) var t_aerial: texture_3d<f32>;
 // This frame's cloud distance (km) in r, for the upsample.
 @group(0) @binding(20) var t_cloud_distance: texture_2d<f32>;
+// The sky with its clouds by world direction (`panorama_uv`), unexposed.
+@group(0) @binding(21) var out_panorama: texture_storage_2d<rgba16float, write>;
 
 // Mirror rendering::atmosphere's BOTTOM_RADIUS, in metres.
 const PLANET_RADIUS: f32 = 6360000.0;
@@ -267,14 +270,14 @@ fn layer_span(origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
 }
 
 struct Clouds {
-    // Exposed radiance and transmittance.
+    // Radiance (unexposed) and transmittance.
     color: vec4<f32>,
     // Transmittance-weighted distance (m) to the cloud.
     distance: f32,
 }
 
-// The clouds along `dir` up to `limit` m, seen at screen `uv`.
-fn march(uv: vec2<f32>, dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
+// The clouds along `dir` up to `limit` m.
+fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     var out = Clouds(vec4f(0.0, 0.0, 0.0, 1.0), FADE_END);
     if params.sun.w <= 0.0 { return out; }
     let eye = camera.inv_view[3].xyz + camera.origin.xyz;
@@ -314,12 +317,8 @@ fn march(uv: vec2<f32>, dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
         if transmittance < 0.01 { break; }
     }
     let fade = 1.0 - smoothstep(FADE_START, FADE_END, start);
+    out.color = vec4f(radiance * fade, mix(1.0, transmittance, fade));
     out.distance = select(FADE_END, weighted / weight, weight > 0.0);
-    out.color.a = mix(1.0, transmittance, fade);
-    // The air between the camera and the cloud dims it and scatters in where it covers the sky
-    // behind, whose own radiance already holds that air.
-    let air = textureSampleLevel(t_aerial, s_clamp, aerial_coord(uv, out.distance).xyz, 0.0);
-    out.color = vec4f((radiance * fade * air.a + air.rgb * (1.0 - out.color.a)) * cp.exposure, out.color.a);
     return out;
 }
 
@@ -388,9 +387,28 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let jitter = interleaved_gradient_noise(vec2<f32>(id.xy) + f32(frame % 64u) * 5.588238);
-    let clouds = march(uv, dir, limit, jitter);
-    textureStore(out_color, id.xy, clouds.color);
+    let clouds = march(dir, limit, jitter);
+    // The air between the camera and the cloud dims it and scatters in where it covers the sky
+    // behind, whose own radiance already holds that air.
+    let air = textureSampleLevel(t_aerial, s_clamp, aerial_coord(uv, clouds.distance).xyz, 0.0);
+    let radiance = clouds.color.rgb * air.a + air.rgb * (1.0 - clouds.color.a);
+    textureStore(out_color, id.xy, vec4f(radiance * cp.exposure, clouds.color.a));
     textureStore(out_distance, id.xy, vec4f(clouds.distance * 0.001, 0.0, 0.0, 1.0));
+}
+
+// Rows of the sky panorama: an eighth of them a frame, cycling, or all of them after a resize.
+// shortcut: no aerial perspective (its volume follows the screen), so reflected far clouds are
+// greyer than on screen; march the air here too if that shows.
+@compute @workgroup_size(8, 8)
+fn cs_panorama(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(out_panorama);
+    let rows = size.y / 8u;
+    let id = vec2u(gid.x, gid.y + select((u32(camera.depth_params.z) % 8u) * rows, 0u, params.wind.w > 0.0));
+    if any(id >= size) { return; }
+    let dir = panorama_dir((vec2<f32>(id) + 0.5) / vec2<f32>(size));
+    let sky = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(dir, params.sun.xyz), 0.0).rgb;
+    let clouds = march(dir, 1e30, interleaved_gradient_noise(vec2<f32>(id)));
+    textureStore(out_panorama, id, vec4f(sky * clouds.color.a + clouds.color.rgb, 1.0));
 }
 
 // The clouds at full resolution, for composite: bilinear over the half-resolution pixels that

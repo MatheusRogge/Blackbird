@@ -53,7 +53,10 @@ struct ReflectionProbeParams {
 @group(3) @binding(6) var<uniform> reflection: ReflectionProbeParams;
 @group(3) @binding(7) var s_reflection: sampler;
 // The sky's radiance by direction (rendering::pass::sky), lit by the first sky light.
+// The clear sky by direction from the sun (`sky_view_uv`), for the background, which composite
+// lays the clouds over; and the sky with its clouds by world direction (`panorama_uv`).
 @group(3) @binding(9) var t_sky_view: texture_2d<f32>;
+@group(3) @binding(10) var t_sky: texture_2d<f32>;
 
 @group(4) @binding(0) var<uniform> debug: DebugFlags;
 
@@ -1377,12 +1380,12 @@ fn sun_direction() -> vec3<f32> {
     return normalize((camera.inv_view * vec4f(-sky_lights[0].direction_vs, 0.0)).xyz);
 }
 
-// The sky's radiance along `ray_dir` (world, unit), without the sun's disc.
+// The sky's radiance along `ray_dir` (world, unit), clouds included, without the sun's disc.
 fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
     if cp.num_sky_lights == 0u {
         return vec3f(0.0);
     }
-    return textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun_direction()), 0.0).rgb;
+    return textureSampleLevel(t_sky, probe_sampler, panorama_uv(ray_dir), 0.0).rgb;
 }
 
 // The sun's disc: the first sky light's illuminance at the camera spread over its solid angle.
@@ -1438,7 +1441,8 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         let far_ws4  = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 0.0, 1.0);
         let near_ws4 = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 1.0, 1.0);
         let ray_dir  = normalize(far_ws4.xyz / far_ws4.w - near_ws4.xyz / near_ws4.w);
-        return unreflective((sky_color(ray_dir) + sun_disc(ray_dir)) * cp.exposure);
+        let sky = textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun_direction()), 0.0).rgb;
+        return unreflective((sky + sun_disc(ray_dir)) * cp.exposure);
     }
 
     switch debug.view {

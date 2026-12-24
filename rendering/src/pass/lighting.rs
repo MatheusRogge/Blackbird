@@ -162,6 +162,7 @@ pub(crate) struct LightingBindings {
     reflection_params_id: ResourceId,
     reflection_textures: SharedReflectionProbe,
     sky_view_id: ResourceId,
+    sky_panorama_id: ResourceId,
 
     debug_flags_id: ResourceId,
     shadowed_buffer_id: ResourceId,
@@ -209,6 +210,7 @@ impl LightingBindings {
             reflection_params_id: reflection.params_id,
             reflection_textures: Arc::clone(&reflection.textures),
             sky_view_id: light_buffers.sky_view_id,
+            sky_panorama_id: light_buffers.sky_panorama_id,
             debug_flags_id,
             shadowed_buffer_id: light_buffers.shadowed_buffer_id,
             layouts: None,
@@ -245,6 +247,7 @@ impl LightingBindings {
             self.camera_buffer_id,
             self.reflection_params_id,
             self.sky_view_id,
+            self.sky_panorama_id,
             self.shadowed_buffer_id,
         ]
     }
@@ -302,6 +305,7 @@ impl LightingBindings {
                     uniform_entry(6, fragment),
                     texture_entry(8, wgpu::TextureViewDimension::Cube, FILTERABLE),
                     texture_entry(9, wgpu::TextureViewDimension::D2, FILTERABLE),
+                    texture_entry(10, wgpu::TextureViewDimension::D2, FILTERABLE),
                     wgpu::BindGroupLayoutEntry {
                         binding: 7,
                         visibility: fragment,
@@ -403,6 +407,7 @@ impl LightingBindings {
             let camera = buffer(&self.camera_buffer_id)?;
             let reflection_params = buffer(&self.reflection_params_id)?;
             let sky_view = view(&self.sky_view_id)?;
+            let sky = view(&self.sky_panorama_id)?;
             let reflection = probe_textures(&self.reflection_textures, device);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("lighting_probe_bg"),
@@ -421,6 +426,7 @@ impl LightingBindings {
                     wgpu::BindGroupEntry { binding: 6, resource: reflection_params.binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&reflection.sampler) },
                     wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(sky_view) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(sky) },
                 ],
             });
             self.probe_bg[atlas] = Some((irradiance_ptr, bind_group));

@@ -40,7 +40,7 @@ struct TraceResult {
 @group(0) @binding(14) var probe_sampler: sampler;
 @group(0) @binding(15) var<storage, read> bvh_instances: array<BvhInstance>;
 // The sky's radiance by direction (rendering::pass::sky).
-@group(0) @binding(16) var t_sky_view: texture_2d<f32>;
+@group(0) @binding(16) var t_sky: texture_2d<f32>;
 
 // Shadow rays start this far off the surface, as a fraction of the probe spacing.
 const SHADOW_BIAS: f32 = 0.002;
@@ -469,8 +469,7 @@ fn sample_sky(ray_dir: vec3<f32>) -> vec3<f32> {
     if light_counts.num_sky == 0u {
         return vec3f(0.0);
     }
-    let sun = normalize(-(frame.inv_view * vec4<f32>(sky_lights[0].direction_vs, 0.0)).xyz);
-    return textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun), 0.0).rgb;
+    return textureSampleLevel(t_sky, probe_sampler, panorama_uv(ray_dir), 0.0).rgb;
 }
 
 // ── Main compute entry ────────────────────────────────────────────────────────

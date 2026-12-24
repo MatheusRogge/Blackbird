@@ -18,6 +18,19 @@ fn sky_view_uv(dir: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
     return vec2f(acos(clamp(cos_azimuth, -1.0, 1.0)) / 3.14159265, v);
 }
 
+// Sky panorama (rendering::pass::clouds) texture coordinates of the world direction `dir` (unit):
+// u the azimuth round +y, v from straight up (0) to straight down (1).
+fn panorama_uv(dir: vec3<f32>) -> vec2<f32> {
+    return vec2f(atan2(dir.z, dir.x) / 6.28318531 + 0.5, acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265);
+}
+
+// The world direction (unit) at sky panorama coordinates `uv`; inverts `panorama_uv`.
+fn panorama_dir(uv: vec2<f32>) -> vec3<f32> {
+    let azimuth = (uv.x - 0.5) * 6.28318531;
+    let polar = uv.y * 3.14159265;
+    return vec3f(sin(polar) * cos(azimuth), cos(polar), sin(polar) * sin(azimuth));
+}
+
 // The fog volume spans this far (m), its slices spaced like the aerial perspective's.
 const FOG_VOLUME_DISTANCE: f32 = 128.0;
 

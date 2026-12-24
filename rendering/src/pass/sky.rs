@@ -21,6 +21,8 @@ const MULTISCATTER_SIZE: u32 = 32;
 const SKY_VIEW_SIZE: (u32, u32) = (192, 108);
 /// Screen cells × slices; mirrors `AERIAL_SLICES` in `wgsl/sky.wgsl`.
 const AERIAL_SIZE: u32 = 32;
+/// The sky with its clouds by world direction, written by `CloudsPass`.
+pub(crate) const PANORAMA_SIZE: (u32, u32) = (256, 128);
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -29,8 +31,9 @@ struct SkyParams {
     illuminance: [f32; 4],
 }
 
-/// The sky-view and aerial perspective textures, allocated with the light buffers that carry them.
-pub(crate) fn alloc_luts(graph: &mut RenderGraph) -> (ResourceId, ResourceId) {
+/// The sky-view, aerial perspective and sky panorama textures, allocated with the light buffers
+/// that carry them.
+pub(crate) fn alloc_luts(graph: &mut RenderGraph) -> (ResourceId, ResourceId, ResourceId) {
     let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
     let sky_view = graph.alloc_resource_id(ResourceDescriptor::FixedTexture {
         size: wgpu::Extent3d { width: SKY_VIEW_SIZE.0, height: SKY_VIEW_SIZE.1, depth_or_array_layers: 1 },
@@ -38,7 +41,12 @@ pub(crate) fn alloc_luts(graph: &mut RenderGraph) -> (ResourceId, ResourceId) {
         format: FORMAT,
     });
     let aerial = graph.alloc_resource_id(ResourceDescriptor::Fixed3DTexture { size: [AERIAL_SIZE; 3], format: FORMAT, usage });
-    (sky_view, aerial)
+    let panorama = graph.alloc_resource_id(ResourceDescriptor::FixedTexture {
+        size: wgpu::Extent3d { width: PANORAMA_SIZE.0, height: PANORAMA_SIZE.1, depth_or_array_layers: 1 },
+        usage,
+        format: FORMAT,
+    });
+    (sky_view, aerial, panorama)
 }
 
 struct Gpu {
