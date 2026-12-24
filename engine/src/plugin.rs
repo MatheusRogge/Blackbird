@@ -18,6 +18,12 @@ impl std::fmt::Display for EnginePluginError {
 pub trait Plugin: Send + 'static {
     fn setup(&mut self, engine: &mut Engine) -> Result<(), EnginePluginError>;
     fn tick(&mut self, _engine: &mut Engine, _delta: f32) {}
+
+    /// The name its tick is profiled under: the type's name without its path.
+    fn name(&self) -> &'static str {
+        let name = std::any::type_name::<Self>();
+        name.rsplit("::").next().unwrap_or(name)
+    }
 }
 
 /// Blanket impl: closures work as setup-only plugins.

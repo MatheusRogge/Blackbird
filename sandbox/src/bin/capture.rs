@@ -5,6 +5,8 @@
 //!   --size WxH           default 1280x720
 //!   --frames N           frames rendered before the capture, so GI can converge (default 400)
 //!   --stats              print per-pass CPU/GPU timings after every frame
+//!   --stats-json PATH    write median / mean / max of every timing over the last frames as JSON
+//!   --stats-frames N     frames --stats-json summarizes (default 60)
 //!   --eye x,y,z          camera position (default: the scene's main camera)
 //!   --target x,y,z       point the camera looks at
 //!   --exposure E         linear exposure override (the compensation with --auto-exposure)
@@ -41,6 +43,7 @@
 //!   --sequence           also write each frame from the start of the move, as <out>_<frame>.png
 //! ```
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -56,6 +59,8 @@ use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
 use engine::rendering::mesh::Mesh;
 use engine::rendering::particles::ParticleEmitter;
 use engine::rendering::terrain::Terrain;
+use engine::profiling;
+use engine::rendering::{FrameStats, PassStats, ScopeStats};
 use engine::world::World;
 use engine::{Entity, EntityKey};
 use engine::rendering::origin::{dmat4, dvec3, vec3};
@@ -79,6 +84,8 @@ struct Options {
     burst: u32,
     points: Vec<(Vec3, f32, f32)>,
     stats: bool,
+    stats_json: Option<PathBuf>,
+    stats_frames: usize,
     flags: RenderDebugFlags,
     step: DVec3,
     turn: f32,
@@ -115,6 +122,8 @@ fn parse_args() -> Result<Options> {
         burst: 0,
         points: Vec::new(),
         stats: false,
+        stats_json: None,
+        stats_frames: 60,
         flags: RenderDebugFlags::default(),
         step: DVec3::zero(),
         turn: 0.0,
@@ -135,6 +144,8 @@ fn parse_args() -> Result<Options> {
             }
             "--frames" => options.frames = value()?.parse()?,
             "--stats" => options.stats = true,
+            "--stats-json" => options.stats_json = Some(value()?.into()),
+            "--stats-frames" => options.stats_frames = value()?.parse()?,
             "--eye" => options.eye = Some(parse_vec3(&value()?)?),
             "--target" => options.target = Some(parse_vec3(&value()?)?),
             "--exposure" => options.exposure = Some(value()?.parse()?),
@@ -383,13 +394,19 @@ fn main() -> Result<()> {
         clear_scene(&mut world);
         scenes = load_scene(&options, &mut world)?;
     }
+    let mut recent_stats = VecDeque::with_capacity(options.stats_frames);
     for frame in 0..options.frames {
-        world.tick_all(CAPTURE_FRAME_TIME);
+        {
+            let _s = profiling::scope("world_tick");
+            world.tick_all(CAPTURE_FRAME_TIME);
+        }
         if options.animate {
+            let _s = profiling::scope("animate");
             for scene in &mut scenes {
                 scene.animate(&mut world, CAPTURE_FRAME_TIME);
             }
         }
+        renderer.record_game_scopes(profiling::take_scopes());
         let recorded = frame + options.move_frames + options.hold >= options.frames;
         if recorded && frame + options.hold < options.frames {
             move_camera(&mut world, options.step, options.turn);
@@ -403,12 +420,77 @@ fn main() -> Result<()> {
         if options.stats {
             eprintln!("{}", renderer.frame_stats());
         }
+        if options.stats_json.is_some() {
+            if recent_stats.len() == options.stats_frames {
+                recent_stats.pop_front();
+            }
+            recent_stats.push_back(renderer.frame_stats().clone());
+        }
         if recorded && options.sequence {
             let stem = options.out.with_extension("");
             save(&renderer, &PathBuf::from(format!("{}_{frame:04}.png", stem.display())))?;
         }
     }
+    if let Some(path) = &options.stats_json {
+        std::fs::write(path, serde_json::to_string_pretty(&stats_summary(recent_stats.make_contiguous()))?)?;
+        println!("wrote {}", path.display());
+    }
     save(&renderer, &options.out)
+}
+
+/// Median / mean / max of each timing over `frames`. Pass CPU and scope times are each frame's own;
+/// GPU times are the latest read back, a few frames old.
+fn stats_summary(frames: &[FrameStats]) -> serde_json::Value {
+    fn summary(mut v: Vec<f32>) -> serde_json::Value {
+        if v.is_empty() {
+            return serde_json::Value::Null;
+        }
+        v.sort_by(f32::total_cmp);
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        serde_json::json!({ "med": v[v.len() / 2], "mean": mean, "max": v[v.len() - 1] })
+    }
+    let scopes = |of: &dyn Fn(&FrameStats) -> Option<&[ScopeStats]>| {
+        let mut names: Vec<&str> = Vec::new();
+        for scope in frames.iter().filter_map(of).flatten() {
+            if !names.contains(&scope.name) {
+                names.push(scope.name);
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let times = frames.iter().map(|f| of(f).and_then(|s| s.iter().find(|s| s.name == name)).map_or(0.0, |s| s.last_ms));
+                (name.to_string(), summary(times.collect()))
+            })
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let Some(last) = frames.last() else { return serde_json::Value::Null };
+    let passes: serde_json::Map<_, _> = last
+        .passes
+        .iter()
+        .map(|pass| {
+            fn of<'a>(f: &'a FrameStats, name: &str) -> Option<&'a PassStats> {
+                f.passes.iter().find(|p| p.name == name)
+            }
+            let pass_json = serde_json::json!({
+                "cpu": summary(frames.iter().filter_map(|f| of(f, pass.name)).map(|p| p.last_ms).collect()),
+                "gpu": summary(frames.iter().filter_map(|f| of(f, pass.name)).filter_map(|p| p.gpu_ms).collect()),
+                "draws": pass.draws.map(|d| d.draws),
+                "meshes": pass.draws.map(|d| d.instances),
+                "scopes": scopes(&|f| of(f, pass.name).map(|p| p.scopes.as_slice())),
+            });
+            (pass.name.to_string(), pass_json)
+        })
+        .collect();
+    serde_json::json!({
+        "frames": frames.len(),
+        "frame": summary(frames.iter().map(|f| f.frame_last_ms).collect()),
+        "cpu": summary(frames.iter().map(|f| f.cpu_last_ms).collect()),
+        "gpu_sum": summary(frames.iter().map(|f| f.passes.iter().filter_map(|p| p.gpu_ms).sum()).collect()),
+        "passes": passes,
+        "render_scopes": scopes(&|f| Some(f.render_scopes.as_slice())),
+        "game_scopes": scopes(&|f| Some(f.game_scopes.as_slice())),
+    })
 }
 
 fn save(renderer: &Renderer, path: &Path) -> Result<()> {

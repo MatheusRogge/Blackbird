@@ -2481,6 +2481,7 @@ dependencies = [
  "log",
  "pollster 1.0.1",
  "rendering",
+ "serde_json",
  "ultraviolet",
 ]
 

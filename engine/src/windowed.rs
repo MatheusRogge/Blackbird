@@ -255,7 +255,8 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
         // can forward them to UI systems (e.g. egui) without a separate channel.
         // The game thread sends on this after finishing its tick, preserving the
         // original game→render ordering guarantee.
-        let (render_tx, render_rx) = mpsc::sync_channel::<Vec<InputEvent>>(1);
+        // It also carries the tick's profiling scopes, for the frame stats.
+        let (render_tx, render_rx) = mpsc::sync_channel::<(Vec<InputEvent>, Vec<(&'static str, f32)>)>(1);
         let pending_resize = Arc::clone(&self.pending_resize);
 
         let window_clone = Arc::clone(&window);
@@ -270,7 +271,8 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                     }
 
                     match render_rx.recv() {
-                        Ok(events) => {
+                        Ok((events, game_scopes)) => {
+                            renderer.record_game_scopes(game_scopes);
                             #[cfg(feature = "ui")]
                             if let Some(overlay) = &mut egui_overlay {
                                 overlay.0.on_events(&events);
@@ -278,7 +280,9 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                             #[cfg(not(feature = "ui"))]
                             drop(events);
 
+                            let lock = engine_core::profiling::scope("world_lock");
                             let world = world_arc.read().expect("world RwLock poisoned");
+                            drop(lock);
 
                             #[cfg(feature = "ui")]
                             let overlay = egui_overlay
@@ -317,15 +321,19 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                     }
 
                     {
+                        let lock = engine_core::profiling::scope("world_lock");
                         let mut world = engine.world();
+                        drop(lock);
+                        let _s = engine_core::profiling::scope("world_tick");
                         world.tick_all(delta);
                     }
 
                     for plugin in &mut plugins {
+                        let _s = engine_core::profiling::scope(plugin.name());
                         plugin.tick(&mut engine, delta);
                     }
 
-                    let _ = render_tx.send(render_events);
+                    let _ = render_tx.send((render_events, engine_core::profiling::take_scopes()));
                 }
             })
             .unwrap();

@@ -23,7 +23,7 @@ pub mod terrain;
 pub mod texture;
 
 pub use debug_flags::RenderDebugFlags;
-pub use profiler::{DrawCounts, FrameStats, Hitch, PassStats};
+pub use profiler::{DrawCounts, FrameStats, Hitch, PassStats, ScopeStats};
 pub use renderer::RenderGraphBuilder;
 pub use texture::TextureAsset;
 pub use wgpu;

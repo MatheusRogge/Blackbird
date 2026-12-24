@@ -338,6 +338,7 @@ impl Pass for BvhUploadPass {
         // Blended surfaces would block GI rays as if they were solid. Plant chunks (`wind`) are left
         // out: their blades are open borders no LOD simplifies, and a terrain's grass alone
         // overflows the triangle buffer.
+        let track = engine_core::profiling::scope("track");
         let handles: Vec<_> =
             world.get_entity_handles::<Mesh>().into_iter().filter(|h| !h.entity.is_blended() && h.entity.material.wind == 0.0).collect();
 
@@ -415,6 +416,8 @@ impl Pass for BvhUploadPass {
         }
         // The first builds are waited for: DDGI started on an empty BVH and settled elsewhere
         // (Sponza's indirect light darker for good). Later ones replace theirs when they're done.
+        drop(track);
+        let wait = engine_core::profiling::scope("builds");
         let builds = self.builds.lock().expect("bvh builds poisoned");
         let mut built: Vec<StaticBuild> = builds.try_iter().collect();
         let answered = |built: &[StaticBuild], (cell, serial): (&Cell, &u64)| built.iter().any(|b| b.cell == *cell && b.serial == *serial);
@@ -437,7 +440,9 @@ impl Pass for BvhUploadPass {
                 self.static_blases.insert(cell, blas);
             }
         }
+        drop(wait);
 
+        let _upload = engine_core::profiling::scope("upload");
         for handle in &handles {
             let mesh = handle.entity;
             let tracked = self.tracked.get_mut(&handle.id).expect("tracked above");

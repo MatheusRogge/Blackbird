@@ -17,7 +17,7 @@ pub mod windowed;
 pub mod logging;
 
 // Re-export core primitives so users only need to import `engine`.
-pub use engine_core::{entity, input, world};
+pub use engine_core::{entity, input, profiling, world};
 pub use engine_core::entity::{Controllable, Entity, EntityKey};
 pub use engine_core::input::{InputEvent, Key, Modifiers, MouseButton};
 pub use engine_core::world::EntityHandle;

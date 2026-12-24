@@ -42,8 +42,10 @@ Re-exports: `engine_core::{entity, input, world}`, `Entity`, `EntityKey`, `Contr
 pub trait Plugin: Send + 'static {
     fn setup(&mut self, engine: &mut Engine) -> Result<(), EnginePluginError>;
     fn tick(&mut self, _engine: &mut Engine, _delta: f32) {}
+    fn name(&self) -> &'static str { /* type name without its path */ }
 }
 ```
+`name` labels the plugin's tick in the profiler (`FrameStats::game_scopes`).
 Any `FnMut(&mut Engine) -> Result<(), EnginePluginError>` closure is a setup-only plugin.
 
 ### `application.rs`
@@ -64,7 +66,7 @@ WindowedApplication::new(render_graph_builder)
 `CloseGuard` (cloneable, shared state, usable from any thread): while `set_veto(true)`, the window's close button only records a request (`take_close_request()`) instead of shutting down, so the app can ask first; `exit()` shuts down regardless (checked on the next redraw). Without a guard, closing exits at once. The editor vetoes while there are unsaved changes.
 On winit `resumed` it creates the window, builds the `Renderer` (blocking on `pollster`), takes `Engine` and the plugins out of the inner `HeadlessApplication`, and spawns the **game** and **render** threads (see the root `AGENTS.md` for the thread model). Plugin setup already ran on the main thread at `add_plugin` time, before any window exists.
 
-Per game tick: inputs → `InputBuffer`, `World::tick_all`, `Plugin::tick` for each plugin in order, then the input batch goes to the render thread for egui.
+Per game tick: inputs → `InputBuffer`, `World::tick_all`, `Plugin::tick` for each plugin in order, then the input batch goes to the render thread for egui, along with the tick's `engine_core::profiling` scopes (`world_lock`, `world_tick`, one per plugin `name`), which the renderer shows as `FrameStats::game_scopes`. The render thread times its own `world_lock` wait.
 
 Winit translation: named keys map to `Key::*`. Everything else becomes `Key::Scancode(physical scancode)`. Pixel scroll deltas are divided by 20.
 

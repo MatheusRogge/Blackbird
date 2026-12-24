@@ -256,6 +256,11 @@ impl Renderer {
         self.graph.frame_stats()
     }
 
+    /// The game thread's `engine_core::profiling` scopes for the tick being drawn, shown in `FrameStats::game_scopes`.
+    pub fn record_game_scopes(&mut self, scopes: Vec<(&'static str, f32)>) {
+        self.graph.record_game_scopes(scopes);
+    }
+
     pub fn debug_flags_arc(&self) -> Arc<RwLock<RenderDebugFlags>> {
         self.graph.debug_flags_arc()
     }
@@ -285,6 +290,7 @@ impl Renderer {
                     surface.configure(&self.device, &self.config);
                     *needs_reconfigure = false;
                 }
+                let acquire = engine_core::profiling::scope("acquire");
                 let surface_texture = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
                     wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
@@ -299,6 +305,7 @@ impl Renderer {
                         return;
                     }
                 };
+                drop(acquire);
                 (surface_texture.texture.clone(), Some(surface_texture))
             }
             Target::Offscreen { texture } => (texture.clone(), None),
@@ -341,22 +348,32 @@ impl Renderer {
             let mut ui_encoder = self.device.create_command_encoder(
                 &wgpu::CommandEncoderDescriptor { label: Some("ui") },
             );
-            overlay.execute(&self.device, &self.queue, &mut ui_encoder, &overlay_view, size, world);
+            {
+                let _s = engine_core::profiling::scope("overlay");
+                overlay.execute(&self.device, &self.queue, &mut ui_encoder, &overlay_view, size, world);
+            }
+            let _s = engine_core::profiling::scope("submit");
             self.queue.submit([cmd, ui_encoder.finish()]);
         } else {
+            let _s = engine_core::profiling::scope("submit");
             self.queue.submit(std::iter::once(cmd));
         }
 
         self.graph.schedule_gpu_readback(&self.device);
         match surface_texture {
-            Some(surface_texture) => self.queue.present(surface_texture),
+            Some(surface_texture) => {
+                let _s = engine_core::profiling::scope("present");
+                self.queue.present(surface_texture);
+            }
             // Nothing paces offscreen frames, so keep at most one in flight.
             None => {
+                let _s = engine_core::profiling::scope("gpu_wait");
                 if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
                     log::error!("waiting for the headless frame failed: {e}");
                 }
             }
         }
+        self.graph.record_render_tail(engine_core::profiling::take_scopes());
     }
 
     /// Copies the last rendered frame back from a headless renderer.

@@ -296,6 +296,7 @@ pub struct RenderGraph {
     nodes: Vec<GraphNode>,
     profiler: FrameProfiler,
     gpu_profiler: Option<GpuProfiler>,
+    render_tail: Vec<(&'static str, f32)>,
     gpu_resolved: bool,
     surface_size: (u32, u32),
     /// Size of the output region, which `ResourceDescriptor::OutputTexture`s take.
@@ -318,6 +319,7 @@ impl Default for RenderGraph {
             nodes: Vec::new(),
             profiler: FrameProfiler::default(),
             gpu_profiler: None,
+            render_tail: Vec::new(),
             gpu_resolved: false,
             surface_size: (0, 0),
             output_size: (0, 0),
@@ -485,6 +487,15 @@ impl RenderGraph {
         self.profiler.stats()
     }
 
+    pub fn record_game_scopes(&mut self, scopes: Vec<(&'static str, f32)>) {
+        self.profiler.record_game_scopes(scopes);
+    }
+
+    /// Scopes after the graph (overlay, submit, present), shown with the next frame's render scopes.
+    pub fn record_render_tail(&mut self, scopes: Vec<(&'static str, f32)>) {
+        self.render_tail = scopes;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &mut self,
@@ -524,10 +535,13 @@ impl RenderGraph {
             self.origin.follow(camera.eye);
         }
         let origin = self.origin;
-        self.ctx
-            .geometry
-            .get_or_insert_with(|| GeometryArena::new(device))
-            .sync(device, queue, world, origin, surface_size.1);
+        {
+            let _s = engine_core::profiling::scope("geometry_sync");
+            self.ctx
+                .geometry
+                .get_or_insert_with(|| GeometryArena::new(device))
+                .sync(device, queue, world, origin, surface_size.1);
+        }
         self.ctx
             .frame
             .get_or_insert_with(|| FrameArena::new(device))
@@ -536,6 +550,9 @@ impl RenderGraph {
             .alias_screen_textures(device, order, output, surface_size);
         let geometry = self.ctx.geometry.as_ref().expect("geometry arena");
         let frame = self.ctx.frame.as_ref().expect("frame arena");
+        let mut render_scopes = std::mem::take(&mut self.render_tail);
+        render_scopes.extend(engine_core::profiling::take_scopes());
+        self.profiler.record_render_scopes(render_scopes);
 
         let (sw, sh) = surface_size;
         let output_size = (output_rect[2], output_rect[3]);
@@ -699,6 +716,7 @@ impl RenderGraph {
 
             pass.execute(device, queue, &mut encoder, &ctx, world);
             self.profiler.record_pass(pass_name, t0.elapsed());
+            self.profiler.record_scopes(pass_name, engine_core::profiling::take_scopes());
             self.profiler.record_draws(pass_name, pass.draw_counts());
 
             if let Some(gpu) = &self.gpu_profiler {

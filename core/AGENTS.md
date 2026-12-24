@@ -1,6 +1,6 @@
 # core (`engine_core`)
 
-Engine-agnostic primitives shared by every other crate. No GPU, windowing or threading code. Dependencies: `slotmap`, `downcast-rs`, `ultraviolet`, and `serde` behind the `serde` feature (enabled by `project`).
+Engine-agnostic primitives shared by every other crate. No GPU, windowing or threading code. Dependencies: `slotmap`, `downcast-rs`, `ultraviolet`, `serde` behind the `serde` feature (enabled by `project`).
 
 ## Modules
 
@@ -25,6 +25,9 @@ Iteration order is slotmap order, not insertion order guaranteed across removals
 
 ### `animation`
 Keyframe math with no knowledge of entities. `Curve { components (1–4), rotation, keys }` with `Key { time, value: [f32; 4], interpolation, in_tangent, out_tangent }`; `sample(t)` holds the end keys outside the range. `Interpolation` (set on the earlier key of a segment): `Step`, `Linear` (slerp for rotation curves), `Smooth` (Hermite with Catmull-Rom tangents), `EaseIn` / `EaseOut` / `EaseInOut` (cubic), `Cubic` (Hermite with the keys' own tangents in value per second, like glTF CUBICSPLINE). Rotation curves are normalized after every non-step blend. `Clip<T> { name, tracks: Vec<(T, Curve)>, wrap: Loop | Once }` (`duration`, `local_time(elapsed)`, `sample(t)`), `Playback { elapsed, speed, playing }` (`advance(delta)`).
+
+### `profiling`
+`let _s = scope("name");` adds the time until the guard drops to the calling thread's per-name totals (summed over repeated uses); `take_scopes()` drains them as `(name, ms)` in first-use order. The render graph drains them after each pass (`PassStats::scopes`), before its passes and after `Renderer::render` (`FrameStats::render_scopes`); the windowed game thread after each tick (`game_scopes`). A scope on a thread nobody drains just keeps summing.
 
 ### `quality`
 - `QualityTier` (Low / Medium / High / Ultra, `ALL`, `label`, `from_name`), `QualityPreset` (the values a tier sets: SSR, traced reflections, reflection probe, AO, contact shadows, shadow mask, TAA, bloom, motion blur, subsurface scattering, shadow-mask light count, shadow page budget, DDGI update interval, render scale (%), DDGI rays per probe, max shadowed lights, max emissive-mesh lights, skinned BVH triangles re-posed per frame, streaming memory in MiB (1024 / 1536 / 2048 / 3072, which only the player reads: `GltfScene::with_budget`), optional streaming levels (1 / 2 / 3 / 3: how many of the high / medium / low priorities nodes mark load, `GltfScene::with_lowest_priority`), sun shadow distance in metres (150 / 200 / 300 / 400: `shadow`'s sharp cascades end there and a cached far cascade takes over); `defaults(tier)` is the built-in table, Low = GTX 970 at 1080p60), `QualityPresets { low, medium, high, ultra }` (`get` / `get_mut`). Here so `project` (saves them) and `rendering` (`RenderDebugFlags::set_quality` applies them) share one definition without depending on each other. With `serde`, saved presets missing a field take Ultra's value and a missing tier its defaults.

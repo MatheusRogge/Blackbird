@@ -615,10 +615,12 @@ impl ShadowPass {
             self.rendered[slot] = Some(*caster);
         }
         if !dirty.is_empty() {
+            let _s = engine_core::profiling::scope("invalidate");
             self.virtual_shadows.invalidate(&dirty);
         }
         if let Some(mask) = self.page_requests.lock().expect("page requests poisoned").take() {
             let bias = self.rendered.map(|caster| caster.map_or(0, |c| c.page_bias()));
+            let _s = engine_core::profiling::scope("request");
             self.virtual_shadows.request(&mask, self.frame, &bias);
         }
 
@@ -645,7 +647,10 @@ impl ShadowPass {
         params_buf.write(queue, bytemuck::bytes_of(&self.local_params));
 
         let budget = self.debug_flags.read().expect("debug_flags poisoned").shadow_page_budget;
-        let mut jobs = self.virtual_shadows.pending(budget.min(LOCAL_PAGE_BUDGET));
+        let mut jobs = {
+            let _s = engine_core::profiling::scope("pending");
+            self.virtual_shadows.pending(budget.min(LOCAL_PAGE_BUDGET))
+        };
         jobs.truncate(LOCAL_SHADOW_FACES + LOCAL_PAGE_BUDGET);
         // Pages rendered into the static atlas this frame come first; every page gets the moving
         // casters drawn over its restored static map.
@@ -1471,6 +1476,7 @@ impl Pass for ShadowPass {
 
         // Glass and other blended surfaces stay out of the depth maps; they tint the light that
         // passes them through the glass tint maps instead.
+        let casters_scope = engine_core::profiling::scope("casters");
         let (glass, meshes): (Vec<_>, Vec<_>) =
             world.get_entity_handles::<Mesh>().into_iter().partition(|h| h.entity.is_blended());
         let opaque_casters: Vec<_> =
@@ -1486,6 +1492,7 @@ impl Pass for ShadowPass {
                 scene.extend(caster.bounds.max);
             }
         }
+        drop(casters_scope);
         if scene.is_empty() {
             return;
         }
@@ -1613,6 +1620,7 @@ impl Pass for ShadowPass {
         let aspect = camera.aspect_or(w as f32 / h as f32);
 
         let mut view_to_shadow_raw = [[[0f32; 4]; 4]; NUM_CASCADES];
+        let cascades_scope = engine_core::profiling::scope("cascades");
 
         for i in 0..NUM_CASCADES {
             let light_vp = match (&self.far_cascade, far) {
@@ -1709,7 +1717,9 @@ impl Pass for ShadowPass {
             );
         }
 
+        drop(cascades_scope);
         let pixel_per_depth = 2.0 * (camera.fovy * 0.5).tan() / ctx.surface_size.1.max(1) as f32;
+        let _s = engine_core::profiling::scope("local");
         self.render_local_shadows(device, encoder, queue, ctx, &opaque_casters, &masked_casters, &glass_casters, pixel_per_depth);
         self.instances.finish(queue);
 

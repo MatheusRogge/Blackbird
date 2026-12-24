@@ -448,11 +448,14 @@ impl Pass for GBufferPass {
             return;
         };
         // Before the render pass opens, so no resource creation happens during command recording.
+        let prepare = engine_core::profiling::scope("materials");
         materials.prepare(device, queue, encoder, meshes.iter().map(|h| (h.entity, ctx.geometry.uv_per_pixel(h.id))));
 
         // Frustum-culled on the CPU, then bucketed by pipeline (terrain, double-sided) for the GPU's
         // occlusion culling (`occlusion`); meshes sharing both and geometry become one instanced
         // draw. Materials are bindless, so they don't split draws.
+        drop(prepare);
+        let cull = engine_core::profiling::scope("cull_sort");
         let (w, h) = ctx.surface_size;
         let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
         let mut visible: Vec<_> = meshes
@@ -484,6 +487,7 @@ impl Pass for GBufferPass {
         let camera = ctx.buffers.get(&self.camera_buffer_id).expect("gbuffer reads the camera buffer");
         let depth = ctx.textures[&self.depth_id];
         culler.prepare(device, queue, camera.binding(), (depth.width(), depth.height()), &bucketed);
+        drop(cull);
 
         let instance_bind_group = culler.instance_ids().map(|ids| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {

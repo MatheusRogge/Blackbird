@@ -245,8 +245,26 @@ fn frame_timings(ui: &mut egui::Ui, stats: &FrameStats) {
                 }
             }
             ui.end_row();
+            scope_rows(ui, &pass.scopes);
         }
     });
+    for (thread, scopes) in [("render thread", &stats.render_scopes), ("game thread", &stats.game_scopes)] {
+        if scopes.is_empty() {
+            continue;
+        }
+        ui.separator();
+        ui.label(egui::RichText::new(thread).weak());
+        egui::Grid::new(thread).num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| scope_rows(ui, scopes));
+    }
+}
+
+/// `engine_core::profiling` scopes as indented grid rows: name, 60-frame average CPU time.
+fn scope_rows(ui: &mut egui::Ui, scopes: &[crate::profiler::ScopeStats]) {
+    for scope in scopes {
+        ui.label(egui::RichText::new(format!("  · {}", scope.name)).weak());
+        ui.label(egui::RichText::new(format!("{:6.2}", scope.avg_ms)).weak());
+        ui.end_row();
+    }
 }
 
 fn memory(ui: &mut egui::Ui, stats: &FrameStats) {

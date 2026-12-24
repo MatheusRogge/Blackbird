@@ -22,6 +22,17 @@ pub struct PassStats {
     pub gpu_ms: Option<f32>,
     /// Last frame's draws, from passes that count them (`Pass::draw_counts`).
     pub draws: Option<DrawCounts>,
+    /// `engine_core::profiling::scope`s inside the pass.
+    pub scopes: Vec<ScopeStats>,
+}
+
+/// A named `engine_core::profiling::scope`'s time per frame, summed over its uses in the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeStats {
+    pub name: &'static str,
+    pub last_ms: f32,
+    /// 60-frame average, counting frames it didn't run in as 0.
+    pub avg_ms: f32,
 }
 
 /// A pass's mesh draws in one frame: `draws` calls drawing `instances` meshes.
@@ -53,7 +64,14 @@ pub struct FrameStats {
     pub hitches: Vec<Hitch>,
     /// CPU time recording the render graph (60-frame average).
     pub cpu_ms: f32,
+    /// This frame's own interval and recording time, unaveraged.
+    pub frame_last_ms: f32,
+    pub cpu_last_ms: f32,
     pub passes: Vec<PassStats>,
+    /// Render-thread scopes outside the graph's passes (world lock, overlay, present), since the previous frame.
+    pub render_scopes: Vec<ScopeStats>,
+    /// Game-thread scopes of the tick this frame drew: world lock, world tick, each plugin.
+    pub game_scopes: Vec<ScopeStats>,
     pub memory: ArenaStats,
     /// Pixels tall the graph renders to, which mesh LODs are picked for.
     pub view_height: u32,
@@ -80,6 +98,17 @@ impl fmt::Display for FrameStats {
             if let Some(d) = pass.draws {
                 write!(f, "  {} draws, {} meshes", d.draws, d.instances)?;
             }
+            for scope in &pass.scopes {
+                write!(f, "\n    · {:16} cpu {:6.2}ms  avg {:6.2}ms", scope.name, scope.last_ms, scope.avg_ms)?;
+            }
+        }
+        for (thread, scopes) in [("render", &self.render_scopes), ("game", &self.game_scopes)] {
+            if !scopes.is_empty() {
+                write!(f, "\n  {thread}:")?;
+                for scope in scopes {
+                    write!(f, "  {} {:.2}ms", scope.name, scope.avg_ms)?;
+                }
+            }
         }
         Ok(())
     }
@@ -97,6 +126,9 @@ pub struct FrameProfiler {
     pass_times: HashMap<&'static str, VecDeque<f32>>,
     pass_order: Vec<&'static str>,
     pass_draws: HashMap<&'static str, DrawCounts>,
+    pass_scopes: HashMap<&'static str, ScopeHistory>,
+    render_scopes: ScopeHistory,
+    game_scopes: ScopeHistory,
     /// Latest GPU time per pass, a few frames old (timestamp readback).
     pass_gpu: HashMap<&'static str, f32>,
     frame_start: Instant,
@@ -115,6 +147,9 @@ impl Default for FrameProfiler {
             pass_times: HashMap::new(),
             pass_order: Vec::new(),
             pass_draws: HashMap::new(),
+            pass_scopes: HashMap::new(),
+            render_scopes: ScopeHistory::default(),
+            game_scopes: ScopeHistory::default(),
             pass_gpu: HashMap::new(),
             frame_start: Instant::now(),
             last_stats: FrameStats::default(),
@@ -160,6 +195,18 @@ impl FrameProfiler {
         };
     }
 
+    pub fn record_scopes(&mut self, pass: &'static str, scopes: Vec<(&'static str, f32)>) {
+        self.pass_scopes.entry(pass).or_default().record(scopes);
+    }
+
+    pub fn record_render_scopes(&mut self, scopes: Vec<(&'static str, f32)>) {
+        self.render_scopes.record(scopes);
+    }
+
+    pub fn record_game_scopes(&mut self, scopes: Vec<(&'static str, f32)>) {
+        self.game_scopes.record(scopes);
+    }
+
     pub fn end_frame(&mut self) {
         push_capped(&mut self.cpu_times, self.frame_start.elapsed().as_secs_f32() * 1000.0);
         self.frame += 1;
@@ -175,6 +222,7 @@ impl FrameProfiler {
                 avg_ms: rolling_avg(history),
                 gpu_ms: self.pass_gpu.get(name).copied(),
                 draws: self.pass_draws.get(name).copied(),
+                scopes: self.pass_scopes.get(name).map(ScopeHistory::stats).unwrap_or_default(),
             })
         }).collect();
 
@@ -190,7 +238,11 @@ impl FrameProfiler {
             low_01_ms,
             hitches: self.hitches.iter().copied().collect(),
             cpu_ms: rolling_avg(&self.cpu_times),
+            frame_last_ms: *self.frame_intervals.back().unwrap_or(&0.0),
+            cpu_last_ms: *self.cpu_times.back().unwrap_or(&0.0),
             passes,
+            render_scopes: self.render_scopes.stats(),
+            game_scopes: self.game_scopes.stats(),
             memory: ArenaStats::default(),
             view_height: 0,
         };
@@ -209,6 +261,33 @@ impl FrameProfiler {
 
     pub fn stats(&self) -> &FrameStats {
         &self.last_stats
+    }
+}
+
+/// Per-name scope times of the last `HISTORY` records, in first-seen order.
+#[derive(Default)]
+struct ScopeHistory {
+    times: Vec<(&'static str, VecDeque<f32>)>,
+}
+
+impl ScopeHistory {
+    fn record(&mut self, scopes: Vec<(&'static str, f32)>) {
+        for &(name, _) in &scopes {
+            if !self.times.iter().any(|(n, _)| *n == name) {
+                self.times.push((name, VecDeque::with_capacity(HISTORY)));
+            }
+        }
+        for (name, history) in &mut self.times {
+            let ms = scopes.iter().find(|(n, _)| n == name).map_or(0.0, |&(_, ms)| ms);
+            push_capped(history, ms);
+        }
+    }
+
+    fn stats(&self) -> Vec<ScopeStats> {
+        self.times
+            .iter()
+            .map(|(name, history)| ScopeStats { name, last_ms: *history.back().unwrap_or(&0.0), avg_ms: rolling_avg(history) })
+            .collect()
     }
 }
 
@@ -370,5 +449,15 @@ mod tests {
         assert_eq!(stats.hitches.len(), 1);
         assert!(stats.hitches[0].ms >= 30.0);
         assert_eq!(stats.low_01_ms, stats.hitches[0].ms);
+    }
+
+    #[test]
+    fn a_scope_missing_from_a_frame_counts_as_zero() {
+        let mut history = ScopeHistory::default();
+        history.record(vec![("a", 4.0)]);
+        history.record(vec![("b", 2.0)]);
+        let stats = history.stats();
+        assert_eq!(stats[0], ScopeStats { name: "a", last_ms: 0.0, avg_ms: 2.0 });
+        assert_eq!(stats[1], ScopeStats { name: "b", last_ms: 2.0, avg_ms: 2.0 });
     }
 }
