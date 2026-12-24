@@ -202,6 +202,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             gbuffer_outputs.depth_id,
             cluster_outputs.cluster_params_id,
             light_buffers.sky_view_id,
+            light_buffers.aerial_perspective_id,
             ShaderAsset::from_raw(include_str!("../shaders/clouds.wgsl")),
         );
         graph.add_pass(device, clouds_pass);

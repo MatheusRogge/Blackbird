@@ -1,12 +1,14 @@
 #import camera
 #import lights
 #import math
+#import sky
 
 // Volumetric clouds (rendering::pass::clouds): a layer CLOUD_BOTTOM to CLOUD_TOP above the ground
 // on the sky pass's planet, ray-marched at half width and half height. Each frame marches one
 // pixel in every CHECKER × CHECKER block and reprojects the rest from last frame by their cloud
-// distance; the result is upsampled for composite, which lays it over the sky. Half-resolution
-// pixels with no sky in their 2 × 2 block skip all of it and store COVERED.
+// distance; the result is upsampled for composite, which lays it over the scene. Each march stops at
+// the farthest geometry in its half-resolution pixel's 2 × 2 block, and pixels whose block lies
+// wholly before the layer skip all of it and store COVERED.
 
 // Mirrors rendering::pass::clouds::CloudParams.
 struct CloudParams {
@@ -40,6 +42,10 @@ struct CloudParams {
 @group(0) @binding(17) var out_full: texture_storage_2d<rgba16float, write>;
 // G-buffer depth (reversed-Z, 0 = sky).
 @group(0) @binding(18) var t_depth: texture_depth_2d;
+// The air before each pixel (rendering::pass::sky): rgb in-scattered radiance, a transmittance.
+@group(0) @binding(19) var t_aerial: texture_3d<f32>;
+// This frame's cloud distance (km) in r, for the upsample.
+@group(0) @binding(20) var t_cloud_distance: texture_2d<f32>;
 
 // Mirror rendering::atmosphere's BOTTOM_RADIUS, in metres.
 const PLANET_RADIUS: f32 = 6360000.0;
@@ -52,8 +58,8 @@ const DETAIL_SIZE: f32 = 500.0;
 // Extinction (per m) at density 1.
 const EXTINCTION: f32 = 0.04;
 const STEPS: u32 = 64u;
-// Metres of the longest stretch of the layer a ray marches, and where clouds fade into the
-// distance (aerial perspective takes over in a later pass).
+// Metres of the longest stretch of the layer a ray marches, and where clouds fade out before the
+// march's horizon (aerial perspective has made them haze by then).
 const MAX_MARCH: f32 = 20000.0;
 const FADE_START: f32 = 15000.0;
 const FADE_END: f32 = 30000.0;
@@ -267,15 +273,16 @@ struct Clouds {
     distance: f32,
 }
 
-fn march(dir: vec3<f32>, jitter: f32) -> Clouds {
+// The clouds along `dir` up to `limit` m, seen at screen `uv`.
+fn march(uv: vec2<f32>, dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     var out = Clouds(vec4f(0.0, 0.0, 0.0, 1.0), FADE_END);
     if params.sun.w <= 0.0 { return out; }
     let eye = camera.inv_view[3].xyz + camera.origin.xyz;
     let origin = vec3f(0.0, PLANET_RADIUS + eye.y, 0.0);
     let span = layer_span(origin, dir);
-    if span.y <= span.x || span.x > FADE_END { return out; }
+    if span.y <= span.x || span.x > FADE_END || span.x >= limit { return out; }
     let start = span.x;
-    let end = min(span.y, start + MAX_MARCH);
+    let end = min(min(span.y, start + MAX_MARCH), limit);
     let dt = (end - start) / f32(STEPS);
     let c = dot(dir, params.sun.xyz);
     let phases = vec3f(phase(c, 1.0), phase(c, 0.5), phase(c, 0.25));
@@ -307,8 +314,12 @@ fn march(dir: vec3<f32>, jitter: f32) -> Clouds {
         if transmittance < 0.01 { break; }
     }
     let fade = 1.0 - smoothstep(FADE_START, FADE_END, start);
-    out.color = vec4f(radiance * fade * cp.exposure, mix(1.0, transmittance, fade));
     out.distance = select(FADE_END, weighted / weight, weight > 0.0);
+    out.color.a = mix(1.0, transmittance, fade);
+    // The air between the camera and the cloud dims it and scatters in where it covers the sky
+    // behind, whose own radiance already holds that air.
+    let air = textureSampleLevel(t_aerial, s_clamp, aerial_coord(uv, out.distance).xyz, 0.0);
+    out.color = vec4f((radiance * fade * air.a + air.rgb * (1.0 - out.color.a)) * cp.exposure, out.color.a);
     return out;
 }
 
@@ -318,28 +329,44 @@ fn view_dir(uv: vec2<f32>) -> vec3<f32> {
     return normalize(far.xyz / far.w - camera.inv_view[3].xyz);
 }
 
-// Whether any full-resolution pixel of half-resolution pixel `id`'s 2 × 2 block shows the sky.
-fn shows_sky(id: vec2<u32>) -> bool {
+// Distance (m) from the camera to the surface at reversed-Z `depth` through `uv`; the sky's is
+// unbounded.
+fn surface_distance(uv: vec2<f32>, depth: f32) -> f32 {
+    if depth <= 0.0 { return 1e30; }
+    let p = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    return length(p.xyz / p.w - camera.inv_view[3].xyz);
+}
+
+// Distance (m) to the farthest surface in half-resolution pixel `id`'s 2 × 2 block at `uv`.
+fn block_limit(id: vec2<u32>, uv: vec2<f32>) -> f32 {
     let last = textureDimensions(t_depth) - 1u;
-    var sky = false;
+    var farthest = 1.0;
     for (var i = 0u; i < 4u; i++) {
-        sky = sky || textureLoad(t_depth, min(id * 2u + vec2u(i & 1u, i >> 1u), last), 0) <= 0.0;
+        farthest = min(farthest, textureLoad(t_depth, min(id * 2u + vec2u(i & 1u, i >> 1u), last), 0));
     }
-    return sky;
+    return surface_distance(uv, farthest);
+}
+
+// Whether the cloud layer begins past `limit` m along `dir`.
+fn before_layer(dir: vec3<f32>, limit: f32) -> bool {
+    let eye_y = camera.inv_view[3].y + camera.origin.y;
+    let span = layer_span(vec3f(0.0, PLANET_RADIUS + eye_y, 0.0), dir);
+    return span.y <= span.x || span.x >= limit;
 }
 
 @compute @workgroup_size(8, 8)
 fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(out_color);
     if any(id.xy >= size) { return; }
-    if !shows_sky(id.xy) {
+    let dims = vec2<f32>(size);
+    let uv = (vec2<f32>(id.xy) + 0.5) / dims;
+    let dir = view_dir(uv);
+    let limit = block_limit(id.xy, uv);
+    if params.sun.w <= 0.0 || before_layer(dir, limit) {
         textureStore(out_color, id.xy, COVERED);
         textureStore(out_distance, id.xy, vec4f(0.0));
         return;
     }
-    let dims = vec2<f32>(size);
-    let uv = (vec2<f32>(id.xy) + 0.5) / dims;
-    let dir = view_dir(uv);
     let frame = u32(camera.depth_params.z);
     let turn = frame % (CHECKER * CHECKER);
     let marched = (id.x % CHECKER) + (id.y % CHECKER) * CHECKER == turn;
@@ -361,13 +388,14 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let jitter = interleaved_gradient_noise(vec2<f32>(id.xy) + f32(frame % 64u) * 5.588238);
-    let clouds = march(dir, jitter);
+    let clouds = march(uv, dir, limit, jitter);
     textureStore(out_color, id.xy, clouds.color);
     textureStore(out_distance, id.xy, vec4f(clouds.distance * 0.001, 0.0, 0.0, 1.0));
 }
 
 // The clouds at full resolution, for composite: bilinear over the half-resolution pixels that
-// aren't COVERED, so the clear they hold doesn't thin clouds along silhouettes.
+// aren't COVERED and whose cloud lies before this pixel's surface, so neither the clear they hold
+// thins clouds along silhouettes nor clouds behind a surface spill over it.
 @compute @workgroup_size(8, 8)
 fn cs_upsample(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(out_full);
@@ -376,13 +404,15 @@ fn cs_upsample(@builtin(global_invocation_id) id: vec3<u32>) {
     let f = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(half_size) / vec2<f32>(size) - 0.5;
     let base = vec2<i32>(floor(f));
     let w = fract(f);
+    let surface = surface_distance((vec2<f32>(id.xy) + 0.5) / vec2<f32>(size), textureLoad(t_depth, id.xy, 0)) * 0.001;
     var sum = vec4f(0.0);
     var total = 0.0;
     for (var i = 0; i < 4; i++) {
         let o = vec2<i32>(i & 1, i >> 1);
-        let c = textureLoad(t_clouds, clamp(base + o, vec2<i32>(0), vec2<i32>(half_size) - 1), 0);
+        let p = clamp(base + o, vec2<i32>(0), vec2<i32>(half_size) - 1);
+        let c = textureLoad(t_clouds, p, 0);
         let bw = mix(1.0 - w, w, vec2<f32>(o));
-        let weight = select(0.0, bw.x * bw.y, c.a >= 0.0);
+        let weight = select(0.0, bw.x * bw.y, c.a >= 0.0 && textureLoad(t_cloud_distance, p, 0).r < surface);
         sum += c * weight;
         total += weight;
     }
