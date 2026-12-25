@@ -156,7 +156,8 @@ impl<B: RenderGraphBuilder> WindowedApplication<B> {
                     source: Some(Box::new(e)),
                 })?;
 
-        event_loop.set_control_flow(ControlFlow::Poll);
+        // Frames are driven by the render thread's request_redraw; Poll spun a core at 100%.
+        event_loop.set_control_flow(ControlFlow::Wait);
 
         event_loop
             .run_app(&mut self)
