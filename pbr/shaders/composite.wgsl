@@ -7,7 +7,7 @@
 // Adds reflections to the lit image: SSR where it hit, blurred by roughness, else the probe
 // fallback; then the air between the camera and each surface (aerial perspective), the clouds in
 // front of the sky or a surface, and the scene's height fog over it all, sky included
-// (rendering::pass::fog_volume).
+// (rendering::pass::fog_volume), sunlit past the froxel volume (`far_fog_light`).
 
 @group(0) @binding(0) var t_lit:               texture_2d<f32>;
 // rgb: reflection weight (0 = nothing to reflect), a: roughness. Written by lighting.wgsl.
@@ -28,11 +28,15 @@
 // The clouds (rendering::pass::clouds): rgb exposed radiance, a transmittance.
 @group(0) @binding(8) var t_clouds:            texture_2d<f32>;
 
-@group(0) @binding(9) var<uniform> debug: DebugFlags;
-@group(0) @binding(10) var<uniform> camera: CameraUniform;
+// The sun's transmittance through the clouds (rendering::pass::clouds), where `cloud_shadow` says.
+@group(0) @binding(9) var t_cloud_shadow:      texture_2d<f32>;
+
+@group(0) @binding(10) var<uniform> debug: DebugFlags;
+@group(0) @binding(11) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(11) var<uniform> cp: ClusterParams;
-@group(0) @binding(12) var s_linear:           sampler;
+@group(0) @binding(12) var<uniform> cp: ClusterParams;
+@group(0) @binding(13) var<uniform> cloud_shadow: CloudShadow;
+@group(0) @binding(14) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -74,6 +78,43 @@ fn depth_gradient(px: vec2<i32>, d: f32) -> vec2<f32> {
 
 // How far (m) a sky pixel's ray is taken to go through the fog.
 const FOG_SKY_DISTANCE: f32 = 1000.0;
+// lighting.wgsl's PARTICLE_PHASE_G, which lights the froxel fog nearer than FOG_VOLUME_DISTANCE.
+const FOG_PHASE_G: f32 = 0.4;
+
+// The mean radiance the height fog scatters toward the camera between the froxel volume's end and
+// `dist` along `dir` from `eye`: its colour plus the first sky light, phase-weighted as the froxels
+// are and shadowed by the clouds and the fog on its way. Sampled at `far_fog_steps` points spaced
+// so each stands for as much of the fog's scattering (`noise` jitters them), so their plain mean
+// is the answer.
+fn far_fog_light(eye: vec3<f32>, dir: vec3<f32>, dist: f32, noise: f32) -> vec3<f32> {
+    let fog = camera.fog;
+    let L = cloud_shadow.sun.xyz;
+    let steps = debug.far_fog_steps;
+    if steps == 0u || dist <= FOG_VOLUME_DISTANCE || L.y <= 0.0 || debug.disable_direct != 0u {
+        return camera.fog_color.rgb;
+    }
+    let near = height_fog_depth(fog, eye.y, dir, FOG_VOLUME_DISTANCE);
+    let scattered = 1.0 - exp(near - height_fog_depth(fog, eye.y, dir, dist));
+    // `height_fog_depth` inverted: the distance at which the optical depth reaches a given value.
+    let start = fog.x * exp(min(-fog.y * (eye.y - fog.z), 80.0));
+    let a = fog.y * dir.y;
+    var lit = 0.0;
+    for (var i = 0u; i < steps; i++) {
+        let depth = near - log(1.0 - scattered * (f32(i) + noise) / f32(steps));
+        let t = select(-log(max(1.0 - depth * a / start, 1e-30)) / a, depth / start, abs(a) < 1e-7);
+        let pos = eye + dir * clamp(t, FOG_VOLUME_DISTANCE, dist);
+        var vis = exp(-height_fog_depth(fog, pos.y, L, 1e4));
+        let c = cloud_shadow_coord(cloud_shadow, pos);
+        if c.z > 0.0 {
+            vis *= mix(1.0, textureSampleLevel(t_cloud_shadow, s_linear, c.xy, 0.0).r, c.z);
+        }
+        lit += vis;
+    }
+    let g = FOG_PHASE_G;
+    let denom = 1.0 + g * g - 2.0 * g * dot(L, dir);
+    let phase = (1.0 - g * g) / (denom * sqrt(denom) * 4.0 * PI);
+    return camera.fog_color.rgb + cloud_shadow.light.rgb * (phase * lit / f32(steps));
+}
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
@@ -99,7 +140,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return color;
     }
     let dist = select(length(to_point), FOG_SKY_DISTANCE, depth <= 0.0);
-    let fog = height_fog(t_fog, s_linear, camera.fog, camera.fog_color.rgb, camera.inv_view[3].y, in.pos.xy / dims, normalize(to_point), dist);
+    let dir = normalize(to_point);
+    let noise = fract(interleaved_gradient_noise(in.pos.xy) + camera.depth_params.z * 0.618034);
+    let light = far_fog_light(camera.inv_view[3].xyz, dir, dist, noise);
+    let fog = height_fog(t_fog, s_linear, camera.fog, light, camera.inv_view[3].y, in.pos.xy / dims, dir, dist);
     return vec4f(color.rgb * fog.a + fog.rgb * cp.exposure, color.a);
 }
 

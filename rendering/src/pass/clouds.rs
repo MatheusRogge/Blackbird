@@ -9,7 +9,8 @@
 //! light buffers' sky panorama, an eighth of its rows a frame, which reflections, probe captures and
 //! probe rays read for the sky. Every `cloud_shadow_interval` frames it also renders the cloud shadow
 //! map: the sun's transmittance through the layer over the ground around the camera, which the
-//! first sky light's direct light is multiplied by (`wgsl/sky.wgsl`'s `cloud_shadow_coord`).
+//! first sky light's direct light is multiplied by (`wgsl/sky.wgsl`'s `cloud_shadow_coord`), and
+//! `composite` lights the far height fog with.
 
 use std::sync::{Arc, RwLock};
 
@@ -66,8 +67,11 @@ struct CloudShadowParams {
     /// xy: the map's centre on the cloud base (world xz, origin-relative); z: half its width, 0
     /// for no map; w: the clouds' top.
     center: [f32; 4],
-    /// xyz: toward the sun; w: the clouds' base.
+    /// xyz: toward the first sky light (0 with none); w: the clouds' base.
     sun: [f32; 4],
+    /// rgb: the first sky light's illuminance at the ground, with or without clouds, for
+    /// `composite`'s far fog.
+    light: [f32; 4],
 }
 
 /// The cloud shadow map and its `CloudShadowParams`, allocated with the light buffers that carry
@@ -272,12 +276,9 @@ impl CloudsPass {
 fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
     let clouds = world.get_entities::<Clouds>().first().copied();
     let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
-    let (Some(_), Some(light)) = (clouds, world.get_entities::<SkyLight>().first().copied()) else {
+    let (Some(_), Some((sun, illuminance))) = (clouds, first_sun(world)) else {
         return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4], volumes: [[0.0; 4]; 2 * MAX_VOLUMES] };
     };
-    let direction = light.direction.normalized();
-    let sun = -direction;
-    let illuminance: Vec3 = atmosphere::ground_color(light.color, direction) * light.intensity;
     let mut volumes = [[0.0; 4]; 2 * MAX_VOLUMES];
     let storms = world.get_entities::<CloudVolume>();
     for (i, v) in storms.iter().take(MAX_VOLUMES).enumerate() {
@@ -286,6 +287,13 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
     }
     let march = [0.0, 0.0, storms.len().min(MAX_VOLUMES) as f32, 0.0];
     CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march, volumes }
+}
+
+/// Toward the first sky light, and its illuminance at the ground.
+fn first_sun(world: &World) -> Option<(Vec3, Vec3)> {
+    let light = world.get_entities::<SkyLight>().first().copied()?;
+    let direction = light.direction.normalized();
+    Some((-direction, atmosphere::ground_color(light.color, direction) * light.intensity))
 }
 
 fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 3], workgroup: [u32; 3]) {
@@ -361,10 +369,14 @@ impl Pass for CloudsPass {
         }
         self.shadow.1 = self.shadow.1.wrapping_add(1);
         // Written every frame: the centre is relative to this frame's origin.
-        let shadow = self.shadow.0.map_or_else(CloudShadowParams::default, |[x, z]| CloudShadowParams {
-            center: [(x - ctx.origin.offset.x) as f32, (z - ctx.origin.offset.z) as f32, SHADOW_HALF_EXTENT as f32, CLOUD_TOP],
-            sun: [sun.x, sun.y, sun.z, CLOUD_BOTTOM as f32],
-        });
+        let mut shadow = CloudShadowParams::default();
+        if let Some([x, z]) = self.shadow.0 {
+            shadow.center = [(x - ctx.origin.offset.x) as f32, (z - ctx.origin.offset.z) as f32, SHADOW_HALF_EXTENT as f32, CLOUD_TOP];
+        }
+        if let Some((sun, light)) = first_sun(world) {
+            shadow.sun = [sun.x, sun.y, sun.z, CLOUD_BOTTOM as f32];
+            shadow.light = [light.x, light.y, light.z, 0.0];
+        }
         shadow_params.write(queue, bytemuck::bytes_of(&shadow));
 
         let [current, previous] = &*targets;

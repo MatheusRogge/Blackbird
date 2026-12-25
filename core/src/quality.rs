@@ -80,6 +80,8 @@ pub struct QualityPreset {
     pub cloud_checker: u32,
     /// Frames between cloud shadow map updates.
     pub cloud_shadow_interval: u32,
+    /// Sunlit steps through the height fog past its froxel volume (0: lit by its colour alone).
+    pub far_fog_steps: u32,
 }
 
 impl QualityPreset {
@@ -103,11 +105,11 @@ impl QualityPreset {
             QualityTier::High => (35_000, 2048, 3, 300),
             QualityTier::Ultra => (50_000, 3072, 3, 400),
         };
-        let (cloud_steps, cloud_checker, cloud_shadow_interval) = match tier {
-            QualityTier::Low => (48, 4, 16),
-            QualityTier::Medium => (64, 4, 8),
-            QualityTier::High => (96, 2, 4),
-            QualityTier::Ultra => (128, 2, 4),
+        let (cloud_steps, cloud_checker, cloud_shadow_interval, far_fog_steps) = match tier {
+            QualityTier::Low => (48, 4, 16, 0),
+            QualityTier::Medium => (64, 4, 8, 6),
+            QualityTier::High => (96, 2, 4, 8),
+            QualityTier::Ultra => (128, 2, 4, 12),
         };
         Self {
             ssr: true,
@@ -134,6 +136,7 @@ impl QualityPreset {
             cloud_steps,
             cloud_checker,
             cloud_shadow_interval,
+            far_fog_steps,
         }
     }
 }

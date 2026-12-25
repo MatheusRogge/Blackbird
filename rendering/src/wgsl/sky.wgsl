@@ -36,8 +36,10 @@ struct CloudShadow {
     // xy: its centre on the cloud base (world xz, origin-relative); z: half its width (m), 0 for
     // no map; w: the clouds' top (m).
     center: vec4<f32>,
-    // xyz: toward the sun (world, unit); w: the clouds' base (m).
+    // xyz: toward the first sky light (world, unit; 0 with none); w: the clouds' base (m).
     sun: vec4<f32>,
+    // rgb: the first sky light's illuminance at the ground, clouds or not.
+    light: vec4<f32>,
 }
 
 // The cloud shadow map's coordinate above `pos` (world, origin-relative), where the sun's path to

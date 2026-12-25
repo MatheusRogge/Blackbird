@@ -15,7 +15,7 @@ pub struct DebugFlagsGpu {
     pub disable_contact_shadows: u32,
     pub disable_shadow_mask: u32,
     pub disable_traced_reflections: u32,
-    pub _pad: u32,
+    pub far_fog_steps: u32,
 }
 
 /// What the `lighting` pass outputs: the lit image, or one G-buffer target as-is.
@@ -191,6 +191,8 @@ pub struct RenderDebugFlags {
     pub cloud_checker: u32,
     /// Frames between cloud shadow map updates (`clouds`).
     pub cloud_shadow_interval: u32,
+    /// Sunlit steps `composite` takes through the height fog past its froxel volume (0: unlit).
+    pub far_fog_steps: u32,
 }
 
 impl Default for RenderDebugFlags {
@@ -254,6 +256,7 @@ impl Default for RenderDebugFlags {
             cloud_steps: 128,
             cloud_checker: 2,
             cloud_shadow_interval: 4,
+            far_fog_steps: 12,
         }
     }
 }
@@ -330,6 +333,7 @@ impl RenderDebugFlags {
         self.cloud_steps = p.cloud_steps;
         self.cloud_checker = p.cloud_checker;
         self.cloud_shadow_interval = p.cloud_shadow_interval;
+        self.far_fog_steps = p.far_fog_steps;
     }
 
     pub fn to_gpu(&self) -> DebugFlagsGpu {
@@ -345,7 +349,7 @@ impl RenderDebugFlags {
             disable_contact_shadows: !self.contact_shadows as u32,
             disable_shadow_mask: !self.shadow_mask as u32,
             disable_traced_reflections: !self.traced_reflections as u32,
-            _pad: 0,
+            far_fog_steps: self.far_fog_steps,
         }
     }
 }
@@ -378,6 +382,7 @@ mod tests {
             cloud_steps: f.cloud_steps,
             cloud_checker: f.cloud_checker,
             cloud_shadow_interval: f.cloud_shadow_interval,
+            far_fog_steps: f.far_fog_steps,
             // Not a render flag: the player reads it from the preset.
             ..*f.presets.get(f.quality)
         }

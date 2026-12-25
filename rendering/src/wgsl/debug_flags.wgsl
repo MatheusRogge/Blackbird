@@ -12,4 +12,6 @@ struct DebugFlags {
     disable_contact_shadows: u32,
     disable_shadow_mask: u32,
     disable_traced_reflections: u32,
+    // Sunlit steps composite.wgsl takes through the height fog past its froxel volume (0: unlit).
+    far_fog_steps: u32,
 }
