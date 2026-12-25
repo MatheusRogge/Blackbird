@@ -12,7 +12,6 @@ use engine_core::world::World;
 
 use crate::{
     debug_flags::RenderDebugFlags,
-    fog::HeightFog,
     graph::{NodeId, RenderGraph},
     pass::{
         Pass, PassContext, PassDesc,
@@ -241,7 +240,7 @@ impl Pass for FogVolumePass {
         world: &World,
     ) {
         let enabled = self.debug_flags.read().expect("debug_flags poisoned").fog
-            && world.get_entities::<HeightFog>().first().is_some_and(|f| f.density > 0.0);
+            && crate::environment::fog(world).is_some_and(|f| f.density > 0.0);
         let Some(&volume) = ctx.views.get(&self.volume_id).filter(|_| enabled) else {
             self.last = None;
             return;

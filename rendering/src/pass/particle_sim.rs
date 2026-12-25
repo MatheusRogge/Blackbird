@@ -282,7 +282,9 @@ impl ParticleSimPass {
 
 /// The emitter's GPU parameters for this frame, with `spawn_start` as its first spawn thread and
 /// `eye` the camera position a `follow_camera` emitter moves with.
-fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start: u32, eye: ultraviolet::DVec3, origin: RenderOrigin) -> GpuEmitter {
+/// `rate` scales the spawn rate (the weather's rain for camera-following emitters).
+fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start: u32, eye: ultraviolet::DVec3, origin: RenderOrigin, rate: f32) -> GpuEmitter {
+    let spawn_rate = emitter.spawn_rate.max(0.0) * rate;
     let step = (emitter.time - state.last_time).clamp(0.0, MAX_STEP);
     state.last_time = emitter.time;
     let bursts = emitter.bursts.saturating_sub(state.bursts_seen);
@@ -293,7 +295,7 @@ fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start:
         flags |= FLAG_PREWARM;
         state.prewarm = false;
     } else {
-        state.carry += f64::from(emitter.spawn_rate.max(0.0)) * step;
+        state.carry += f64::from(spawn_rate) * step;
         let spawned = state.carry.floor();
         state.carry -= spawned;
         // More than `count` can never find a free slot.
@@ -334,7 +336,7 @@ fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start:
     GpuEmitter {
         transform: transform.into(),
         extent,
-        shear: [shear[0], shear[1], emitter.spawn_rate.max(0.0), 0.0],
+        shear: [shear[0], shear[1], spawn_rate, 0.0],
         velocity: [v.x, v.y, v.z, emitter.turbulence],
         color: [c.x, c.y, c.z, emitter.opacity],
         ranges: [emitter.size[0], emitter.size[1], emitter.lifetime[0], emitter.lifetime[1]],
@@ -405,9 +407,11 @@ impl Pass for ParticleSimPass {
         let mut params = ParticleParams::zeroed();
         let mut spawns = 0;
         let eye = crate::camera::active(world).map_or(ultraviolet::DVec3::zero(), |c| c.eye);
+        let rain = world.get_entities::<crate::environment::Weather>().first().map(|w| w.current.rain);
         for (gpu, state) in params.emitters.iter_mut().zip(&mut self.states) {
             let Some(emitter) = world.get_entity::<ParticleEmitter>(state.key) else { continue };
-            *gpu = gpu_emitter(emitter, state, spawns, eye, ctx.origin);
+            let rate = rain.filter(|_| emitter.follow_camera).unwrap_or(1.0);
+            *gpu = gpu_emitter(emitter, state, spawns, eye, ctx.origin, rate);
             spawns += gpu.slots[3];
         }
         let total = self.states.last().map_or(0, |s| s.first + s.count);
@@ -484,7 +488,7 @@ mod tests {
     }
 
     fn spawns(emitter: &ParticleEmitter, state: &mut EmitterState) -> u32 {
-        gpu_emitter(emitter, state, 0, ultraviolet::DVec3::zero(), RenderOrigin::default()).slots[3]
+        gpu_emitter(emitter, state, 0, ultraviolet::DVec3::zero(), RenderOrigin::default(), 1.0).slots[3]
     }
 
     #[test]
@@ -515,7 +519,7 @@ mod tests {
     fn prewarm_spawns_nothing_and_a_stall_is_clamped() {
         let mut emitter = ParticleEmitter { spawn_rate: 100.0, count: 1000, ..Default::default() };
         let mut s = EmitterState { prewarm: true, ..state(1000) };
-        let first = gpu_emitter(&emitter, &mut s, 0, ultraviolet::DVec3::zero(), RenderOrigin::default());
+        let first = gpu_emitter(&emitter, &mut s, 0, ultraviolet::DVec3::zero(), RenderOrigin::default(), 1.0);
         assert_eq!(first.info[1] & FLAG_PREWARM, FLAG_PREWARM);
         assert_eq!(first.slots[3], 0);
         emitter.time = 10.0;

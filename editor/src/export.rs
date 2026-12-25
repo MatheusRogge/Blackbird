@@ -78,6 +78,12 @@ pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     write_weather(&mut root.extras, "fog", fog)?;
     let clouds = state.clouds.map(|c| serde_json::json!({ "coverage": c.coverage, "wind": c.wind }));
     write_weather(&mut root.extras, "clouds", clouds)?;
+    let time_of_day = state.time_of_day.map(|t| {
+        serde_json::json!({ "hour": t.hour, "day_length": t.day_length, "latitude": t.latitude, "day_of_year": t.day_of_year, "north": t.north, "moon": t.moon })
+    });
+    write_weather(&mut root.extras, "time_of_day", time_of_day)?;
+    let weather = state.weather.map(|w| serde_json::json!({ "kind": w.kind.label(), "transition": w.transition }));
+    write_weather(&mut root.extras, "weather", weather)?;
     write_terrain(&mut root.extras, state.terrain.as_ref(), path)?;
 
     let json = serde_json::to_string_pretty(&root).context("JSON serialization failed")?;
@@ -337,8 +343,12 @@ mod tests {
     }
 
     #[test]
-    fn save_writes_the_fog_and_clouds_beside_the_rain() {
-        use engine::rendering::{clouds::Clouds, fog::HeightFog};
+    fn save_writes_the_fog_clouds_time_and_weather_beside_the_rain() {
+        use engine::rendering::{
+            clouds::Clouds,
+            environment::{TimeOfDay, Weather, WeatherKind},
+            fog::HeightFog,
+        };
         let json = r#"{ "asset": { "version": "2.0" }, "extras": { "blackbird_weather": { "rain": 0.75 } } }"#;
         let doc = gltf_api::Gltf::from_slice(json.as_bytes()).unwrap().document;
         let dir = std::env::temp_dir().join(format!("blackbird_fog_test_{}", std::process::id()));
@@ -352,15 +362,23 @@ mod tests {
         state.fog = Some(fog);
         let clouds = Clouds { coverage: 0.7, wind: [-3.0, 5.0] };
         state.clouds = Some(clouds);
+        let time = TimeOfDay { hour: 18.5, day_length: 20.0, latitude: -23.0, ..TimeOfDay::default() };
+        state.time_of_day = Some(time);
+        let weather = Weather { transition: 12.0, ..Weather::new(WeatherKind::Storm) };
+        state.weather = Some(weather);
         write_gltf(&state, &scene_path).unwrap();
         let saved = gltf_api::Gltf::open(&scene_path).unwrap().document;
         assert_eq!(weather::read_fog(&saved), Some(fog));
         assert_eq!(weather::read_clouds(&saved), Some(clouds));
+        assert_eq!(weather::read_time_of_day(&saved), Some(time));
+        assert_eq!(weather::read_weather(&saved), Some(weather));
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert_eq!(raw["extras"]["blackbird_weather"]["rain"], 0.75);
 
         state.fog = None;
         state.clouds = None;
+        state.time_of_day = None;
+        state.weather = None;
         write_gltf(&state, &scene_path).unwrap();
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert_eq!(raw["extras"]["blackbird_weather"], serde_json::json!({ "rain": 0.75 }));

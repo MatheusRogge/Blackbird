@@ -4,7 +4,11 @@ use std::path::Path;
 
 use engine::gltf::objects::PLAYER_EYE_HEIGHT;
 use engine::gltf::particles::{Collision, Lighting, ParticleData, Render, ShapeKind};
-use engine::rendering::{clouds::Clouds, fog::HeightFog};
+use engine::rendering::{
+    clouds::Clouds,
+    environment::{TimeOfDay, Weather, WeatherKind},
+    fog::HeightFog,
+};
 use engine::rendering::pass::particle_sim::MAX_PARTICLES;
 
 use engine::gltf::animation::{LightProperty, ParticleProperty, Target};
@@ -49,6 +53,16 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                 Some(Selection::Clouds) => {
                     if let Some(clouds) = &mut state.clouds {
                         draw_clouds(ui, clouds);
+                    }
+                }
+                Some(Selection::TimeOfDay) => {
+                    if let Some(time) = &mut state.time_of_day {
+                        draw_time_of_day(ui, time);
+                    }
+                }
+                Some(Selection::Weather) => {
+                    if let Some(weather) = &mut state.weather {
+                        draw_weather(ui, weather);
                     }
                 }
                 Some(Selection::Terrain) => {
@@ -157,6 +171,70 @@ fn draw_clouds(ui: &mut egui::Ui, clouds: &mut Clouds) {
         ui.end_row();
     });
     ui.label(egui::RichText::new("Lit by the first sky light, whose sunlight they shadow.").weak());
+}
+
+fn draw_time_of_day(ui: &mut egui::Ui, time: &mut TimeOfDay) {
+    ui.label(egui::RichText::new("🕑 Time of Day").strong());
+    ui.separator();
+    egui::Grid::new("time_of_day_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Hour").on_hover_text("Where the clock starts (and stays, with no day length).");
+        ui.add(egui::Slider::new(&mut time.hour, 0.0..=24.0).custom_formatter(|h, _| {
+            let minutes = (h * 60.0).round() as u32 % (24 * 60);
+            format!("{:02}:{:02}", minutes / 60, minutes % 60)
+        }));
+        ui.end_row();
+
+        ui.label("Day length").on_hover_text("Real minutes a whole day takes; 0 stops the clock.");
+        ui.add(egui::DragValue::new(&mut time.day_length).speed(0.5).range(0.0..=1440.0).suffix(" min"));
+        ui.end_row();
+
+        ui.label("Latitude").on_hover_text("Degrees north of the equator (negative: south).");
+        ui.add(egui::Slider::new(&mut time.latitude, -90.0..=90.0).suffix("°"));
+        ui.end_row();
+
+        ui.label("Day of year").on_hover_text("0 is 1 January: how high the sun climbs.");
+        ui.add(egui::Slider::new(&mut time.day_of_year, 0.0..=365.0));
+        ui.end_row();
+
+        ui.label("North").on_hover_text("Degrees from world −Z to north, turning toward +X.");
+        ui.add(egui::DragValue::new(&mut time.north).speed(1.0).range(-180.0..=180.0).suffix("°"));
+        ui.end_row();
+
+        ui.label("Moonlight").on_hover_text("The moon's light as a share of the sun's.");
+        ui.add(egui::Slider::new(&mut time.moon, 0.0..=0.05).logarithmic(true));
+        ui.end_row();
+    });
+    ui.label(egui::RichText::new("Moves the first sky light; it becomes the moon at night. Auto exposure stays dimmer at night.").weak());
+}
+
+fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
+    ui.label(egui::RichText::new("🌦 Weather").strong());
+    ui.separator();
+    egui::Grid::new("weather_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt("weather_kind").selected_text(weather.kind.label()).show_ui(ui, |ui| {
+            for kind in WeatherKind::ALL {
+                ui.selectable_value(&mut weather.kind, kind, kind.label());
+            }
+        });
+        ui.end_row();
+
+        ui.label("Transition").on_hover_text("Seconds to blend most of the way to a new preset.");
+        ui.add(egui::DragValue::new(&mut weather.transition).speed(0.5).range(0.0..=600.0).suffix(" s"));
+        ui.end_row();
+    });
+    let t = weather.kind.target();
+    ui.label(
+        egui::RichText::new(format!(
+            "Coverage {:.0} %, fog {:.4}/m, rain {:.0} %, wetness {:.0} %, wind ×{:.1}. Rain drives camera-following particle emitters; overrides the clouds' coverage.",
+            t.coverage * 100.0,
+            t.fog,
+            t.rain * 100.0,
+            t.wetness * 100.0,
+            t.wind
+        ))
+        .weak(),
+    );
 }
 
 fn draw_fog(ui: &mut egui::Ui, fog: &mut HeightFog) {

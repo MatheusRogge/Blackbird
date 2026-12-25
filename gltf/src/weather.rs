@@ -2,10 +2,14 @@
 //! (`{ density, height_falloff, height, color }`) is read into a `rendering::fog::HeightFog`, and
 //! its `clouds` (`{ coverage, wind: [x, z] }`, m/s) into a `rendering::clouds::Clouds`, and its
 //! `storms` (`[{ center: [x, z], radius, coverage, precipitation }]`) into
-//! `rendering::clouds::CloudVolume`s.
+//! `rendering::clouds::CloudVolume`s. Its `time_of_day` (`{ hour, day_length, latitude,
+//! day_of_year, north, moon }`, each optional) becomes a `rendering::environment::TimeOfDay`, and its
+//! `weather` (`{ kind: "clear" | "cloudy" | "overcast" | "rain" | "storm", transition }`) a
+//! `rendering::environment::Weather` starting at its preset.
 
 use rendering::{
     clouds::{CloudVolume, Clouds},
+    environment::{TimeOfDay, Weather, WeatherKind},
     fog::HeightFog,
 };
 use serde::Deserialize;
@@ -54,6 +58,38 @@ fn one() -> f32 {
     1.0
 }
 
+#[derive(Deserialize)]
+#[serde(default)]
+struct TimeOfDayData {
+    hour: f32,
+    day_length: f32,
+    latitude: f32,
+    day_of_year: f32,
+    north: f32,
+    moon: f32,
+}
+
+impl Default for TimeOfDayData {
+    fn default() -> Self {
+        let t = TimeOfDay::default();
+        Self { hour: t.hour, day_length: t.day_length, latitude: t.latitude, day_of_year: t.day_of_year, north: t.north, moon: t.moon }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct WeatherData {
+    kind: String,
+    transition: f32,
+}
+
+impl Default for WeatherData {
+    fn default() -> Self {
+        let w = Weather::default();
+        Self { kind: w.kind.label().to_string(), transition: w.transition }
+    }
+}
+
 /// `key` of `doc`'s root `blackbird_weather`, if any. An invalid one is logged and skipped.
 fn read<T: serde::de::DeserializeOwned>(doc: &gltf::Document, key: &str) -> Option<T> {
     let raw = doc.as_json().extras.as_ref()?;
@@ -81,6 +117,29 @@ pub fn read_clouds(doc: &gltf::Document) -> Option<Clouds> {
     read::<CloudsData>(doc, "clouds").map(|c| Clouds { coverage: c.coverage, wind: c.wind })
 }
 
+/// The time of day in `doc`'s root `extras`, if any.
+pub fn read_time_of_day(doc: &gltf::Document) -> Option<TimeOfDay> {
+    read::<TimeOfDayData>(doc, "time_of_day").map(|t| TimeOfDay {
+        hour: t.hour.rem_euclid(24.0),
+        day_length: t.day_length.max(0.0),
+        latitude: t.latitude.clamp(-90.0, 90.0),
+        day_of_year: t.day_of_year,
+        north: t.north,
+        moon: t.moon.max(0.0),
+    })
+}
+
+/// The weather in `doc`'s root `extras`, if any, already at its preset. An unknown kind is logged
+/// and skipped.
+pub fn read_weather(doc: &gltf::Document) -> Option<Weather> {
+    let data = read::<WeatherData>(doc, "weather")?;
+    let Some(kind) = WeatherKind::from_name(&data.kind) else {
+        log::warn!("invalid {EXTRAS_KEY}.weather.kind: {}", data.kind);
+        return None;
+    };
+    Some(Weather { transition: data.transition.max(0.0), ..Weather::new(kind) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +161,18 @@ mod tests {
         let doc = gltf::Gltf::from_slice(json.as_bytes()).expect("valid glTF").document;
         assert_eq!(read_clouds(&doc), Some(Clouds { coverage: 0.8, ..Clouds::default() }));
         assert!(read_storms(&doc).is_empty());
+    }
+
+    #[test]
+    fn reads_the_time_of_day_and_weather_with_defaults() {
+        let json = r#"{"asset": {"version": "2.0"}, "extras": {"blackbird_weather": {"time_of_day": {"hour": 25, "latitude": -33},
+            "weather": {"kind": "Rain"}}}}"#;
+        let doc = gltf::Gltf::from_slice(json.as_bytes()).expect("valid glTF").document;
+        assert_eq!(read_time_of_day(&doc), Some(TimeOfDay { hour: 1.0, latitude: -33.0, ..TimeOfDay::default() }));
+        assert_eq!(read_weather(&doc), Some(Weather::new(WeatherKind::Rain)));
+        let json = r#"{"asset": {"version": "2.0"}, "extras": {"blackbird_weather": {"weather": {"kind": "snow"}}}}"#;
+        let doc = gltf::Gltf::from_slice(json.as_bytes()).expect("valid glTF").document;
+        assert_eq!((read_weather(&doc), read_time_of_day(&doc)), (None, None));
     }
 
     #[test]

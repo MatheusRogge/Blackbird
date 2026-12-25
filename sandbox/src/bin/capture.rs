@@ -56,6 +56,7 @@ use engine::rendering::debug_flags::{GBufferView, Look, QualityTier, RenderDebug
 use engine::pbr::RenderGraphPBRBuilder;
 use engine::rendering::renderer::Renderer;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
+use engine::rendering::environment::{TimeOfDay, Weather, WeatherKind};
 use engine::rendering::mesh::Mesh;
 use engine::rendering::particles::ParticleEmitter;
 use engine::rendering::terrain::Terrain;
@@ -93,6 +94,8 @@ struct Options {
     hold: u32,
     sequence: bool,
     animate: bool,
+    hour: Option<f32>,
+    weather: Option<WeatherKind>,
 }
 
 fn parse_vec3(s: &str) -> Result<DVec3> {
@@ -131,6 +134,8 @@ fn parse_args() -> Result<Options> {
         hold: 0,
         sequence: false,
         animate: true,
+        hour: None,
+        weather: None,
     };
 
     while let Some(arg) = args.next() {
@@ -149,6 +154,11 @@ fn parse_args() -> Result<Options> {
             "--eye" => options.eye = Some(parse_vec3(&value()?)?),
             "--target" => options.target = Some(parse_vec3(&value()?)?),
             "--exposure" => options.exposure = Some(value()?.parse()?),
+            "--hour" => options.hour = Some(value()?.parse()?),
+            "--weather" => {
+                let v = value()?;
+                options.weather = Some(WeatherKind::from_name(&v).with_context(|| format!("unknown weather {v}"))?);
+            }
             "--auto-exposure" => options.auto_exposure = true,
             "--focus" | "--f-stop" | "--focus-range" | "--near-blur" | "--far-blur" | "--max-blur" | "--autofocus" => {
                 let dof = options.depth_of_field.get_or_insert(DepthOfField::new(2.8, 5.0));
@@ -307,6 +317,22 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
             frame_time: engine::rendering::camera::DEFAULT_FRAME_TIME,
             active: false,
         });
+    }
+
+    if let Some(hour) = options.hour {
+        match world.get_entities_mut::<TimeOfDay>().into_iter().next() {
+            Some(time) => time.hour = hour,
+            None => {
+                world.add_entity(TimeOfDay { hour, ..TimeOfDay::default() });
+            }
+        }
+    }
+    if let Some(kind) = options.weather {
+        let keys: Vec<EntityKey> = world.get_entity_handles::<Weather>().iter().map(|h| h.id).collect();
+        for key in keys {
+            world.remove_entity(key);
+        }
+        world.add_entity(Weather::new(kind));
     }
 
     if world.get_entities::<Camera>().is_empty() {

@@ -18,7 +18,7 @@ use crate::{
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     light::{
-        MAX_SHADOWED_LIGHTS, ShadowCaster, SharedShadowCasters, SkyLight,
+        MAX_SHADOWED_LIGHTS, ShadowCaster, SharedShadowCasters,
         virtual_shadow::{ATLAS_SIZE, DIRTY_GRID, DirtyCells, PAGE_SIZE, PAGES_PER_FACE, SharedPageRequests, TABLE_LEN, VirtualShadows, page_origin},
     },
     mesh::Mesh,
@@ -1458,7 +1458,7 @@ impl Pass for ShadowPass {
         };
         self.time = crate::pass::camera::advance_time(self.time, camera);
 
-        let sky_lights = world.get_entities::<SkyLight>();
+        let sky_lights = crate::environment::sky_lights(world);
         let dir = sky_lights
             .first()
             .map(|l| l.direction.normalized())

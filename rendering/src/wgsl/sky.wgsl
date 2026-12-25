@@ -38,7 +38,8 @@ struct CloudShadow {
     center: vec4<f32>,
     // xyz: toward the first sky light (world, unit; 0 with none); w: the clouds' base (m).
     sun: vec4<f32>,
-    // rgb: the first sky light's illuminance at the ground, clouds or not.
+    // rgb: the first sky light's illuminance at the ground, clouds or not; w: the brightest stars'
+    // radiance (rendering::environment::stars).
     light: vec4<f32>,
 }
 

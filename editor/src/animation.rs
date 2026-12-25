@@ -537,7 +537,7 @@ pub fn animatable(state: &EditorState) -> Vec<EditorTarget> {
                 targets.extend([LightProperty::Intensity, LightProperty::Color].map(|p| EditorTarget::Light(light.id, p)));
             }
         }
-        Some(Selection::Object(_) | Selection::Fog | Selection::Clouds | Selection::Terrain) | None => {}
+        Some(Selection::Object(_) | Selection::Fog | Selection::Clouds | Selection::TimeOfDay | Selection::Weather | Selection::Terrain) | None => {}
     }
     targets
 }

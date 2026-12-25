@@ -210,6 +210,9 @@ impl Pass for ExposurePass {
                     buffer.unmap();
                     let mut adapted = self.adapted.lock().expect("exposure poisoned");
                     *adapted = adapt(&histogram, used, *adapted);
+                    if let Some(max) = crate::environment::max_exposure(world) {
+                        *adapted = adapted.map(|a| a.min(max));
+                    }
                 }
                 State::Copied(used) => {
                     let ready = Arc::new(AtomicBool::new(false));

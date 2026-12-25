@@ -12,9 +12,10 @@ struct CameraUniform {
     jitter:         vec4<f32>,
     // x: world seconds (wrapping hourly), for animated surfaces; y: last frame's x.
     time:           vec4<f32>,
-    // rendering::fog::HeightFog: density (0 = none), height falloff, height, 0.
+    // rendering::fog::HeightFog as the weather makes it: density (0 = none), height falloff,
+    // height; w: the weather's wetness (rendering::environment::wetness).
     fog:            vec4<f32>,
-    // rgb: the fog's radiance (nits).
+    // rgb: the fog's radiance (nits); w: the weather's rain.
     fog_color:      vec4<f32>,
     // xyz: the render origin, which world positions here are relative to (y = 0).
     origin:         vec4<f32>,

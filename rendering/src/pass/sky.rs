@@ -9,7 +9,6 @@ use engine_core::world::World;
 use crate::{
     atmosphere,
     graph::{NodeId, RenderGraph},
-    light::SkyLight,
     pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
@@ -135,7 +134,7 @@ impl SkyPass {
 
 /// `SkyParams` for the first sky light, or none (a black sky, clear air).
 fn sky_params(world: &World) -> SkyParams {
-    let Some(light) = world.get_entities::<SkyLight>().first().copied() else {
+    let Some(light) = crate::environment::sky_lights(world).first().copied() else {
         return SkyParams { sun: [0.0, 1.0, 0.0, 0.0], illuminance: [0.0; 4] };
     };
     let sun = -light.direction.normalized();

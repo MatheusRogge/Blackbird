@@ -27,9 +27,10 @@ struct CameraUniform {
     /// x: world seconds the camera has ticked (wrapping at `TIME_PERIOD`), for animated surfaces
     /// (`gbuffer`'s rain ripples and wind); y: last frame's x, for motion vectors; zw: unused.
     pub time: [f32; 4],
-    /// The scene's `HeightFog` (density 0 for none): density, height falloff, height, 0.
+    /// The scene's `HeightFog` as the weather makes it (`environment::fog`; density 0 for none):
+    /// density, height falloff, height; w: the weather's wetness (`environment::wetness`).
     pub fog: [f32; 4],
-    /// rgb: the fog's radiance (nits); w: unused.
+    /// rgb: the fog's radiance (nits); w: the weather's rain.
     pub fog_color: [f32; 4],
     /// xyz: the render origin (`crate::origin`), which every world position above is relative to.
     pub origin: [f32; 4],
@@ -201,9 +202,12 @@ impl Pass for CameraPass {
         uniform.time[1] = self.time;
         self.time = advance_time(self.time, main_camera);
         uniform.time[0] = self.time;
-        if let Some(f) = world.get_entities::<crate::fog::HeightFog>().first().filter(|_| fog) {
-            uniform.fog = [f.density.max(0.0), f.height_falloff.max(0.0), f.height, 0.0];
-            uniform.fog_color = [f.color.x, f.color.y, f.color.z, 0.0];
+        let [wetness, rain] = crate::environment::wetness(world);
+        uniform.fog[3] = wetness;
+        uniform.fog_color[3] = rain;
+        if let Some(f) = crate::environment::fog(world).filter(|_| fog) {
+            uniform.fog = [f.density.max(0.0), f.height_falloff.max(0.0), f.height, wetness];
+            uniform.fog_color = [f.color.x, f.color.y, f.color.z, rain];
         }
         self.prev = Some(uniform);
         self.frame = self.frame.wrapping_add(1);

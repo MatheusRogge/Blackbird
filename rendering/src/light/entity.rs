@@ -40,6 +40,7 @@ pub struct AreaLight {
 
 impl Entity for AreaLight {}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyLight {
     pub direction: Vec3, // direction light travels (toward ground), need not be normalised
     pub color: Vec3,

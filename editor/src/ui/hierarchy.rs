@@ -41,7 +41,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) -> Option<AddKind> {
                 .on_hover_text("Placed at the centre of the view; right-click the viewport to place under the cursor.");
             });
 
-            if state.document.is_none() && state.lights.is_empty() && state.objects.is_empty() && state.fog.is_none() && state.clouds.is_none() && state.terrain.is_none() {
+            if state.document.is_none() && state.lights.is_empty() && state.objects.is_empty() && state.fog.is_none() && state.clouds.is_none() && state.time_of_day.is_none() && state.weather.is_none() && state.terrain.is_none() {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Open a GLTF file to begin.").weak());
                 return;
@@ -83,6 +83,16 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) -> Option<AddKind> {
                     && ui.selectable_label(new_selection == Some(Selection::Clouds), "☁ Clouds").clicked()
                 {
                     new_selection = Some(Selection::Clouds);
+                }
+                if state.time_of_day.is_some()
+                    && ui.selectable_label(new_selection == Some(Selection::TimeOfDay), "🕑 Time of Day").clicked()
+                {
+                    new_selection = Some(Selection::TimeOfDay);
+                }
+                if state.weather.is_some()
+                    && ui.selectable_label(new_selection == Some(Selection::Weather), "🌦 Weather").clicked()
+                {
+                    new_selection = Some(Selection::Weather);
                 }
                 if state.terrain.is_some()
                     && ui.selectable_label(new_selection == Some(Selection::Terrain), "⛰ Terrain").clicked()

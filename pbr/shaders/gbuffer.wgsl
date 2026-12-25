@@ -109,8 +109,10 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.base_color = m.base_color;
     out.emissive = m.emissive;
     out.diffuse_transmission = m.diffuse_transmission;
-    out.wet = m.wet;
-    out.ripples = m.ripples;
+    // The weather wets everything at least as much as it says, and rings every puddle while it rains.
+    // shortcut: rooms get wet too; mask by the sky's visibility if an indoor scene sets weather.
+    out.wet = vec4f(max(m.wet.x, camera.fog.w), m.wet.yzw);
+    out.ripples = select(m.ripples, vec4f(RAIN_RIPPLES.x * camera.fog_color.w, RAIN_RIPPLES.yzw), m.ripples.w <= 0.0 && camera.fog_color.w > 0.0);
     out.layers = m.layers;
     out.sheen = m.sheen;
     out.subsurface = m.subsurface;
@@ -130,6 +132,9 @@ const STREAK_LENGTH: f32 = 2.5;
 const STREAK_SPEED: f32 = 0.05;
 // Offset grids of ripple cells, each starting one ring per ring lifetime.
 const RIPPLE_LAYERS: i32 = 4;
+// The weather's puddle rings at full rain (density per m² per second, speed, radius, strength),
+// for materials without their own: Osaka's.
+const RAIN_RIPPLES: vec4<f32> = vec4f(14.0, 0.9, 0.12, 0.35);
 // Ring wavefront thickness, as a share of the ring's full radius.
 const RIPPLE_WIDTH: f32 = 0.15;
 

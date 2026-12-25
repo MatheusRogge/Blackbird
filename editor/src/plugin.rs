@@ -11,6 +11,7 @@ use engine::gltf::camera::INFINITE_FAR;
 use engine::gltf::{GLTFAsset, GltfScene};
 use engine::plugin::{EnginePluginError, Plugin};
 use engine::rendering::camera::Camera;
+use engine::rendering::environment::{TimeOfDay, Weather};
 use engine::rendering::mesh::Mesh;
 use engine::gltf::animation::ClipData;
 use engine::gltf::particles::ParticleData;
@@ -154,6 +155,9 @@ pub struct EditorPlugin {
     terrain_entities: Vec<EntityKey>,
     /// A rebuild running on a `terrain-build` thread: what it builds, and where its result arrives.
     terrain_build: Option<(TerrainData, mpsc::Receiver<Result<LoadedTerrain, String>>)>,
+    /// `EditorState::time_of_day` / `weather` as last written into the world (`sync_live`).
+    pushed_time: Option<TimeOfDay>,
+    pushed_weather: Option<Weather>,
 }
 
 impl EditorPlugin {
@@ -187,6 +191,8 @@ impl EditorPlugin {
             applied_terrain: None,
             terrain_entities: Vec::new(),
             terrain_build: None,
+            pushed_time: None,
+            pushed_weather: None,
         }
     }
 
@@ -241,12 +247,17 @@ impl Plugin for EditorPlugin {
         self.check_file_changes(engine);
         self.sync_lights(engine);
         self.sync_objects(engine);
-        let (fog, clouds) = {
+        let (fog, clouds, time_of_day, weather) = {
             let s = self.state.lock().expect("editor state mutex poisoned");
-            (s.fog, s.clouds)
+            (s.fog, s.clouds, s.time_of_day, s.weather)
         };
         sync_one(engine, fog);
         sync_one(engine, clouds);
+        sync_live(engine, time_of_day, &mut self.pushed_time, |t, v| *t = *v);
+        sync_live(engine, weather, &mut self.pushed_weather, |w, v| {
+            w.kind = v.kind;
+            w.transition = v.transition;
+        });
         self.sync_terrain(engine);
         self.apply_edits(engine);
         self.sync_project(false);
@@ -645,6 +656,8 @@ impl EditorPlugin {
         s.objects.clear();
         s.fog = None;
         s.clouds = None;
+        s.time_of_day = None;
+        s.weather = None;
         s.terrain = None;
         s.terrain_pick = None;
         s.entity_objects.clear();
@@ -721,6 +734,8 @@ impl EditorPlugin {
                         .collect();
                     s.fog = engine::gltf::weather::read_fog(&doc);
                     s.clouds = engine::gltf::weather::read_clouds(&doc);
+                    s.time_of_day = engine::gltf::weather::read_time_of_day(&doc);
+                    s.weather = engine::gltf::weather::read_weather(&doc);
                     // The scene loader spawns the file's terrain itself.
                     let scene_file = s.file_path.clone().unwrap_or_default();
                     s.terrain = terrain::read_terrain(&doc).map(|mut data| {
@@ -1518,4 +1533,27 @@ fn sync_one<T: engine::Entity + Copy + PartialEq>(engine: &mut Engine, value: Op
     if let Some(value) = value {
         world.add_entity(value);
     }
+}
+
+/// Keeps the world's one `T` (the time of day or weather, which change themselves every tick) in
+/// line with `value`: an edit is written into it with `apply`, so the clock and the weather's blend
+/// carry on between edits. The scene loader adds the file's own too.
+fn sync_live<T: engine::Entity + Copy + PartialEq>(engine: &mut Engine, value: Option<T>, pushed: &mut Option<T>, apply: fn(&mut T, &T)) {
+    let mut world = engine.world();
+    let keys: Vec<_> = world.get_entity_handles::<T>().iter().map(|h| h.id).collect();
+    if keys.len() == usize::from(value.is_some()) && *pushed == value {
+        return;
+    }
+    for &key in keys.iter().skip(usize::from(value.is_some())) {
+        world.remove_entity(key);
+    }
+    if let Some(value) = value {
+        match keys.first().and_then(|&key| world.get_entity_mut::<T>(key)) {
+            Some(live) => apply(live, &value),
+            None => {
+                world.add_entity(value);
+            }
+        }
+    }
+    *pushed = value;
 }

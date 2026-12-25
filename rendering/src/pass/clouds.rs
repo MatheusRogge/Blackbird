@@ -19,10 +19,10 @@ use ultraviolet::{DVec3, Vec3};
 
 use crate::{
     atmosphere,
-    clouds::{CloudVolume, Clouds},
+    clouds::CloudVolume,
+    environment,
     debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
-    light::SkyLight,
     pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers, sky::PANORAMA_SIZE},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
@@ -274,7 +274,7 @@ impl CloudsPass {
 /// `CloudParams` for the first `Clouds` (`wind`: how far it has carried them) and sky light;
 /// without either, no clouds.
 fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
-    let clouds = world.get_entities::<Clouds>().first().copied();
+    let clouds = environment::clouds(world);
     let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
     let (Some(_), Some((sun, illuminance))) = (clouds, first_sun(world)) else {
         return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4], volumes: [[0.0; 4]; 2 * MAX_VOLUMES] };
@@ -291,7 +291,7 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
 
 /// Toward the first sky light, and its illuminance at the ground.
 fn first_sun(world: &World) -> Option<(Vec3, Vec3)> {
-    let light = world.get_entities::<SkyLight>().first().copied()?;
+    let light = environment::sky_lights(world).first().copied()?;
     let direction = light.direction.normalized();
     Some((-direction, atmosphere::ground_color(light.color, direction) * light.intensity))
 }
@@ -351,7 +351,7 @@ impl Pass for CloudsPass {
 
         let active = crate::camera::active(world);
         let delta = f64::from(active.map_or(0.0, |c| c.frame_time));
-        let drift = world.get_entities::<Clouds>().first().map_or([0.0; 2], |c| c.wind);
+        let drift = environment::clouds(world).map_or([0.0; 2], |c| c.wind);
         self.wind = std::array::from_fn(|i| (self.wind[i] + f64::from(drift[i]) * delta).rem_euclid(WEATHER_METRES));
         let (steps, checker, shadow_interval) = {
             let flags = self.debug_flags.read().expect("debug_flags poisoned");
@@ -375,7 +375,7 @@ impl Pass for CloudsPass {
         }
         if let Some((sun, light)) = first_sun(world) {
             shadow.sun = [sun.x, sun.y, sun.z, CLOUD_BOTTOM as f32];
-            shadow.light = [light.x, light.y, light.z, 0.0];
+            shadow.light = [light.x, light.y, light.z, environment::stars(world)];
         }
         shadow_params.write(queue, bytemuck::bytes_of(&shadow));
 
@@ -447,6 +447,7 @@ impl Pass for CloudsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{clouds::Clouds, light::SkyLight};
 
     #[test]
     fn clouds_need_a_clouds_entity_and_follow_the_first_sky_light() {

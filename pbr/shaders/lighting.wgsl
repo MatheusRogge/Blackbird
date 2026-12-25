@@ -1406,6 +1406,19 @@ fn sun_disc(ray_dir: vec3<f32>) -> vec3<f32> {
     return sky_lights[0].color * sky_lights[0].intensity / solid_angle * edge;
 }
 
+// Stars over the sky: one in every few cells of a lattice ~0.5° wide around the camera, at a random
+// spot in its cell and a random brightness, each about a pixel across, fading toward the horizon.
+// shortcut: they don't turn with the hour nor show in reflections; rotate `dir` about the celestial
+// pole if a timelapse looks wrong.
+fn stars(dir: vec3<f32>) -> f32 {
+    let p = dir * 120.0;
+    let cell = floor(p);
+    let h = fract(sin(vec4f(dot(cell, vec3f(12.9898, 78.233, 37.719)), dot(cell, vec3f(39.346, 11.135, 83.155)), dot(cell, vec3f(73.156, 52.235, 9.151)), dot(cell, vec3f(27.73, 61.17, 45.33)))) * 43758.5453);
+    if h.w < 0.96 { return 0.0; }
+    let d = length(p - (cell + 0.2 + h.xyz * 0.6));
+    return pow((h.w - 0.96) / 0.04, 3.0) * smoothstep(0.15, 0.0, d) * smoothstep(0.0, 0.15, dir.y);
+}
+
 struct LightingOutput {
     // Diffuse + direct specular.
     @location(0) lit: vec4<f32>,
@@ -1452,7 +1465,7 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         let near_ws4 = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 1.0, 1.0);
         let ray_dir  = normalize(far_ws4.xyz / far_ws4.w - near_ws4.xyz / near_ws4.w);
         let sky = textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun_direction()), 0.0).rgb;
-        return unreflective((sky + sun_disc(ray_dir)) * cp.exposure);
+        return unreflective((sky + sun_disc(ray_dir) + stars(ray_dir) * cloud_shadow.light.w) * cp.exposure);
     }
 
     switch debug.view {

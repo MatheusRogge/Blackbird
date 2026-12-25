@@ -6,6 +6,7 @@ pub mod clouds;
 #[cfg(feature = "debug")]
 pub mod debug_layer;
 pub mod debug_flags;
+pub mod environment;
 pub mod fog;
 #[cfg(feature = "rendering_2d")]
 pub mod rendering_2d;

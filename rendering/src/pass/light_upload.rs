@@ -11,7 +11,7 @@ use crate::{
     light::{
         emissive::{self, EmissiveRect, SharedEmissiveLights},
         AREA_EMISSIVE, AREA_TWO_SIDED, AreaLight, GpuAreaLight, GpuPointLight, GpuSkyLight, GpuSpotLight, LightCounts,
-        MAX_AREA_LIGHTS, MAX_POINT_LIGHTS, MAX_SKY_LIGHTS, MAX_SPOT_LIGHTS, PointLight, SkyLight,
+        MAX_AREA_LIGHTS, MAX_POINT_LIGHTS, MAX_SKY_LIGHTS, MAX_SPOT_LIGHTS, PointLight,
         SpotLight, SHADOW_KIND_AREA, SHADOW_KIND_POINT, SHADOW_KIND_SPOT, SHADOW_SLOT_NONE, ShadowedLights,
         SharedShadowCasters, SpotShadow,
         shadow_slots::{ShadowCandidate, ShadowSlots},
@@ -469,8 +469,7 @@ impl Pass for LightUploadPass {
         let shadowed = ShadowedLights::new(count, ranked.into_iter().map(|(_, slot)| slot), mask_lights);
         *self.shadow_casters.lock().expect("shadow_casters poisoned") = slots;
 
-        let sky_lights: Vec<GpuSkyLight> = world
-            .get_entities::<SkyLight>()
+        let sky_lights: Vec<GpuSkyLight> = crate::environment::sky_lights(world)
             .iter()
             .take(MAX_SKY_LIGHTS)
             .map(|l| GpuSkyLight {
