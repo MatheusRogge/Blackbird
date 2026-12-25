@@ -7,12 +7,14 @@ struct LightUniform {
     light: vec4<f32>,
     // x: the camera's time (CameraUniform::time.x), for wind; yzw: the render origin.
     time_origin: vec4<f32>,
+    // xy: what plants sway by (rendering::environment::sway).
+    wind: vec4<f32>,
 }
 
 // A vertex's world position, swayed by the wind as `gbuffer` draws it.
 fn shadow_world(m: Model, position: vec3<f32>, tangent_w: f32) -> vec4<f32> {
     let world = (m.model * vec4<f32>(position, 1.0)).xyz;
-    return vec4f(world + wind_offset(m, plant_height(tangent_w), world, light.time_origin.x, light.time_origin.yzw), 1.0);
+    return vec4f(world + wind_offset(m, plant_height(tangent_w), world, light.time_origin.x, light.time_origin.yzw, light.wind.xy), 1.0);
 }
 
 @group(0) @binding(0) var<uniform> light: LightUniform;

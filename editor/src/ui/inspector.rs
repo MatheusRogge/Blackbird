@@ -4,11 +4,7 @@ use std::path::Path;
 
 use engine::gltf::objects::PLAYER_EYE_HEIGHT;
 use engine::gltf::particles::{Collision, Lighting, ParticleData, Render, ShapeKind};
-use engine::rendering::{
-    clouds::Clouds,
-    environment::{TimeOfDay, Weather, WeatherKind},
-    fog::HeightFog,
-};
+use engine::rendering::environment::{TimeOfDay, Weather, WeatherKind};
 use engine::rendering::pass::particle_sim::MAX_PARTICLES;
 
 use engine::gltf::animation::{LightProperty, ParticleProperty, Target};
@@ -43,21 +39,6 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                     if let Some(light) = state.lights.get_mut(idx) {
                         let id = light.id;
                         draw_light(ui, &mut light.data, &mut keys, id);
-                    }
-                }
-                Some(Selection::Fog) => {
-                    if let Some(fog) = &mut state.fog {
-                        draw_fog(ui, fog);
-                    }
-                }
-                Some(Selection::Clouds) => {
-                    if let Some(clouds) = &mut state.clouds {
-                        draw_clouds(ui, clouds);
-                    }
-                }
-                Some(Selection::TimeOfDay) => {
-                    if let Some(time) = &mut state.time_of_day {
-                        draw_time_of_day(ui, time);
                     }
                 }
                 Some(Selection::Weather) => {
@@ -154,28 +135,87 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
         });
 }
 
-fn draw_clouds(ui: &mut egui::Ui, clouds: &mut Clouds) {
-    ui.label(egui::RichText::new("☁ Clouds").strong());
+fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
+    ui.label(egui::RichText::new("🌦 Weather").strong());
     ui.separator();
-    egui::Grid::new("clouds_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-        ui.label("Coverage").on_hover_text("Share of the sky the clouds may cover.");
-        ui.add(egui::Slider::new(&mut clouds.coverage, 0.0..=1.0));
-        ui.end_row();
 
-        ui.label("Wind").on_hover_text("How fast the clouds drift along world X and Z.");
-        ui.horizontal(|ui| {
-            for v in &mut clouds.wind {
-                ui.add(egui::DragValue::new(v).speed(0.1).range(-100.0..=100.0).suffix(" m/s"));
-            }
-        });
-        ui.end_row();
+    egui::CollapsingHeader::new("🕑 Time of day").default_open(true).show(ui, |ui| {
+        let mut drives = weather.time.is_some();
+        if ui.checkbox(&mut drives, "Move the sun").on_hover_text("Aims the first sky light from a clock; it becomes the moon at night.").changed() {
+            weather.time = drives.then(TimeOfDay::default);
+        }
+        if let Some(time) = &mut weather.time {
+            draw_time_of_day(ui, time);
+        }
     });
-    ui.label(egui::RichText::new("Lit by the first sky light, whose sunlight they shadow.").weak());
+
+    egui::CollapsingHeader::new("☁ Conditions").default_open(true).show(ui, |ui| {
+        let target = &mut weather.target;
+        egui::Grid::new("weather_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            ui.label("Preset").on_hover_text("Sets every condition below; edit them afterwards to make your own.");
+            let matching = WeatherKind::matching(*target);
+            egui::ComboBox::from_id_salt("weather_kind").selected_text(matching.map_or("custom", WeatherKind::label)).show_ui(ui, |ui| {
+                for kind in WeatherKind::ALL {
+                    if ui.selectable_label(matching == Some(kind), kind.label()).clicked() {
+                        *target = kind.target();
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Cloud coverage").on_hover_text("Share of the sky the clouds cover; 0: no clouds.");
+            ui.add(egui::Slider::new(&mut target.coverage, 0.0..=1.0));
+            ui.end_row();
+
+            ui.label("Wind").on_hover_text("Carries the clouds and slants the rain.");
+            ui.add(egui::DragValue::new(&mut target.wind).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
+            ui.end_row();
+
+            ui.label("Wind direction").on_hover_text("Degrees from world +X toward +Z the wind blows toward.");
+            ui.add(egui::DragValue::new(&mut weather.wind_direction).speed(1.0).range(-180.0..=180.0).suffix("°"));
+            ui.end_row();
+
+            ui.label("Humidity").on_hover_text("Moisture in the air at the warmest hour: a haze when humid, fog when the air saturates as it cools toward dawn, unless the wind breaks it up.");
+            ui.add(egui::Slider::new(&mut target.humidity, 0.0..=1.0));
+            ui.end_row();
+
+            ui.label("Rain").on_hover_text("How hard it rains around the camera; adds mist and moisture.");
+            ui.add(egui::Slider::new(&mut target.rain, 0.0..=1.0));
+            ui.end_row();
+
+            ui.label("Wetness").on_hover_text("How wet the surfaces start; rain soaks them, sun, wind and dry air dry them.");
+            ui.add(egui::Slider::new(&mut weather.wetness, 0.0..=1.0));
+            ui.end_row();
+
+            ui.label("Transition").on_hover_text("Seconds to blend most of the way to new conditions.");
+            ui.add(egui::DragValue::new(&mut weather.transition).speed(0.5).range(0.0..=600.0).suffix(" s"));
+            ui.end_row();
+        });
+    });
+
+    egui::CollapsingHeader::new("🌫 Fog").default_open(true).show(ui, |ui| {
+        egui::Grid::new("fog_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            ui.label("Height falloff").on_hover_text("How fast the fog thins with height, per metre (0 = uniform).");
+            ui.add(egui::DragValue::new(&mut weather.fog_falloff).speed(0.005).range(0.0..=10.0).max_decimals(3).suffix(" /m"));
+            ui.end_row();
+
+            ui.label("Base height");
+            ui.add(egui::DragValue::new(&mut weather.fog_height).speed(0.1).suffix(" m"));
+            ui.end_row();
+
+            ui.label("Color").on_hover_text("Glow the fog adds on its own, on top of the light it scatters.");
+            let mut color: [f32; 3] = weather.fog_color.into();
+            if ui.color_edit_button_rgb(&mut color).changed() {
+                weather.fog_color = color.into();
+            }
+            ui.end_row();
+        });
+        let density = Weather { current: weather.target, ..*weather }.fog_density();
+        ui.label(egui::RichText::new(format!("Density {density:.5} /m from the conditions at the starting hour. Lit by the scene's lights out to 128 m.")).weak());
+    });
 }
 
 fn draw_time_of_day(ui: &mut egui::Ui, time: &mut TimeOfDay) {
-    ui.label(egui::RichText::new("🕑 Time of Day").strong());
-    ui.separator();
     egui::Grid::new("time_of_day_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
         ui.label("Hour").on_hover_text("Where the clock starts (and stays, with no day length).");
         ui.add(egui::Slider::new(&mut time.hour, 0.0..=24.0).custom_formatter(|h, _| {
@@ -204,63 +244,6 @@ fn draw_time_of_day(ui: &mut egui::Ui, time: &mut TimeOfDay) {
         ui.add(egui::Slider::new(&mut time.moon, 0.0..=0.05).logarithmic(true));
         ui.end_row();
     });
-    ui.label(egui::RichText::new("Moves the first sky light; it becomes the moon at night. Auto exposure stays dimmer at night.").weak());
-}
-
-fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
-    ui.label(egui::RichText::new("🌦 Weather").strong());
-    ui.separator();
-    egui::Grid::new("weather_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-        ui.label("Preset");
-        egui::ComboBox::from_id_salt("weather_kind").selected_text(weather.kind.label()).show_ui(ui, |ui| {
-            for kind in WeatherKind::ALL {
-                ui.selectable_value(&mut weather.kind, kind, kind.label());
-            }
-        });
-        ui.end_row();
-
-        ui.label("Transition").on_hover_text("Seconds to blend most of the way to a new preset.");
-        ui.add(egui::DragValue::new(&mut weather.transition).speed(0.5).range(0.0..=600.0).suffix(" s"));
-        ui.end_row();
-    });
-    let t = weather.kind.target();
-    ui.label(
-        egui::RichText::new(format!(
-            "Coverage {:.0} %, fog {:.4}/m, rain {:.0} %, wetness {:.0} %, wind ×{:.1}. Rain drives camera-following particle emitters; overrides the clouds' coverage.",
-            t.coverage * 100.0,
-            t.fog,
-            t.rain * 100.0,
-            t.wetness * 100.0,
-            t.wind
-        ))
-        .weak(),
-    );
-}
-
-fn draw_fog(ui: &mut egui::Ui, fog: &mut HeightFog) {
-    ui.label(egui::RichText::new("🌫 Volumetric Fog").strong());
-    ui.separator();
-    egui::Grid::new("fog_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-        ui.label("Density").on_hover_text("Extinction per metre at the base height.");
-        ui.add(egui::DragValue::new(&mut fog.density).speed(0.001).range(0.0..=1.0).max_decimals(4).suffix(" /m"));
-        ui.end_row();
-
-        ui.label("Height falloff").on_hover_text("How fast the fog thins with height, per metre (0 = uniform).");
-        ui.add(egui::DragValue::new(&mut fog.height_falloff).speed(0.005).range(0.0..=10.0).max_decimals(3).suffix(" /m"));
-        ui.end_row();
-
-        ui.label("Base height");
-        ui.add(egui::DragValue::new(&mut fog.height).speed(0.1).suffix(" m"));
-        ui.end_row();
-
-        ui.label("Color").on_hover_text("Glow the fog adds on its own, on top of the light it scatters.");
-        let mut color: [f32; 3] = fog.color.into();
-        if ui.color_edit_button_rgb(&mut color).changed() {
-            fog.color = color.into();
-        }
-        ui.end_row();
-    });
-    ui.label(egui::RichText::new("Lit by the scene's lights out to 128 m.").weak());
 }
 
 /// A file field: its name (full path on hover), "…" to pick another (`pick`), and ✕ to clear it

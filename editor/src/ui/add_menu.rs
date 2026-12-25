@@ -61,32 +61,8 @@ pub fn items(ui: &mut Ui, state: &EditorState) -> Option<AddKind> {
         picked = Some(AddKind::PlayerStart);
         ui.close();
     }
-    if ui.add_enabled(state.fog.is_none(), egui::Button::new("🌫 Volumetric Fog"))
-        .on_hover_text("Height fog lit by the scene's lights; one per scene.")
-        .on_disabled_hover_text("The scene already has fog.")
-        .clicked()
-    {
-        picked = Some(AddKind::Fog);
-        ui.close();
-    }
-    if ui.add_enabled(state.clouds.is_none(), egui::Button::new("☁ Clouds"))
-        .on_hover_text("A volumetric cloud layer 1.5 to 5 km up, shadowing the sun; one per scene.")
-        .on_disabled_hover_text("The scene already has clouds.")
-        .clicked()
-    {
-        picked = Some(AddKind::Clouds);
-        ui.close();
-    }
-    if ui.add_enabled(state.time_of_day.is_none(), egui::Button::new("🕑 Time of Day"))
-        .on_hover_text("Moves the first sky light with a clock, latitude and date, and makes it the moon at night; one per scene.")
-        .on_disabled_hover_text("The scene already has a time of day.")
-        .clicked()
-    {
-        picked = Some(AddKind::TimeOfDay);
-        ui.close();
-    }
     if ui.add_enabled(state.weather.is_none(), egui::Button::new("🌦 Weather"))
-        .on_hover_text("A preset (clear to storm) that sets the clouds, fog, wetness and rain, blending between them; one per scene.")
+        .on_hover_text("The time of day, clouds, wind, fog, rain and wetness, from a preset or your own values; one per scene.")
         .on_disabled_hover_text("The scene already has weather.")
         .clicked()
     {

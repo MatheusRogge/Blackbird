@@ -22,7 +22,7 @@ struct CloudParams {
     // (0 … 1); w: 1 to march every pixel (no history).
     wind: vec4<f32>,
     // x: most steps through the layer; y: side of the blocks one pixel of is marched per frame;
-    // z: storms in `volumes`.
+    // z: storms in `volumes`; w: the weather's rain (0 … 1).
     march: vec4<f32>,
     // Per storm (rendering::clouds::CloudVolume): centre x, z (world), radius, coverage; then
     // precipitation.
@@ -84,6 +84,8 @@ const SHADOW_STEPS: u32 = 32u;
 const SHADOW_MARCH: f32 = 10000.0;
 // Sky light scattered in, as a share of the sky's radiance (the rest is shadowed by cloud above).
 const AMBIENT: f32 = 0.6;
+// What the base of a full overcast still gets of the sky's light, from the cloud above it.
+const OVERCAST_BASE: f32 = 0.5;
 // Stored where geometry hides every full-resolution pixel: never reprojected or upsampled.
 const COVERED: vec4<f32> = vec4f(0.0, 0.0, 0.0, -1.0);
 
@@ -196,6 +198,11 @@ fn density(pos: vec3<f32>, height: f32, cheap: bool) -> f32 {
     // shortcut: a storm reads as one smooth mass (high coverage leaves the shape noise little to
     // carve); give storms their own shape noise if they need inner structure.
     var sky_coverage = params.wind.z;
+    // The weather picks the cloud types: a covered dry sky flattens into stratus, rain darkens the
+    // bases (precipitation) and a downpour grows cumulonimbus.
+    let rain = params.march.w;
+    let kind = mix(weather.b, 0.0, 0.7 * sky_coverage * (1.0 - rain));
+    weather = vec4f(weather.r, max(weather.g, rain), max(kind, rain * rain), weather.a);
     for (var i = 0u; i < u32(params.march.z); i++) {
         let v = params.volumes[2u * i];
         // Full over the inner half, then a ragged edge where the weather map's own coverage holds out.
@@ -329,7 +336,11 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
         if d <= 0.0 { continue; }
         let extinction = d * EXTINCTION;
         let step_transmittance = exp(-extinction * dt);
-        let ambient = mix(horizon, zenith, saturate(h)) * AMBIENT;
+        // Low in a covered sky the light comes from the cloud overhead, not the blue sky: grey and
+        // dimmer, the more so the fuller the cover.
+        let sky = mix(horizon, zenith, saturate(h));
+        let grey = vec3f(dot(sky, vec3f(0.2126, 0.7152, 0.0722)) * OVERCAST_BASE);
+        let ambient = mix(sky, grey, params.wind.z * (1.0 - saturate(h))) * AMBIENT;
         let source = sun * sun_scattering(pos, planet_pos, phases, d) + ambient;
         // Scattering = extinction (albedo 1): the step's in-scattering, integrated exactly.
         let absorbed = transmittance * (1.0 - step_transmittance);

@@ -90,7 +90,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
 
     var world = (m.model * vec4<f32>(in.position, 1.0)).xyz;
     let height = plant_height(in.tangent.w);
-    world += wind_offset(m, height, world, camera.time.x, camera.origin.xyz);
+    world += wind_offset(m, height, world, camera.time.x, camera.origin.xyz, camera.time.zw);
     out.clip_position = camera.view_proj * vec4<f32>(world, 1.0);
     var previous = in.position;
     if m.motion.x != 0 {
@@ -99,7 +99,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     }
     out.current_clip = out.clip_position;
     var previous_world = (m.prev_model * vec4<f32>(previous, 1.0)).xyz;
-    previous_world += wind_offset(m, height, previous_world, camera.time.y, camera.origin.xyz);
+    previous_world += wind_offset(m, height, previous_world, camera.time.y, camera.origin.xyz, camera.time.zw);
     out.previous_clip = camera.prev_view_proj * vec4<f32>(previous_world, 1.0);
     out.world_normal = normalize((m.normal * vec4<f32>(in.normal, 0.0)).xyz);
     out.color = in.color;

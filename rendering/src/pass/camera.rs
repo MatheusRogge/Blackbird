@@ -25,9 +25,10 @@ struct CameraUniform {
     /// last frame's in zw, in NDC; zero with `taa` off. `taa` undoes it to reproject.
     pub jitter: [f32; 4],
     /// x: world seconds the camera has ticked (wrapping at `TIME_PERIOD`), for animated surfaces
-    /// (`gbuffer`'s rain ripples and wind); y: last frame's x, for motion vectors; zw: unused.
+    /// (`gbuffer`'s rain ripples and wind); y: last frame's x, for motion vectors; zw: what plants
+    /// sway by (`environment::sway`).
     pub time: [f32; 4],
-    /// The scene's `HeightFog` as the weather makes it (`environment::fog`; density 0 for none):
+    /// The weather's `HeightFog` (`environment::fog`; density 0 for none):
     /// density, height falloff, height; w: the weather's wetness (`environment::wetness`).
     pub fog: [f32; 4],
     /// rgb: the fog's radiance (nits); w: the weather's rain.
@@ -202,6 +203,7 @@ impl Pass for CameraPass {
         uniform.time[1] = self.time;
         self.time = advance_time(self.time, main_camera);
         uniform.time[0] = self.time;
+        [uniform.time[2], uniform.time[3]] = crate::environment::sway(world);
         let [wetness, rain] = crate::environment::wetness(world);
         uniform.fog[3] = wetness;
         uniform.fog_color[3] = rain;

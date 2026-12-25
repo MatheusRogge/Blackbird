@@ -1,10 +1,9 @@
-use engine_core::entity::Entity;
 use ultraviolet::Vec3;
 
-/// Exponential height fog over the whole scene: its density falls off with height above `height`,
-/// so it pools in streets and thins out toward the sky. Lit by the scene's lights in a froxel volume
-/// out to 128 m (`pass::fog_volume`), and past that by its own colour alone. The first one in the
-/// world applies.
+/// Exponential height fog over the whole scene, as the `environment::Weather` makes it: its density
+/// falls off with height above `height`, so it pools in streets and thins out toward the sky. Lit by
+/// the scene's lights in a froxel volume out to 128 m (`pass::fog_volume`), and past that by its own
+/// colour alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeightFog {
     /// Extinction per meter at `height`.
@@ -16,5 +15,3 @@ pub struct HeightFog {
     /// Radiance (nits) the fog scatters toward the camera on top of what the lights give it.
     pub color: Vec3,
 }
-
-impl Entity for HeightFog {}

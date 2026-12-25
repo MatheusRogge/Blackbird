@@ -31,10 +31,6 @@ struct Model {
     hair: vec4<f32>,
 };
 
-// Downwind, in world XZ. shortcut: one fixed direction for every scene; make it a scene setting
-// (an entity the camera uniform carries) when a scene needs another.
-const WIND_DIRECTION: vec2<f32> = vec2<f32>(0.8, 0.6);
-
 // A vertex tangent's w holds the bitangent's sign times 1 + its height above its plant's foot
 // (rendering::mesh::Vertex::tangent); these split it.
 fn tangent_sign(w: f32) -> f32 {
@@ -46,12 +42,16 @@ fn plant_height(w: f32) -> f32 {
 }
 
 // How far the wind moves a vertex of `m` at `world` (origin-relative), `height` m above its
-// plant's foot, at `time` s: downwind by `m`'s sway × height², in gusts rolling across the world
-// downwind. `origin` is the render origin, so the phase doesn't jump when it moves.
-fn wind_offset(m: Model, height: f32, world: vec3<f32>, time: f32, origin: vec3<f32>) -> vec3<f32> {
+// plant's foot, at `time` s: downwind by `m`'s sway × height² × the wind's strength, in gusts
+// rolling across the world downwind. `wind` is downwind in world XZ, as long as the strength
+// (rendering::environment::sway). `origin` is the render origin, so the phase doesn't jump when it
+// moves.
+fn wind_offset(m: Model, height: f32, world: vec3<f32>, time: f32, origin: vec3<f32>, wind: vec2<f32>) -> vec3<f32> {
+    let strength = length(wind);
+    let downwind = wind / max(strength, 1e-4);
     let ground = world.xz + origin.xz;
-    let gust = 0.5 + 0.5 * sin(time * 1.3 - dot(ground, WIND_DIRECTION) * 0.2);
+    let gust = 0.5 + 0.5 * sin(time * 1.3 - dot(ground, downwind) * 0.2);
     let flutter = 0.15 * sin(time * 3.7 + dot(ground, vec2f(0.23, 0.31)));
-    let bend = m.wet.z * height * height * (0.35 + 0.65 * gust + flutter);
-    return vec3f(WIND_DIRECTION.x * bend, 0.0, WIND_DIRECTION.y * bend);
+    let bend = m.wet.z * height * height * strength * (0.35 + 0.65 * gust + flutter);
+    return vec3f(downwind.x * bend, 0.0, downwind.y * bend);
 }

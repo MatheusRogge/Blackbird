@@ -125,7 +125,7 @@ pub struct RenderDebugFlags {
     pub subsurface: bool,
     /// Camera motion smears too, not just moving objects.
     pub camera_motion_blur: bool,
-    /// The scene's `HeightFog`, if it has one.
+    /// The weather's fog, if it has any.
     pub fog: bool,
     /// Share of a frame the shutter is open, in degrees (360 = the whole frame), for cameras
     /// without a physical shutter speed.

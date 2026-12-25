@@ -4,7 +4,7 @@
 //! lights with their shadows (`particle_direct`), the DDGI probes and the fog's own colour, and
 //! blends it with last frame's value reprojected there; `cs_fog_integrate` then accumulates
 //! in-scattering and transmittance front to back along each cell. `composite` applies the result.
-//! Skipped without fog (no `HeightFog`, or the `fog` debug flag off).
+//! Skipped without fog (`environment::fog`, or the `fog` debug flag off).
 
 use std::sync::{Arc, RwLock};
 

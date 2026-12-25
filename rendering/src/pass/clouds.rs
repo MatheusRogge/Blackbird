@@ -1,4 +1,4 @@
-//! Volumetric clouds (`pbr/shaders/clouds.wgsl`) for the first `clouds::Clouds`: a layer 1.5 to
+//! Volumetric clouds (`pbr/shaders/clouds.wgsl`) for the weather's `clouds::Clouds`: a layer 1.5 to
 //! 5 km above the ground, shaped
 //! by noise generated on the GPU once (128³ Perlin-Worley, 32³ Worley detail, a 512² weather map
 //! over 32 km) and lit by the first `SkyLight` and the sky view. Marched at half width and half
@@ -54,7 +54,7 @@ struct CloudParams {
     sun_illuminance: [f32; 4],
     wind: [f32; 4],
     /// x: most steps through the layer; y: side of the blocks one pixel of is marched per frame;
-    /// z: `CloudVolume`s in `volumes`.
+    /// z: `CloudVolume`s in `volumes`; w: the weather's rain (`environment::wetness`).
     march: [f32; 4],
     /// Per `CloudVolume`: centre x, z (world), radius, coverage; then precipitation.
     volumes: [[f32; 4]; 2 * MAX_VOLUMES],
@@ -271,8 +271,8 @@ impl CloudsPass {
     }
 }
 
-/// `CloudParams` for the first `Clouds` (`wind`: how far it has carried them) and sky light;
-/// without either, no clouds.
+/// `CloudParams` for the weather's clouds (`wind`: how far it has carried them) and the first sky
+/// light; without either, no clouds.
 fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
     let clouds = environment::clouds(world);
     let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
@@ -285,7 +285,8 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
         volumes[2 * i] = [v.center.x as f32, v.center.y as f32, v.radius, v.coverage];
         volumes[2 * i + 1] = [v.precipitation, 0.0, 0.0, 0.0];
     }
-    let march = [0.0, 0.0, storms.len().min(MAX_VOLUMES) as f32, 0.0];
+    let rain = environment::wetness(world)[1];
+    let march = [0.0, 0.0, storms.len().min(MAX_VOLUMES) as f32, rain];
     CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march, volumes }
 }
 
@@ -447,18 +448,21 @@ impl Pass for CloudsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{clouds::Clouds, light::SkyLight};
+    use crate::{
+        environment::{Weather, WeatherKind},
+        light::SkyLight,
+    };
 
     #[test]
-    fn clouds_need_a_clouds_entity_and_follow_the_first_sky_light() {
+    fn clouds_need_a_cloudy_weather_and_follow_the_first_sky_light() {
         let mut world = World::default();
         world.add_entity(SkyLight { direction: Vec3::new(0.0, -1.0, 0.0), color: Vec3::one(), intensity: 1000.0 });
         assert_eq!(cloud_params(&world, [0.0; 2], true).sun[3], 0.0);
-        world.add_entity(Clouds { coverage: 0.3, wind: [1.0, 2.0] });
+        world.add_entity(Weather { time: None, ..Weather::new(WeatherKind::Clear) });
         let params = cloud_params(&world, [5.0, 6.0], false);
         assert_eq!(params.sun, [0.0, 1.0, 0.0, 1.0]);
         assert!((params.sun_illuminance[1] - 1000.0).abs() < 50.0, "{:?}", params.sun_illuminance);
-        assert_eq!(params.wind, [5.0, 6.0, 0.3, 0.0]);
+        assert_eq!(params.wind, [5.0, 6.0, 0.2, 0.0]);
         assert_eq!(params.march[2], 0.0);
         world.add_entity(CloudVolume { center: ultraviolet::DVec2::new(100.0, -50.0), radius: 2000.0, coverage: 0.9, precipitation: 0.7 });
         let params = cloud_params(&world, [0.0; 2], false);

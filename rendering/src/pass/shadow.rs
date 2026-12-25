@@ -57,6 +57,8 @@ struct ShadowView {
     light: [f32; 4],
     /// x: `time`, yzw: the render origin (`ShadowPass::time_origin`).
     time_origin: [f32; 4],
+    /// xy: what plants sway by (`environment::sway`); zw: unused.
+    wind: [f32; 4],
 }
 
 /// Face slots in `LocalShadowParams`: six per shadowed light (spot lights use the first).
@@ -327,6 +329,8 @@ pub struct ShadowPass {
     frame: u64,
     /// `CameraUniform::time.x`, kept in step (`camera::advance_time`) for the wind.
     time: f32,
+    /// `environment::sway` this frame.
+    wind: [f32; 4],
     local_params: LocalShadowParams,
     /// The last cascade while the scene reaches past the shadow distance: what it was drawn for,
     /// its view-projection and the frame it was drawn on.
@@ -470,6 +474,7 @@ impl ShadowPass {
                 last_generation: 0,
                 frame: 0,
                 time: 0.0,
+                wind: [0.0; 4],
                 local_params: LocalShadowParams::zeroed(),
                 far_cascade: None,
             },
@@ -687,6 +692,7 @@ impl ShadowPass {
                 view_proj: [cols[0].into(), cols[1].into(), cols[2].into(), cols[3].into()],
                 light: [light.x, light.y, light.z, 1.0],
                 time_origin,
+                wind: self.wind,
             };
             let offset = CASCADE_VP_STRIDE * i as u64;
             vp_buf.write_at(queue, offset, bytemuck::bytes_of(&view));
@@ -1457,6 +1463,8 @@ impl Pass for ShadowPass {
             return;
         };
         self.time = crate::pass::camera::advance_time(self.time, camera);
+        let [x, z] = crate::environment::sway(world);
+        self.wind = [x, z, 0.0, 0.0];
 
         let sky_lights = crate::environment::sky_lights(world);
         let dir = sky_lights
@@ -1652,7 +1660,7 @@ impl Pass for ShadowPass {
                 lp_cols[0].into(), lp_cols[1].into(), lp_cols[2].into(), lp_cols[3].into(),
             ];
             let vp_offset = CASCADE_VP_STRIDE * i as u64;
-            let view = ShadowView { view_proj: vp_raw, light: [dir.x, dir.y, dir.z, 0.0], time_origin: Self::time_origin(self.time, ctx) };
+            let view = ShadowView { view_proj: vp_raw, light: [dir.x, dir.y, dir.z, 0.0], time_origin: Self::time_origin(self.time, ctx), wind: self.wind };
             cascade_vp_buf.write_at(queue, vp_offset, bytemuck::bytes_of(&view));
 
             let layer_view = &self.cascade_views[i];

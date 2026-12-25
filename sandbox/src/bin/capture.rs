@@ -56,7 +56,7 @@ use engine::rendering::debug_flags::{GBufferView, Look, QualityTier, RenderDebug
 use engine::pbr::RenderGraphPBRBuilder;
 use engine::rendering::renderer::Renderer;
 use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
-use engine::rendering::environment::{TimeOfDay, Weather, WeatherKind};
+use engine::rendering::environment::{TimeOfDay, Weather, WeatherKind, WeatherState};
 use engine::rendering::mesh::Mesh;
 use engine::rendering::particles::ParticleEmitter;
 use engine::rendering::terrain::Terrain;
@@ -319,20 +319,19 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
         });
     }
 
-    if let Some(hour) = options.hour {
-        match world.get_entities_mut::<TimeOfDay>().into_iter().next() {
-            Some(time) => time.hour = hour,
-            None => {
-                world.add_entity(TimeOfDay { hour, ..TimeOfDay::default() });
-            }
+    if options.hour.is_some() || options.weather.is_some() {
+        if world.get_entities::<Weather>().is_empty() {
+            world.add_entity(Weather { time: None, target: WeatherState::default(), current: WeatherState::default(), ..Weather::default() });
         }
-    }
-    if let Some(kind) = options.weather {
-        let keys: Vec<EntityKey> = world.get_entity_handles::<Weather>().iter().map(|h| h.id).collect();
-        for key in keys {
-            world.remove_entity(key);
+        let weather = world.get_entities_mut::<Weather>().into_iter().next().expect("a weather was just added");
+        if let Some(hour) = options.hour {
+            weather.time.get_or_insert_with(TimeOfDay::default).hour = hour;
         }
-        world.add_entity(Weather::new(kind));
+        if let Some(kind) = options.weather {
+            weather.target = kind.target();
+            weather.current = weather.target;
+            weather.wetness = Weather::new(kind).wetness;
+        }
     }
 
     if world.get_entities::<Camera>().is_empty() {

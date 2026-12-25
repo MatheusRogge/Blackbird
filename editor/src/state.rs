@@ -8,11 +8,7 @@ use ultraviolet::{Mat4, Vec3};
 
 pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
-use engine::rendering::{
-    clouds::Clouds,
-    environment::{TimeOfDay, Weather},
-    fog::HeightFog,
-};
+use engine::rendering::environment::Weather;
 pub use engine::gltf::terrain::{LayerData, TerrainData, VegetationData};
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
@@ -108,12 +104,6 @@ pub enum Selection {
     Light(usize),
     /// `EditorObject::id`.
     Object(u64),
-    /// The scene's volumetric fog (`EditorState::fog`).
-    Fog,
-    /// The scene's clouds (`EditorState::clouds`).
-    Clouds,
-    /// The scene's time of day (`EditorState::time_of_day`).
-    TimeOfDay,
     /// The scene's weather (`EditorState::weather`).
     Weather,
     /// The scene's terrain (`EditorState::terrain`).
@@ -245,9 +235,6 @@ pub fn recovery_path(scene: &Path) -> PathBuf {
     scene.with_file_name(format!(".{name}.autosave.gltf"))
 }
 
-/// Add ▸ Volumetric Fog: a light haze pooling near the ground.
-const DEFAULT_FOG: HeightFog = HeightFog { density: 0.02, height_falloff: 0.1, height: 0.0, color: Vec3::new(0.05, 0.05, 0.05) };
-
 /// What the Add menu creates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AddKind {
@@ -258,12 +245,6 @@ pub enum AddKind {
     PlayerStart,
     /// A glTF camera node at the editor camera's view.
     Camera,
-    /// The scene's volumetric fog (one per scene).
-    Fog,
-    /// The scene's clouds (one per scene).
-    Clouds,
-    /// The scene's time of day (one per scene).
-    TimeOfDay,
     /// The scene's weather (one per scene).
     Weather,
     /// The scene's terrain (one per scene), centred on the placement.
@@ -336,9 +317,6 @@ pub struct Snapshot {
     objects: Vec<EditorObject>,
     main_camera: Option<usize>,
     clips: Vec<EditorClip>,
-    fog: Option<HeightFog>,
-    clouds: Option<Clouds>,
-    time_of_day: Option<TimeOfDay>,
     weather: Option<Weather>,
     terrain: Option<TerrainData>,
 }
@@ -403,15 +381,9 @@ pub struct EditorState {
 
     pub lights: Vec<SceneLight>,
     pub objects: Vec<EditorObject>,
-    /// The scene's volumetric fog, saved in the root `extras.blackbird_weather.fog`.
-    pub fog: Option<HeightFog>,
-    /// The scene's clouds, saved in the root `extras.blackbird_weather.clouds`.
-    pub clouds: Option<Clouds>,
-    /// The scene's time of day, saved in the root `extras.blackbird_weather.time_of_day`; `hour` is
-    /// where the clock starts.
-    pub time_of_day: Option<TimeOfDay>,
-    /// The scene's weather, saved in the root `extras.blackbird_weather.weather`; only `kind` and
-    /// `transition` are its own (the world's copy blends `current`).
+    /// The scene's weather, time of day, clouds, wind, fog and rain, saved in the root
+    /// `extras.blackbird_weather.weather`; the clock's `hour` is where it starts. `current` and
+    /// `clock` aren't its own: the world's copy runs them.
     pub weather: Option<Weather>,
     /// The scene's terrain, saved in the root `extras.blackbird_terrain`, with absolute file paths
     /// (export writes them relative to the file, like models).
@@ -497,9 +469,6 @@ impl EditorState {
             show_gi_panel: false,
             lights: Vec::new(),
             objects: Vec::new(),
-            fog: None,
-            clouds: None,
-            time_of_day: None,
             weather: None,
             terrain: None,
             terrain_pick: None,
@@ -609,9 +578,6 @@ impl EditorState {
             objects: self.objects.clone(),
             main_camera: self.main_camera,
             clips: self.clips.clone(),
-            fog: self.fog,
-            clouds: self.clouds,
-            time_of_day: self.time_of_day,
             weather: self.weather,
             terrain: self.terrain.clone(),
         }
@@ -632,9 +598,6 @@ impl EditorState {
         self.objects = snapshot.objects;
         self.main_camera = snapshot.main_camera;
         self.clips = snapshot.clips;
-        self.fog = snapshot.fog;
-        self.clouds = snapshot.clouds;
-        self.time_of_day = snapshot.time_of_day;
         self.weather = snapshot.weather;
         self.terrain = snapshot.terrain;
         self.timeline.clamp(&self.clips);
@@ -645,9 +608,6 @@ impl EditorState {
             Some(Selection::GltfNode(idx)) => !self.is_node_deleted(*idx),
             Some(Selection::Light(idx)) => *idx < self.lights.len(),
             Some(Selection::Object(id)) => self.objects.iter().any(|o| o.id == *id),
-            Some(Selection::Fog) => self.fog.is_some(),
-            Some(Selection::Clouds) => self.clouds.is_some(),
-            Some(Selection::TimeOfDay) => self.time_of_day.is_some(),
             Some(Selection::Weather) => self.weather.is_some(),
             Some(Selection::Terrain) => self.terrain.is_some(),
             None => true,
@@ -717,9 +677,6 @@ impl EditorState {
                 }
             }
             Some(Selection::Object(id)) => self.objects.retain(|o| o.id != id),
-            Some(Selection::Fog) => self.fog = None,
-            Some(Selection::Clouds) => self.clouds = None,
-            Some(Selection::TimeOfDay) => self.time_of_day = None,
             Some(Selection::Weather) => self.weather = None,
             Some(Selection::Terrain) => self.terrain = None,
             _ => {}
@@ -783,21 +740,6 @@ impl EditorState {
                 object(&name, point, heading, ObjectKind::Model { uri: path.to_string_lossy().into_owned() })
             }
             AddKind::PlayerStart => object("Player Start", point, heading, ObjectKind::PlayerStart),
-            AddKind::Fog => {
-                self.fog.get_or_insert(DEFAULT_FOG);
-                self.selected = Some(Selection::Fog);
-                return;
-            }
-            AddKind::Clouds => {
-                self.clouds.get_or_insert_with(Clouds::default);
-                self.selected = Some(Selection::Clouds);
-                return;
-            }
-            AddKind::TimeOfDay => {
-                self.time_of_day.get_or_insert_with(TimeOfDay::default);
-                self.selected = Some(Selection::TimeOfDay);
-                return;
-            }
             AddKind::Weather => {
                 self.weather.get_or_insert_with(Weather::default);
                 self.selected = Some(Selection::Weather);

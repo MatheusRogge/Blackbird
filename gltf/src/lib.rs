@@ -914,17 +914,8 @@ impl GltfScene {
                 camera.active = true;
             }
             self.node_emitters = load_emitters(&self.asset.document, self.root, world);
-            if let Some(fog) = weather::read_fog(&self.asset.document) {
-                world.add_entity(fog);
-            }
-            if let Some(clouds) = weather::read_clouds(&self.asset.document) {
-                world.add_entity(clouds);
-            }
             for storm in weather::read_storms(&self.asset.document) {
                 world.add_entity(storm);
-            }
-            if let Some(time) = weather::read_time_of_day(&self.asset.document) {
-                world.add_entity(time);
             }
             if let Some(weather) = weather::read_weather(&self.asset.document) {
                 world.add_entity(weather);

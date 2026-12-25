@@ -41,7 +41,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) -> Option<AddKind> {
                 .on_hover_text("Placed at the centre of the view; right-click the viewport to place under the cursor.");
             });
 
-            if state.document.is_none() && state.lights.is_empty() && state.objects.is_empty() && state.fog.is_none() && state.clouds.is_none() && state.time_of_day.is_none() && state.weather.is_none() && state.terrain.is_none() {
+            if state.document.is_none() && state.lights.is_empty() && state.objects.is_empty() && state.weather.is_none() && state.terrain.is_none() {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Open a GLTF file to begin.").weak());
                 return;
@@ -73,21 +73,6 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) -> Option<AddKind> {
                     if ui.selectable_label(new_selection.as_ref() == Some(&target), light.data.label()).clicked() {
                         new_selection = Some(target);
                     }
-                }
-                if state.fog.is_some()
-                    && ui.selectable_label(new_selection == Some(Selection::Fog), "🌫 Volumetric Fog").clicked()
-                {
-                    new_selection = Some(Selection::Fog);
-                }
-                if state.clouds.is_some()
-                    && ui.selectable_label(new_selection == Some(Selection::Clouds), "☁ Clouds").clicked()
-                {
-                    new_selection = Some(Selection::Clouds);
-                }
-                if state.time_of_day.is_some()
-                    && ui.selectable_label(new_selection == Some(Selection::TimeOfDay), "🕑 Time of Day").clicked()
-                {
-                    new_selection = Some(Selection::TimeOfDay);
                 }
                 if state.weather.is_some()
                     && ui.selectable_label(new_selection == Some(Selection::Weather), "🌦 Weather").clicked()
