@@ -33,12 +33,26 @@ fn mesh_cell(transform: DMat4, center: Vec3) -> Cell {
     cell_of(transform.transform_point3(crate::origin::dvec3(center)))
 }
 
-/// Whether to re-place every BLAS from the start: the pending ones don't fit after `cursor`, and
-/// the placed ones use less than it (holes left by freed BLASes).
-fn should_compact(cursor: (u32, u32), pending: (u64, u64), placed: (u64, u64)) -> bool {
-    let (nodes, tris) = (u64::from(cursor.0), u64::from(cursor.1));
-    let full = nodes + pending.0 > MAX_BVH_NODES || tris + pending.1 > MAX_BVH_TRIS;
-    full && (placed.0 < nodes || placed.1 < tris)
+/// Which BLASes, given as (nodes, triangles) most important first, the buffers have room for.
+fn fitting(sizes: &[(u32, u32)]) -> Vec<bool> {
+    let (mut nodes, mut tris) = (0, 0);
+    sizes
+        .iter()
+        .map(|&(n, t)| {
+            let (n, t) = (nodes + u64::from(n), tris + u64::from(t));
+            let fits = n <= MAX_BVH_NODES && t <= MAX_BVH_TRIS;
+            if fits {
+                (nodes, tris) = (n, t);
+            }
+            fits
+        })
+        .collect()
+}
+
+/// The horizontal distance squared from `point` to `bounds`.
+fn distance_sq(bounds: &Aabb, point: Vec3) -> f32 {
+    let gap = |min: f32, max: f32, p: f32| (min - p).max(p - max).max(0.0);
+    gap(bounds.min.x, bounds.max.x, point.x).powi(2) + gap(bounds.min.z, bounds.max.z, point.z).powi(2)
 }
 
 /// The centre of the mesh's local bounds.
@@ -482,7 +496,8 @@ impl Pass for BvhUploadPass {
         }
         self.refit_skins(queue, nodes_buf, tris_buf, &handles);
 
-        self.place(queue, nodes_buf, tris_buf);
+        let eye = crate::camera::active(world).map_or(DVec3::zero(), |c| c.eye);
+        self.place(queue, nodes_buf, tris_buf, cell_of(eye));
         self.refresh_emissive(queue, tris_buf, &refresh);
 
         // Origin-relative, like the rest of the GPU's world: each static BLAS (built relative to its
@@ -495,6 +510,8 @@ impl Pass for BvhUploadPass {
             .filter_map(|(&cell, s)| instance(&s.blas, DMat4::from_translation(cell_origin(cell))))
             .chain(self.tracked.values().filter_map(|t| t.own.as_ref().and_then(|o| instance(&o.blas, t.transform))))
             .collect();
+        // In the order they were placed, not the maps': the same tree in every run.
+        instances.sort_unstable_by_key(|i| i.root);
         if instances.len() as u64 > MAX_BVH_INSTANCES {
             log::warn!("bvh_upload: {} instances exceed the TLAS limit ({MAX_BVH_INSTANCES}); the rest are left out of traces", instances.len());
             instances.truncate(MAX_BVH_INSTANCES as usize);
@@ -506,8 +523,25 @@ impl Pass for BvhUploadPass {
 }
 
 impl BvhUploadPass {
-    fn blases(&mut self) -> impl Iterator<Item = &mut Blas> {
-        self.static_blases.values_mut().map(|s| &mut s.blas).chain(self.tracked.values_mut().filter_map(|t| t.own.as_mut().map(|o| &mut o.blas)))
+    fn blases(&self) -> impl Iterator<Item = &Blas> {
+        self.static_blases.values().map(|s| &s.blas).chain(self.tracked.values().filter_map(|t| t.own.as_ref().map(|o| &o.blas)))
+    }
+
+    /// Every BLAS: the moving meshes' own (small, and ranking them by distance would re-place
+    /// everything as they move), then the static ones nearest first from the middle of the camera's
+    /// `cell`. The same order in every run and however the camera got there.
+    fn blases_from(&mut self, cell: Cell) -> Vec<&mut Blas> {
+        let middle = cell_origin(cell) + DVec3::new(0.5, 0.0, 0.5) * crate::origin::CELL_SIZE;
+        let fixed = self.static_blases.iter_mut().map(|(&cell, s)| {
+            let distance = distance_sq(&s.blas.bounds, crate::origin::vec3(middle - cell_origin(cell)));
+            ((distance, None, cell), &mut s.blas)
+        });
+        let own = self.tracked.iter_mut().filter_map(|(&key, t)| {
+            Some(((-1.0, Some(key), cell), &mut t.own.as_mut()?.blas))
+        });
+        let mut blases: Vec<_> = fixed.chain(own).collect();
+        blases.sort_unstable_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+        blases.into_iter().map(|(_, blas)| blas).collect()
     }
 
     /// Applies the refits the `bvh_skin` thread finished, writing each BLAS in place if it is placed,
@@ -567,41 +601,48 @@ impl BvhUploadPass {
         }
     }
 
-    /// Uploads each unplaced BLAS after the last placed one, compacting every BLAS from the start
-    /// when they don't fit. A BLAS that can't fit at all stays unplaced, out of the TLAS.
-    fn place(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>) {
-        let used = |b: &Blas| (b.nodes.len() as u32, b.triangles.len() as u32);
-        let sum = |a: (u64, u64), b: (u32, u32)| (a.0 + u64::from(b.0), a.1 + u64::from(b.1));
-        let pending = self.blases().filter(|b| b.placed.is_none()).map(|b| used(b)).fold((0, 0), sum);
-        if pending == (0, 0) {
+    /// Uploads each unplaced BLAS after the last placed one. When they don't fit, the buffers hold
+    /// the BLASes nearest the camera's `cell` instead, all re-placed from the start whenever that
+    /// set changes; the rest stay unplaced, out of the TLAS.
+    fn place(&mut self, queue: &wgpu::Queue, nodes: BufferRange<'_>, tris: BufferRange<'_>, cell: Cell) {
+        if self.blases().all(|b| b.placed.is_some()) {
+            self.left_out = 0;
             return;
         }
-        let placed = self.blases().filter(|b| b.placed.is_some()).map(|b| used(b)).fold((0, 0), sum);
         let mut cursor = self.cursor;
-        if should_compact(cursor, pending, placed) {
-            cursor = (0, 0);
-            for blas in self.blases() {
-                blas.placed = None;
+        let mut blases = self.blases_from(cell);
+        let sizes: Vec<(u32, u32)> = blases.iter().map(|b| (b.nodes.len() as u32, b.triangles.len() as u32)).collect();
+        let pending = blases.iter().zip(&sizes).filter(|(b, _)| b.placed.is_none());
+        let end = pending.fold((u64::from(cursor.0), u64::from(cursor.1)), |end, (_, s)| (end.0 + u64::from(s.0), end.1 + u64::from(s.1)));
+        let fits = if end.0 <= MAX_BVH_NODES && end.1 <= MAX_BVH_TRIS {
+            vec![true; blases.len()]
+        } else {
+            let fits = fitting(&sizes);
+            if blases.iter().zip(&fits).any(|(b, &fits)| b.placed.is_some() != fits) {
+                cursor = (0, 0);
+                for blas in &mut blases {
+                    blas.placed = None;
+                }
             }
-        }
+            fits
+        };
         let mut left_out = 0;
-        for blas in self.blases().filter(|b| b.placed.is_none()) {
-            let (node_count, tri_count) = used(blas);
-            if u64::from(cursor.0 + node_count) > MAX_BVH_NODES || u64::from(cursor.1 + tri_count) > MAX_BVH_TRIS {
-                left_out += u64::from(tri_count);
-                continue;
+        for ((blas, size), fits) in blases.into_iter().zip(sizes).zip(fits) {
+            if !fits {
+                left_out += u64::from(size.1);
+            } else if blas.placed.is_none() {
+                blas.placed = Some(cursor);
+                blas.write(queue, nodes, tris);
+                cursor = (cursor.0 + size.0, cursor.1 + size.1);
             }
-            let (first_node, first_tri) = cursor;
-            blas.placed = Some((first_node, first_tri));
-            blas.write(queue, nodes, tris);
-            cursor = (first_node + node_count, first_tri + tri_count);
         }
         self.cursor = cursor;
         if left_out != self.left_out {
-            self.left_out = left_out;
-            if left_out > 0 {
-                log::warn!("bvh_upload: BVH buffers full, {left_out} triangles are left out of traces");
+            // The camera moving changes the amount: only filling up is news.
+            if self.left_out == 0 {
+                log::warn!("bvh_upload: BVH buffers full, the farthest {left_out} triangles are left out of traces");
             }
+            self.left_out = left_out;
         }
     }
 
@@ -670,10 +711,7 @@ impl BvhUploadPass {
         nodes.write(queue, bytemuck::cast_slice(&tree.nodes));
         instances.write(queue, bytemuck::cast_slice(&ordered));
         let tri_count = self
-            .static_blases
-            .values()
-            .map(|s| &s.blas)
-            .chain(self.tracked.values().filter_map(|t| t.own.as_ref().map(|o| &o.blas)))
+            .blases()
             .filter(|b| b.root().is_some())
             .map(|b| b.triangles.len() as u32)
             .sum();
@@ -906,13 +944,19 @@ mod tests {
     use crate::mesh::Skin;
 
     #[test]
-    fn compacts_only_when_it_frees_room() {
-        let full = (MAX_BVH_NODES as u32, MAX_BVH_TRIS as u32);
-        // Full of placed BLASes, one that doesn't fit: compacting gains nothing, so not every frame.
-        assert!(!should_compact(full, (10, 5), (MAX_BVH_NODES, MAX_BVH_TRIS)));
-        // Holes left by freed BLASes: compact.
-        assert!(should_compact(full, (10, 5), (MAX_BVH_NODES / 2, MAX_BVH_TRIS / 2)));
-        assert!(!should_compact((10, 5), (10, 5), (10, 5)));
+    fn full_buffers_keep_the_first_that_fit() {
+        let half = (10, MAX_BVH_TRIS as u32 / 2);
+        assert_eq!(fitting(&[half, half]), [true, true]);
+        // One too large is skipped, and smaller ones after it still go in.
+        assert_eq!(fitting(&[half, (10, MAX_BVH_TRIS as u32), half, (10, 1)]), [true, false, true, false]);
+        assert_eq!(fitting(&[(MAX_BVH_NODES as u32, 1), (1, 1)]), [true, false]);
+    }
+
+    #[test]
+    fn distance_is_horizontal_and_zero_inside() {
+        let b = Aabb { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(10.0, 5.0, 10.0) };
+        assert_eq!(distance_sq(&b, Vec3::new(5.0, 900.0, 5.0)), 0.0);
+        assert_eq!(distance_sq(&b, Vec3::new(-3.0, 0.0, 14.0)), 25.0);
     }
 
     #[test]
