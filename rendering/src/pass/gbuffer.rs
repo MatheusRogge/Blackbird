@@ -449,7 +449,7 @@ impl Pass for GBufferPass {
         };
         // Before the render pass opens, so no resource creation happens during command recording.
         let prepare = engine_core::profiling::scope("materials");
-        materials.prepare(device, queue, encoder, meshes.iter().map(|h| (h.entity, ctx.geometry.uv_per_pixel(h.id))));
+        materials.prepare(device, queue, meshes.iter().map(|h| (h.entity, ctx.geometry.uv_per_pixel(h.id))));
 
         // Frustum-culled on the CPU, then bucketed by pipeline (terrain, double-sided) for the GPU's
         // occlusion culling (`occlusion`); meshes sharing both and geometry become one instanced

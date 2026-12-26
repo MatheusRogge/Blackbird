@@ -685,7 +685,7 @@ impl Pass for ReflectionProbePass {
 
         let meshes: Vec<_> =
             world.get_entity_handles::<Mesh>().into_iter().filter(|h| !h.entity.is_blended()).collect();
-        capture.materials.prepare(device, queue, encoder, meshes.iter().map(|h| h.entity));
+        capture.materials.prepare(device, queue, meshes.iter().map(|h| h.entity));
         capture.instances.begin(device, meshes.len());
 
         let face = self.next_face;

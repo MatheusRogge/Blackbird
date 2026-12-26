@@ -15,6 +15,7 @@ debug = ["dep:egui", "dep:ui"]
 [dependencies]
 bytemuck = { version = "1.25.0", features = ["derive"] }
 wgpu = { version = "30.0.1", features = ["wgsl"] }
+block_compression = { version = "0.11", default-features = false, features = ["bc7", "wgpu"] }
 
 log = { workspace = true }
 thiserror = { workspace = true }

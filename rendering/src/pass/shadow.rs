@@ -182,13 +182,12 @@ impl AlbedoUpload {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
         cache: &mut AlbedoCache,
         meshes: impl Iterator<Item = &'m Mesh>,
         kind: impl Fn(&Mesh) -> TextureKind,
     ) {
-        let mut upload = |asset: &TextureAsset, kind| {
-            let (texture, view) = self.mips.upload(device, queue, encoder, asset, kind);
+        let upload = |asset: &TextureAsset, kind| {
+            let (texture, view) = self.mips.upload(device, queue, asset, kind);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("shadow_albedo_texture"),
                 layout: &self.layout,
@@ -1361,7 +1360,7 @@ impl Pass for ShadowPass {
             ));
 
             self.albedo = Some(AlbedoUpload {
-                mips: MipGenerator::new(device),
+                mips: MipGenerator::new(device, queue),
                 layout: masked_texture_layout,
                 sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("shadow_albedo_sampler"),
@@ -1605,11 +1604,11 @@ impl Pass for ShadowPass {
         }
         if let Some(albedo) = &self.albedo {
             let masked = meshes.iter().map(|h| h.entity).filter(|m| m.is_masked());
-            albedo.sync(device, queue, encoder, &mut self.masked_textures, masked, |mesh| TextureKind::Linear {
+            albedo.sync(device, queue, &mut self.masked_textures, masked, |mesh| TextureKind::Linear {
                 alpha_cutoff: albedo_alpha_cutoff(mesh),
             });
             let blended = glass.iter().map(|h| h.entity);
-            albedo.sync(device, queue, encoder, &mut self.glass_textures, blended, |_| TextureKind::Color {
+            albedo.sync(device, queue, &mut self.glass_textures, blended, |_| TextureKind::Color {
                 alpha_cutoff: None,
             });
         }

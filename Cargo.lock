@@ -270,6 +270,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "block_compression"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5ca8c67a97492f3c8263ce18d307053f8aa657e8ecbf191484676bb25ae5f4a"
+dependencies = [
+ "bytemuck",
+ "wgpu",
+]
+
+[[package]]
 name = "build_tool"
 version = "0.1.0"
 dependencies = [
@@ -2361,6 +2371,7 @@ name = "rendering"
 version = "1.0.0"
 dependencies = [
  "assets",
+ "block_compression",
  "bytemuck",
  "egui",
  "engine_core",

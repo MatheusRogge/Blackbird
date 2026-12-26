@@ -1,8 +1,20 @@
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+use block_compression::{BC7Settings, CompressionVariant, GpuBlockCompressor};
 use wgpu::util::DeviceExt;
 
 use crate::texture::TextureAsset;
 
 const SHADER: &str = include_str!("mipmap.wgsl");
+/// Bytes of scratch textures and block buffers submitted since the GPU last finished; past this an
+/// upload waits for it, so loading a scene doesn't hold every texture's scratch chain at once.
+const PENDING_UPLOAD_BYTES: u64 = 256 << 20;
+/// Texels block-compressed per submission: Windows resets the device when one runs past its ~2 s
+/// timeout, which BC7 over a large texture can on older GPUs.
+const SUBMIT_TEXELS: u32 = 1 << 22;
 
 /// What a texture holds, which picks its format and how its mips are filtered.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,7 +56,9 @@ struct Pipelines {
 }
 
 /// Uploads `TextureAsset`s with a full mip chain built on the GPU: each level is a 2×2 box filter of
-/// the one above, recorded into the caller's encoder.
+/// the one above. Where the device supports BC compression, the chain is then BC7-encoded on the
+/// GPU (a quarter of RGBA8's memory), down to the last level whose sides are multiples of 4;
+/// textures whose size isn't stay RGBA8.
 pub struct MipGenerator {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -52,10 +66,12 @@ pub struct MipGenerator {
     unit_scale: wgpu::Buffer,
     srgb: Pipelines,
     linear: Pipelines,
+    compressor: Option<Mutex<GpuBlockCompressor>>,
+    pending_bytes: AtomicU64,
 }
 
 impl MipGenerator {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mipmap"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -136,50 +152,65 @@ impl MipGenerator {
             srgb: pipelines(wgpu::TextureFormat::Rgba8UnormSrgb),
             linear: pipelines(wgpu::TextureFormat::Rgba8Unorm),
             layout,
+            compressor: device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                .then(|| Mutex::new(GpuBlockCompressor::new(device.clone(), queue.clone()))),
+            pending_bytes: AtomicU64::new(0),
         }
     }
 
-    /// Creates the texture, writes `asset` into level 0 and records the rest of the chain into
-    /// `encoder`, which must be submitted before the texture is sampled.
-    pub fn upload(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        asset: &TextureAsset,
-        kind: TextureKind,
-    ) -> (wgpu::Texture, wgpu::TextureView) {
-        self.upload_from(device, queue, encoder, asset, kind, 0)
+    /// Creates the texture with `asset` and its mip chain, submitted before this returns.
+    pub fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, asset: &TextureAsset, kind: TextureKind) -> (wgpu::Texture, wgpu::TextureView) {
+        self.upload_from(device, queue, asset, kind, 0)
     }
 
     /// `upload`, keeping only the levels from `base` down (clamped to the last): the texture is
     /// `asset`'s size halved `base` times. The full chain is still built, in a scratch texture
-    /// freed once `encoder` runs, so each level matches `upload`'s.
+    /// freed once the GPU is done with it, so each level matches `upload`'s.
     pub fn upload_from(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
         asset: &TextureAsset,
         kind: TextureKind,
         base: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let levels = mip_level_count(asset.width, asset.height);
         let base = base.min(levels - 1);
-        let full = self.build_chain(device, queue, encoder, asset, kind, levels);
-        if base == 0 {
-            let view = full.create_view(&wgpu::TextureViewDescriptor::default());
-            return (full, view);
-        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("texture_upload") });
+        let full = self.build_chain(device, queue, &mut encoder, asset, kind, levels);
         let size = |level: u32| wgpu::Extent3d {
             width: (asset.width >> level).max(1),
             height: (asset.height >> level).max(1),
             depth_or_array_layers: 1,
         };
-        let texture = create_texture(device, size(base), kind.format(), levels - base);
-        for level in base..levels {
-            let at = |texture, mip_level| wgpu::TexelCopyTextureInfo { texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
-            encoder.copy_texture_to_texture(at(&full, level), at(&texture, level - base), size(level));
+        let block_levels = (base..levels).take_while(|&level| size(level).width % 4 == 0 && size(level).height % 4 == 0).count() as u32;
+        let compressor = self.compressor.as_ref().filter(|_| block_levels > 0);
+
+        let texture = if let Some(compressor) = compressor {
+            let alpha = kind != TextureKind::Normal && asset.data.iter().skip(3).step_by(4).any(|&a| a < 255);
+            let settings = if alpha { BC7Settings::alpha_ultrafast() } else { BC7Settings::opaque_ultra_fast() };
+            let format = if kind.format().is_srgb() { wgpu::TextureFormat::Bc7RgbaUnormSrgb } else { wgpu::TextureFormat::Bc7RgbaUnorm };
+            let mut compressor = compressor.lock().expect("block compressor poisoned");
+            compress(device, queue, &mut encoder, &mut compressor, CompressionVariant::BC7(settings), &full, format, size, base, block_levels)
+        } else if base == 0 {
+            full.clone()
+        } else {
+            let texture = create_texture(device, size(base), kind.format(), levels - base);
+            for level in base..levels {
+                let at = |texture, mip_level| wgpu::TexelCopyTextureInfo { texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
+                encoder.copy_texture_to_texture(at(&full, level), at(&texture, level - base), size(level));
+            }
+            texture
+        };
+        queue.submit([encoder.finish()]);
+
+        // The scratch chain (twice over with alpha coverage) and the block buffer.
+        let scratch = asset.data.len() as u64 * 8 / 3;
+        if self.pending_bytes.fetch_add(scratch, Ordering::Relaxed) + scratch > PENDING_UPLOAD_BYTES {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            self.pending_bytes.store(0, Ordering::Relaxed);
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
@@ -278,6 +309,91 @@ fn scale_buffer(device: &wgpu::Device, scale: f32) -> wgpu::Buffer {
     })
 }
 
+/// Encodes `levels` levels of `chain` from `base` with `variant` into a new `format` texture:
+/// submits `encoder` so far, then the encoding in submissions of about `SUBMIT_TEXELS`, and leaves
+/// the copies into the texture in `encoder`. Each level's block rows are padded to the buffer copy
+/// alignment; levels too narrow to fill one unpadded are encoded a block row at a time.
+#[allow(clippy::too_many_arguments)]
+fn compress(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    compressor: &mut GpuBlockCompressor,
+    variant: CompressionVariant,
+    chain: &wgpu::Texture,
+    format: wgpu::TextureFormat,
+    size: impl Fn(u32) -> wgpu::Extent3d,
+    base: u32,
+    levels: u32,
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: size(base),
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // (level, byte offset, padded bytes per block row)
+    let mut regions = Vec::new();
+    let mut offset = 0u32;
+    for level in base..base + levels {
+        let extent = size(level);
+        let row = (variant.blocks_byte_size(extent.width, 4) as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        regions.push((level, offset, row));
+        offset += row * extent.height / 4;
+    }
+    let blocks = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("texture_blocks"),
+        size: offset.into(),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let chain_encoder = std::mem::replace(encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("texture_upload") }));
+    queue.submit([chain_encoder.finish()]);
+    let submit = |compressor: &mut GpuBlockCompressor| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("texture_compress") });
+        compressor.compress(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("texture_compress"), timestamp_writes: None }));
+        queue.submit([encoder.finish()]);
+    };
+    let mut pending = 0;
+    for &(level, offset, row) in &regions {
+        let extent = size(level);
+        let view = chain.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let strip = if row as usize == variant.blocks_byte_size(extent.width, 4) { (SUBMIT_TEXELS / extent.width).max(4) / 4 * 4 } else { 4 };
+        for y in (0..extent.height).step_by(strip as usize) {
+            let rows = strip.min(extent.height - y);
+            compressor.add_compression_task(variant, &view, extent.width, rows, &blocks, Some(y), Some(offset + y / 4 * row));
+            pending += extent.width * rows;
+            if pending >= SUBMIT_TEXELS {
+                submit(compressor);
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        submit(compressor);
+    }
+    for (level, offset, row) in regions {
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &blocks,
+                layout: wgpu::TexelCopyBufferLayout { offset: offset.into(), bytes_per_row: Some(row), rows_per_image: None },
+            },
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level - base, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            size(level),
+        );
+    }
+    texture
+}
+
 fn create_texture(device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat, levels: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -290,7 +406,8 @@ fn create_texture(device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::Tex
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
+        // The block compressor reads sRGB chains through a linear view, as raw bytes.
+        view_formats: if format.is_srgb() { &[wgpu::TextureFormat::Rgba8Unorm] } else { &[] },
     })
 }
 

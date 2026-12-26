@@ -62,14 +62,12 @@ fn material_sampler(device: &wgpu::Device, label: &str) -> wgpu::Sampler {
 }
 
 /// The white and flat-normal fallbacks for missing textures.
-fn fallbacks(device: &wgpu::Device, queue: &wgpu::Queue, mips: &MipGenerator, label: &str) -> [(wgpu::Texture, wgpu::TextureView); 2] {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+fn fallbacks(device: &wgpu::Device, queue: &wgpu::Queue, mips: &MipGenerator) -> [(wgpu::Texture, wgpu::TextureView); 2] {
     let white = TextureAsset::new(1, 1, vec![255, 255, 255, 255]);
-    let white = mips.upload(device, queue, &mut encoder, &white, TextureKind::Color { alpha_cutoff: None });
+    let white = mips.upload(device, queue, &white, TextureKind::Color { alpha_cutoff: None });
     // [128, 128, 255] decodes to (0, 0, 1) in tangent space — a flat normal map
     let flat = TextureAsset::new(1, 1, vec![128, 128, 255, 255]);
-    let flat = mips.upload(device, queue, &mut encoder, &flat, TextureKind::Normal);
-    queue.submit([encoder.finish()]);
+    let flat = mips.upload(device, queue, &flat, TextureKind::Normal);
     [white, flat]
 }
 
@@ -125,8 +123,8 @@ impl MaterialTextures {
         });
 
         let sampler = material_sampler(device, label);
-        let mips = MipGenerator::new(device);
-        let [fallback_white, fallback_normal] = fallbacks(device, queue, &mips, label);
+        let mips = MipGenerator::new(device, queue);
+        let [fallback_white, fallback_normal] = fallbacks(device, queue, &mips);
 
         let fallback_bind_group = Self::create_bind_group(
             device,
@@ -174,15 +172,13 @@ impl MaterialTextures {
         })
     }
 
-    /// Uploads the textures of `meshes` that aren't on the GPU yet (their mip chains are recorded
-    /// into `encoder`) and builds their bind groups, then drops textures and bind groups none of
+    /// Uploads the textures of `meshes` that aren't on the GPU yet and builds their bind groups, then drops textures and bind groups none of
     /// them use. Call before opening the render pass. A texture keeps the kind it was first
     /// uploaded with, so an albedo shared by an alpha-tested and an opaque mesh keeps one cutoff.
     pub fn prepare<'m>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
         meshes: impl IntoIterator<Item = &'m Mesh>,
     ) {
         let mut live: HashSet<u64> = HashSet::from([0]);
@@ -199,7 +195,7 @@ impl MaterialTextures {
                     let base = tex.width.max(tex.height).div_ceil(self.max_size).next_power_of_two().ilog2();
                     self.textures
                         .entry(tex.id())
-                        .or_insert_with(|| self.mips.upload_from(device, queue, encoder, tex, kind, base));
+                        .or_insert_with(|| self.mips.upload_from(device, queue, tex, kind, base));
                 }
             }
 
@@ -288,7 +284,7 @@ struct Resident {
     slot: u32,
     /// The source's mip the texture starts at.
     base: u32,
-    /// Source texel bytes; the GPU holds about `4/3 · bytes / 4^base`.
+    /// Source texel bytes; the GPU holds about `4/3 · bytes / 4^base`, a quarter of that as BC7.
     bytes: usize,
     kind: TextureKind,
     _texture: wgpu::Texture,
@@ -340,7 +336,7 @@ impl BindlessTextures {
                 },
             ],
         });
-        let mips = MipGenerator::new(device);
+        let mips = MipGenerator::new(device, queue);
         Self {
             layout,
             sampler: material_sampler(device, label),
@@ -348,7 +344,7 @@ impl BindlessTextures {
             wanted: HashMap::new(),
             free: Vec::new(),
             next: FLAT_NORMAL_SLOT + 1,
-            fallbacks: fallbacks(device, queue, &mips, label),
+            fallbacks: fallbacks(device, queue, &mips),
             bind_group: None,
             warned_full: false,
             mips,
@@ -359,8 +355,7 @@ impl BindlessTextures {
         &self.layout
     }
 
-    /// Uploads the textures of `meshes` that aren't on the GPU yet (mip chains recorded into
-    /// `encoder`), drops the ones none of them use, re-uploads ones at a new base mip (finer at
+    /// Uploads the textures of `meshes` that aren't on the GPU yet, drops the ones none of them use, re-uploads ones at a new base mip (finer at
     /// once, coarser only two levels past what they hold, so a camera hovering at a threshold
     /// doesn't churn; up to `REBASE_BYTES_PER_FRAME`, finer first), and rebuilds the bind group if
     /// any of that happened. Each mesh comes with its `GeometryArena::uv_per_pixel`. Call before
@@ -369,7 +364,6 @@ impl BindlessTextures {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
         meshes: impl IntoIterator<Item = (&'m Mesh, f32)>,
     ) {
         let wanted = &mut self.wanted;
@@ -418,7 +412,7 @@ impl BindlessTextures {
                 }
                 continue;
             };
-            let (texture, view) = self.mips.upload_from(device, queue, encoder, tex, kind, base);
+            let (texture, view) = self.mips.upload_from(device, queue, tex, kind, base);
             self.textures.insert(id, Resident { slot, base, bytes: tex.data.len(), kind, _texture: texture, view });
             changed = true;
         }
@@ -432,7 +426,7 @@ impl BindlessTextures {
             }
             budget = budget.saturating_sub(tex.data.len());
             let resident = self.textures.get_mut(&id).expect("rebases are resident");
-            let (texture, view) = self.mips.upload_from(device, queue, encoder, tex, resident.kind, base);
+            let (texture, view) = self.mips.upload_from(device, queue, tex, resident.kind, base);
             (resident.base, resident._texture, resident.view) = (base, texture, view);
             changed = true;
         }
