@@ -15,7 +15,7 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// xyz: the tangent; w: the bitangent's sign, times 1 + the vertex's height (m) above its
     /// plant's foot in plant chunks (`MaterialFactors::wind`), which the wind bends by. Other
-    /// meshes keep ±1.
+    /// meshes keep ±1. With `MaterialFactors::vertex_emission`, xyz is the emitted radiance instead.
     pub tangent: [f32; 4],
 }
 
@@ -84,6 +84,9 @@ pub struct MaterialFactors {
     /// bends downwind, growing with the square of that height, which `Vertex::tangent`'s w holds
     /// (vegetation); 0 = still.
     pub wind: f32,
+    /// Vertex tangents hold the radiance (nits, linear RGB) each vertex emits, instead of `emissive`
+    /// and its texture; such a mesh can't have a normal map (HLODs).
+    pub vertex_emission: bool,
 }
 
 /// Strands running `direction` radians from the tangent toward the bitangent (π/2: along the
@@ -142,6 +145,7 @@ impl Default for MaterialFactors {
             subsurface_thickness: 0.0,
             hair: None,
             wind: 0.0,
+            vertex_emission: false,
         }
     }
 }

@@ -781,6 +781,11 @@ impl GltfScene {
         self.view_height = pixels;
     }
 
+    /// Whether the HLODs, if any, are built (`set_cell`'s first call starts them).
+    pub fn hlods_ready(&self) -> bool {
+        self.hlod_build.is_none()
+    }
+
     /// Starts the `gltf_hlod` thread once, if `with_hlods`. Animated nodes stay out of HLODs.
     fn start_hlods(&mut self) {
         if !self.use_hlods || self.hlod_build.is_some() || !self.hlods.is_empty() {

@@ -44,6 +44,7 @@
 //!   --turn D             ... and turn it left by D degrees per frame
 //!   --move-frames N      default 0
 //!   --no-animation       keep scene animations (e.g. flickering lamps) at their first frame
+//!   --hlods              draw far cells as the player does, by their HLODs (`GltfScene::with_hlods`)
 //!   --hold N             ... then keep it still for the last N frames (default 0)
 //!   --sequence           also write each frame from the start of the move, as <out>_<frame>.png
 //! ```
@@ -101,6 +102,7 @@ struct Options {
     hold: u32,
     sequence: bool,
     animate: bool,
+    hlods: bool,
     hour: Option<f32>,
     weather: Option<WeatherKind>,
 }
@@ -143,6 +145,7 @@ fn parse_args() -> Result<Options> {
         hold: 0,
         sequence: false,
         animate: true,
+        hlods: false,
         hour: None,
         weather: None,
     };
@@ -191,6 +194,7 @@ fn parse_args() -> Result<Options> {
             "--hold" => options.hold = value()?.parse()?,
             "--sequence" => options.sequence = true,
             "--no-animation" => options.animate = false,
+            "--hlods" => options.hlods = true,
             "--point" => {
                 let v = value()?;
                 let parts: Vec<&str> = v.split(',').collect();
@@ -281,8 +285,16 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
         world.add_entity(PointLight { position, color: Vec3::one(), intensity, radius: 10.0, source_radius });
     }
     let mut scene = GltfScene::new(Arc::clone(&asset));
+    if options.hlods {
+        scene = scene.with_hlods();
+    }
     scene.bind_lights(lights);
-    while scene.load_batch(world, 1000) {}
+    if options.hlods {
+        // Only the cameras: `stream` loads the rest around the active one.
+        scene.load_batch(world, 0);
+    } else {
+        while scene.load_batch(world, 1000) {}
+    }
 
     let mut player_start = None;
     let objects = objects::read_objects(&asset.document)?;
@@ -405,6 +417,14 @@ fn clear_scene(world: &mut World) {
     remove::<Terrain>(world);
 }
 
+/// Swaps `scene`'s far cells for their HLODs and back, as the player does every tick.
+fn stream(scene: &mut GltfScene, world: &mut World, view_height: u32) {
+    let Some((eye, forward)) = engine::rendering::camera::active(world).map(|c| (c.eye, c.target - c.eye)) else { return };
+    scene.set_view_height(view_height);
+    scene.set_cell(eye, forward, CAPTURE_FRAME_TIME);
+    scene.load_batch(world, 1000);
+}
+
 fn move_camera(world: &mut World, step: DVec3, turn: f32) {
     let Some(camera) = engine::rendering::camera::active_key(world).and_then(|key| world.get_entity_mut::<Camera>(key)) else {
         return;
@@ -445,6 +465,18 @@ fn main() -> Result<()> {
             }
         }
     }
+    if options.hlods {
+        // Until the HLODs are built and nothing has loaded for half a second.
+        let (mut meshes, mut still) = (0, 0);
+        while still < 50 {
+            stream(&mut scenes[0], &mut world, height);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let now = world.get_entity_handles::<Mesh>().len();
+            still = if now == meshes && scenes[0].hlods_ready() { still + 1 } else { 0 };
+            meshes = now;
+        }
+        log::info!("{meshes} meshes streamed in");
+    }
     profiling::take_scopes();
     let mut recent_stats = VecDeque::with_capacity(options.stats_frames);
     for frame in 0..options.frames {
@@ -460,6 +492,9 @@ fn main() -> Result<()> {
             for scene in &mut scenes {
                 scene.animate(&mut world, CAPTURE_FRAME_TIME);
             }
+        }
+        if options.hlods {
+            stream(&mut scenes[0], &mut world, height);
         }
         renderer.record_game_scopes(profiling::take_scopes());
         let recorded = frame + options.move_frames + options.hold >= options.frames;

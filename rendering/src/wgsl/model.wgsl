@@ -27,7 +27,8 @@ struct Model {
     sheen: vec4<f32>,
     // rgb: subsurface scatter color, w: subsurface radius (m, 0 = none).
     subsurface: vec4<f32>,
-    // x: 1 for hair, y: strand direction (radians from the tangent toward the bitangent), z: highlight shift (radians).
+    // x: 1 for hair, y: strand direction (radians from the tangent toward the bitangent), z: highlight shift (radians),
+    // w: 1 if vertex tangents hold emitted radiance (rendering::mesh::MaterialFactors::vertex_emission).
     hair: vec4<f32>,
 };
 

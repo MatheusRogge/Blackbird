@@ -899,7 +899,11 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
             v1: position(i1),
             roughness_coverage: pack_unorm4x8([roughness, coverage, double_sided, transmitted * transmission_color]),
             v2: position(i2),
-            emissive,
+            emissive: if factors.vertex_emission {
+                pack_emissive(std::array::from_fn(|c| (verts[i0].tangent[c] + verts[i1].tangent[c] + verts[i2].tangent[c]) / 3.0), false)
+            } else {
+                emissive
+            },
         });
         corners.push([i0, i1, i2].map(|i| i as u32));
     }

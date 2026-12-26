@@ -66,7 +66,8 @@ pub struct GpuModel {
     pub sheen: [f32; 4],
     /// rgb: subsurface scatter color, w: subsurface radius (m, 0 = none).
     pub subsurface: [f32; 4],
-    /// x: 1 for hair, y: strand direction, z: highlight shift (`MaterialFactors::hair`), w: unused.
+    /// x: 1 for hair, y: strand direction, z: highlight shift (`MaterialFactors::hair`), w: 1 for
+    /// `MaterialFactors::vertex_emission`.
     pub hair: [f32; 4],
 }
 
@@ -709,7 +710,10 @@ fn gpu_model(mesh: &Mesh, origin: RenderOrigin) -> GpuModel {
         layers: [m.clearcoat, m.clearcoat_roughness, m.anisotropy, m.anisotropy_rotation],
         sheen: [m.sheen_color[0], m.sheen_color[1], m.sheen_color[2], m.sheen_roughness],
         subsurface: [m.subsurface_color[0], m.subsurface_color[1], m.subsurface_color[2], m.subsurface_radius],
-        hair: m.hair.map_or([0.0; 4], |h| [1.0, h.direction, h.shift, 0.0]),
+        hair: {
+            let [x, y, z] = m.hair.map_or([0.0; 3], |h| [1.0, h.direction, h.shift]);
+            [x, y, z, if m.vertex_emission { 1.0 } else { 0.0 }]
+        },
     }
 }
 

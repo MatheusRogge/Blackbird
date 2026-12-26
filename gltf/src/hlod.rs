@@ -1,15 +1,16 @@
 //! Hierarchical LODs of a scene's static meshes: each streaming cell's opaque meshes merged and
 //! simplified (level 0), then 4 × 4 of those (level 1), then 4 × 4 of those (level 2). Colour is
-//! per vertex, each material's mean albedo.
+//! per vertex, each material's mean albedo. What emits light keeps its triangles, as lit windows and
+//! lamps are the first things simplifying welds away.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use meshopt::VertexDataAdapter;
+use meshopt::{SimplifyOptions, VertexDataAdapter};
 use rendering::{
     mesh::{DMat4, MaterialFactors, Mesh, Vertex},
     origin::{CELL_SIZE, cell_of},
 };
-use ultraviolet::DVec3;
+use ultraviolet::{DVec3, Vec3};
 
 use crate::lod::build_lods;
 
@@ -48,7 +49,11 @@ impl Hlod {
     }
 }
 
-/// A merged triangle soup in the space of `corner`.
+/// Metres emitting triangles may stray, at every level: enough to spare the segments of a bulb.
+const GLOW_ERROR: f32 = 0.01;
+
+/// A merged triangle soup in the space of `corner`, its vertices' tangents holding the radiance
+/// they emit (`MaterialFactors::vertex_emission`).
 #[derive(Default)]
 struct Soup {
     vertices: Vec<Vertex>,
@@ -69,38 +74,70 @@ impl Soup {
         if self.indices.is_empty() {
             return None;
         }
-        if self.indices.len() / 3 >= MIN_TRIANGLES {
-            let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&self.vertices), size_of::<Vertex>(), std::mem::offset_of!(Vertex, position))
-                .expect("Vertex holds its position");
-            let scale = meshopt::simplify_scale(&adapter);
+        let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&self.vertices), size_of::<Vertex>(), std::mem::offset_of!(Vertex, position))
+            .expect("Vertex holds its position");
+        let scale = meshopt::simplify_scale(&adapter);
+        let emits = |t: &&[u32; 3]| t.iter().any(|&i| self.vertices[i as usize].tangent[..3].iter().any(|&c| c > 0.0));
+        let (glow, dark): (Vec<&[u32; 3]>, Vec<&[u32; 3]>) = self.indices.as_chunks::<3>().0.iter().partition(emits);
+        let (mut glow, mut dark) = (glow.into_iter().flatten().copied().collect::<Vec<u32>>(), dark.into_iter().flatten().copied().collect::<Vec<u32>>());
+        let child_error = self.error;
+        if dark.len() / 3 >= MIN_TRIANGLES {
             let budget = (SWITCH[level] / SWITCH_PER_ERROR - self.error).max(0.0) as f32 / scale;
             let mut error = 0.0;
-            let simplified = meshopt::simplify_sloppy(&self.indices, &adapter, MIN_TRIANGLES * 3, budget, Some(&mut error));
+            let simplified = meshopt::simplify_sloppy(&dark, &adapter, MIN_TRIANGLES * 3, budget, Some(&mut error));
             if !simplified.is_empty() {
                 self.error += f64::from(error * scale);
-                self.indices = simplified;
+                dark = simplified;
             }
         }
+        if level == 0 && !glow.is_empty() {
+            glow = meshopt::simplify(&glow, &adapter, 0, GLOW_ERROR / scale, SimplifyOptions::None, None);
+        }
+
         let mut remap = HashMap::new();
         let mut vertices = Vec::new();
-        for i in &mut self.indices {
+        for i in &mut dark {
             *i = *remap.entry(*i).or_insert_with(|| {
                 vertices.push(self.vertices[*i as usize]);
                 vertices.len() as u32 - 1
             });
         }
+        // Each emitting triangle moves forward by as much as the walls may have, so they can't bury it.
+        let forward = (self.error - child_error) as f32;
+        let first_glowing = vertices.len() as u32;
+        for t in glow.as_chunks::<3>().0 {
+            let mut corners = t.map(|i| self.vertices[i as usize]);
+            let [a, b, c] = corners.map(|v| Vec3::from(v.position));
+            let normal = (b - a).cross(c - a);
+            if normal.mag_sq() > 0.0 {
+                for v in &mut corners {
+                    v.position = (Vec3::from(v.position) + normal.normalized() * forward).into();
+                }
+            }
+            vertices.extend(corners);
+        }
+        let glowing = first_glowing..vertices.len() as u32;
+
         let (mut min, mut max) = (DVec3::broadcast(f64::MAX), DVec3::broadcast(f64::MIN));
         for v in &vertices {
             let p = corner + DVec3::from(v.position.map(f64::from));
             (min, max) = (min.min_by_component(p), max.max_by_component(p));
         }
-        let (lods, lod_indices) = build_lods(&vertices, &self.indices);
+        let (mut lods, dark_lods) = build_lods(&vertices, &dark);
+        let mut lod_indices = Vec::new();
+        for lod in &mut lods {
+            let start = lod_indices.len();
+            lod_indices.extend(&dark_lods[lod.start as usize..(lod.start + lod.count) as usize]);
+            lod_indices.extend(glowing.clone());
+            (lod.start, lod.count) = (start as u32, (lod_indices.len() - start) as u32);
+        }
+        dark.extend(glowing);
         let mesh = Mesh {
             vertices: vertices.into(),
-            indices: self.indices.into(),
+            indices: dark.into(),
             lods: lods.into(),
             lod_indices: lod_indices.into(),
-            material: MaterialFactors { base_color: [1.0; 4], metallic: 0.0, roughness: 0.8, ..MaterialFactors::default() },
+            material: MaterialFactors { base_color: [1.0; 4], metallic: 0.0, roughness: 0.8, vertex_emission: true, ..MaterialFactors::default() },
             transform: DMat4::from_translation(corner),
             ..Mesh::default()
         };
@@ -108,22 +145,24 @@ impl Soup {
     }
 }
 
-/// Mean linear albedo of each material's base colour, its factor included, by material index.
-fn material_colors(document: &gltf::Document, images: &[gltf::image::Data]) -> Vec<[f32; 3]> {
+/// Each material's mean linear albedo and emitted radiance, factors included, by material index.
+fn material_colors(document: &gltf::Document, images: &[gltf::image::Data]) -> Vec<([f32; 3], [f32; 3])> {
     let mut image_means: HashMap<usize, [f32; 3]> = HashMap::new();
     document
         .materials()
         .map(|material| {
             let pbr = material.pbr_metallic_roughness();
-            let mean = pbr.base_color_texture().map_or([1.0; 3], |info| {
+            let mut mean = |texture: Option<gltf::texture::Info>| texture.map_or([1.0; 3], |info| {
                 let index = info.texture().source().index();
                 *image_means.entry(index).or_insert_with(|| {
                     let mean = images.get(index).and_then(crate::image_to_texture_asset).map_or([1.0; 4], |t| t.mean(true));
                     [mean[0], mean[1], mean[2]]
                 })
             });
-            let factor = pbr.base_color_factor();
-            [mean[0] * factor[0], mean[1] * factor[1], mean[2] * factor[2]]
+            let (factor, albedo) = (pbr.base_color_factor(), mean(pbr.base_color_texture()));
+            let emitted = material.emissive_factor().map(|c| c * material.emissive_strength().unwrap_or(1.0));
+            let emission = if emitted == [0.0; 3] { emitted } else { mean(material.emissive_texture()) };
+            (std::array::from_fn(|c| albedo[c] * factor[c]), std::array::from_fn(|c| emission[c] * emitted[c]))
         })
         .collect()
 }
@@ -162,14 +201,14 @@ pub(crate) fn build(document: &gltf::Document, buffers: &[gltf::buffer::Data], i
                     triangle.swap(1, 2);
                 }
             }
-            let color = primitive.material().index().and_then(|i| colors.get(i)).copied().unwrap_or([1.0; 3]);
+            let (color, [r, g, b]) = primitive.material().index().and_then(|i| colors.get(i)).copied().unwrap_or(([1.0; 3], [0.0; 3]));
             let to_f32 = |v: DVec3| [v.x as f32, v.y as f32, v.z as f32];
             let vertices = positions.iter().zip(&normals).map(|(p, n)| Vertex {
                 position: to_f32(world.transform_point3(DVec3::from(p.map(f64::from))) - origin),
                 normal: to_f32(world.transform_vec3(DVec3::from(n.map(f64::from))).normalized()),
                 color,
                 uv: [0.0; 2],
-                tangent: [1.0, 0.0, 0.0, 1.0],
+                tangent: [r, g, b, 1.0],
             });
             soup.push(vertices, indices);
             used = true;
@@ -214,6 +253,61 @@ pub(crate) fn build(document: &gltf::Document, buffers: &[gltf::buffer::Data], i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 100 m wall of 0.5 m quads facing +Z, with a 1 × 2 m lit pane 5 cm before it every 10 m,
+    /// and a lamp of 10 cm floating 3 m off.
+    fn lit_wall() -> Soup {
+        let mut soup = Soup::default();
+        let mut quad = |x: f32, y: f32, z: f32, w: f32, h: f32, emission: f32| {
+            let vertex = |x: f32, y: f32| Vertex {
+                position: [x, y, z],
+                normal: [0.0, 0.0, 1.0],
+                color: [0.5; 3],
+                uv: [0.0; 2],
+                tangent: [emission, emission * 0.5, 0.0, 1.0],
+            };
+            soup.push([vertex(x, y), vertex(x + w, y), vertex(x + w, y + h), vertex(x, y + h)], [0, 1, 2, 0, 2, 3]);
+        };
+        for i in 0..200 {
+            for j in 0..20 {
+                quad(i as f32 * 0.5, j as f32 * 0.5, 0.0, 0.5, 0.5, 0.0);
+            }
+        }
+        for i in 0..10 {
+            quad(i as f32 * 10.0 + 4.0, 4.0, 0.05, 1.0, 2.0, 14.0);
+        }
+        quad(52.0, 8.0, 3.0, 0.1, 0.1, 2500.0);
+        soup
+    }
+
+    fn light(vertices: &[Vertex], indices: &[u32]) -> f32 {
+        let area = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).mag() * 0.5;
+        indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| area(t.map(|i| vertices[i as usize].position.into())) * t.iter().map(|&i| vertices[i as usize].tangent[0]).sum::<f32>() / 3.0)
+            .sum()
+    }
+
+    #[test]
+    fn simplified_meshes_give_off_the_light_of_what_they_stand_in_for() {
+        let soup = lit_wall();
+        let before = light(&soup.vertices, &soup.indices);
+        for level in 0..CELLS.len() {
+            let hlod = lit_wall().finish(level, DVec3::zero()).unwrap();
+            let mesh = &hlod.mesh;
+            assert!(mesh.indices.len() < soup.indices.len(), "level {level}: {}", mesh.indices.len());
+            let after = light(&mesh.vertices, &mesh.indices);
+            assert!((after / before - 1.0).abs() < 0.01, "level {level}: {before} -> {after}");
+            let lit = mesh.vertices.iter().filter(|v| v.tangent[0] == 14.0);
+            assert!(lit.clone().count() > 0 && lit.clone().all(|v| v.position[2] >= hlod.error as f32), "level {level}: a wall may bury a window");
+            for lod in mesh.lods.iter() {
+                let lod = light(&mesh.vertices, &mesh.lod_indices[lod.start as usize..(lod.start + lod.count) as usize]);
+                assert!((lod / before - 1.0).abs() < 0.01, "level {level}: {lod}");
+            }
+        }
+    }
 
     #[test]
     fn far_hlods_draw_and_hold_near_their_line() {

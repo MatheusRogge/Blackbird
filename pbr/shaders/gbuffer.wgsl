@@ -112,7 +112,11 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.world_normal = normalize((m.normal * vec4<f32>(in.normal, 0.0)).xyz);
     out.color = in.color;
     out.uv = in.uv;
-    out.world_tangent = vec4<f32>(normalize((m.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz), tangent_sign(in.tangent.w));
+    if m.hair.w > 0.0 {
+        out.world_tangent = vec4f(in.tangent.xyz, 1.0);
+    } else {
+        out.world_tangent = vec4<f32>(normalize((m.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz), tangent_sign(in.tangent.w));
+    }
     out.material = m.material;
     out.base_color = m.base_color;
     out.emissive = m.emissive;
@@ -317,12 +321,17 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     let albedo = textureSampleBias(textures[slots[0]], tex_sampler, in.uv, bias) * in.base_color * vec4<f32>(in.color, 1.0);
     let normal_sample = textureSampleBias(textures[slots[1]], tex_sampler, in.uv, bias).rgb;
     let metallic_roughness = textureSampleBias(textures[slots[2]], tex_sampler, in.uv, bias);
-    let emissive = textureSampleBias(textures[slots[3]], tex_sampler, in.uv, bias).rgb * in.emissive.rgb;
+    var emissive = textureSampleBias(textures[slots[3]], tex_sampler, in.uv, bias).rgb * in.emissive.rgb;
+    var surface = in;
+    if in.hair.w > 0.0 {
+        emissive = in.world_tangent.xyz;
+        surface.world_tangent = vec4f(1.0, 0.0, 0.0, 1.0);
+    }
     let diffuse_transmission = in.diffuse_transmission * vec4f(
         textureSampleBias(textures[slots[5]], tex_sampler, in.uv, bias).rgb,
         textureSampleBias(textures[slots[4]], tex_sampler, in.uv, bias).a,
     );
-    return write_gbuffer(in, front_facing, albedo, normal_sample, metallic_roughness, emissive, diffuse_transmission);
+    return write_gbuffer(surface, front_facing, albedo, normal_sample, metallic_roughness, emissive, diffuse_transmission);
 }
 
 // Terrain tiles (`Mesh::terrain`), a pipeline of their own so `fs_main` doesn't carry the blend.
