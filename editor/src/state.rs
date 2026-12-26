@@ -809,6 +809,21 @@ impl EditorState {
         self.camera_preview_node.or_else(|| self.preview_active_camera.then(|| crate::animation::active_camera(self)).flatten())
     }
 
+    /// The physical settings the viewport is exposed with, as posed at the playhead: those of the
+    /// camera it looks through, or in the free view of the active camera. `None` uses the
+    /// project's exposure.
+    pub fn view_physical(&self) -> Option<PhysicalCamera> {
+        let node = self.viewed_camera().or_else(|| crate::animation::active_camera(self))?;
+        let mut physical = match self.node_edits.get(&node) {
+            Some(edit) => edit.camera.as_ref()?.physical?,
+            None => PhysicalCamera::read(&self.document.as_ref()?.nodes().nth(node)?.camera()?)?,
+        };
+        if let Some((_, _, Some(compensation))) = crate::animation::posed_camera(self, node) {
+            physical.exposure_compensation = compensation;
+        }
+        Some(physical)
+    }
+
     /// The open scene as a project-relative path, if it lives inside the project.
     pub fn scene_in_project(&self) -> Option<String> {
         Project::relative_path(self.project_dir.as_ref()?, self.file_path.as_ref()?)
@@ -948,6 +963,38 @@ mod tests {
         assert_eq!(active_camera(&state), Some(1));
         state.deleted_nodes.insert(1);
         assert_eq!(active_camera(&state), Some(0), "a deleted camera falls back to the main one");
+    }
+
+    #[test]
+    fn the_free_view_is_exposed_like_the_active_camera() {
+        use crate::animation::{EditorClip, EditorTarget};
+        use engine::gltf::animation::Target;
+        let json = r#"{ "asset": { "version": "2.0" }, "cameras": [
+                { "type": "perspective", "perspective": { "yfov": 1, "znear": 0.1 },
+                  "extras": { "blackbird_physical": { "aperture": 4, "shutter_speed": 0.02, "iso": 100, "auto_exposure": true, "exposure_compensation": 0.5 } } },
+                { "type": "perspective", "perspective": { "yfov": 1, "znear": 0.1 } }],
+            "scenes": [{ "nodes": [0, 1] }], "nodes": [{ "camera": 0 }, { "camera": 1 }] }"#;
+        let shared = EditorState::new();
+        let mut state = shared.lock().unwrap();
+        state.document = Some(gltf_api::Gltf::from_slice(json.as_bytes()).unwrap().document);
+        assert_eq!(state.view_physical(), None, "no active camera: the project's");
+        state.main_camera = Some(0);
+        let physical = state.view_physical().unwrap();
+        assert!(physical.auto_exposure && physical.exposure_compensation == 0.5);
+        assert!(state.node_edits.is_empty(), "looking isn't an edit");
+        state.ensure_node_edit(0);
+        state.node_edits.get_mut(&0).unwrap().camera.as_mut().unwrap().physical.as_mut().unwrap().exposure_compensation = 1.0;
+        assert_eq!(state.view_physical().unwrap().exposure_compensation, 1.0, "follows inspector edits");
+
+        let mut clip = EditorClip::new("Exposure".into());
+        clip.set_key(EditorTarget::Scene(Target::ExposureCompensation(0)), 0.0, [2.0, 0.0, 0.0, 0.0]);
+        state.clips.push(clip);
+        state.timeline.clip = Some(0);
+        state.timeline.preview = true;
+        assert_eq!(state.view_physical().unwrap().exposure_compensation, 2.0, "keyed compensation while previewing");
+
+        state.camera_preview_node = Some(1);
+        assert_eq!(state.view_physical(), None, "looking through a camera without physical settings");
     }
 
     #[test]

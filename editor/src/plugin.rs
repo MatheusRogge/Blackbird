@@ -1027,21 +1027,22 @@ impl EditorPlugin {
         }
         let preview = viewed.and_then(|idx| {
             let mut camera = s.node_edits.get(&idx)?.camera.clone()?;
-            let (world, fov, compensation) = crate::animation::posed_camera(&s, idx).unwrap_or((s.node_world(idx), None, None));
+            let (world, fov, _) = crate::animation::posed_camera(&s, idx).unwrap_or((s.node_world(idx), None, None));
             if let Some(fov) = fov {
                 camera.fov_y_deg = fov.to_degrees();
             }
-            if let (Some(compensation), Some(physical)) = (compensation, &mut camera.physical) {
-                physical.exposure_compensation = compensation;
-            }
             Some((world, camera))
         });
-        let project_exposure = s.camera_settings.exposure();
-        let auto_exposure = s.camera_settings.auto_exposure;
+        let (exposure, auto_exposure) = match s.view_physical() {
+            Some(physical) => (physical.camera_exposure(), physical.auto_exposure),
+            None => (s.camera_settings.exposure(), s.camera_settings.auto_exposure),
+        };
         drop(s);
 
         let mut world = engine.world();
         let Some(cam) = world.get_entity_mut::<Camera>(cam_key) else { return };
+        cam.exposure = exposure;
+        cam.auto_exposure = auto_exposure;
         match preview {
             Some((node_world, edit)) => {
                 cam.eye = dvec3(node_world.extract_translation());
@@ -1051,8 +1052,6 @@ impl EditorPlugin {
                 cam.near = edit.near;
                 cam.far = edit.far.unwrap_or(INFINITE_FAR);
                 cam.aspect = edit.aspect;
-                cam.exposure = edit.physical.map_or(project_exposure, |p| p.camera_exposure());
-                cam.auto_exposure = edit.physical.map_or(auto_exposure, |p| p.auto_exposure);
                 cam.depth_of_field = edit.physical.and_then(|p| p.depth_of_field());
                 cam.shutter_speed = edit.physical.map(|p| p.shutter_speed);
             }

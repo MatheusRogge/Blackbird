@@ -111,6 +111,9 @@ pub fn draw(root: &mut Ui, state: &mut EditorState, world: &World, debug_flags: 
             ui.menu_button("View", |ui| draw_view_menu(ui, state, debug_flags));
             ui.menu_button("Camera", |ui| {
                 draw_camera_settings(ui, &mut state.camera_settings);
+                if state.view_physical().is_some() {
+                    ui.label(egui::RichText::new("This view uses the scene camera's physical exposure instead").small().weak());
+                }
                 ui.separator();
                 ui.checkbox(&mut state.preview_active_camera, "Look Through Active Camera").on_hover_text(
                     "See the scene through the active camera, following its animated cuts while a clip previews.",
