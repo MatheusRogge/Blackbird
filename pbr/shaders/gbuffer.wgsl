@@ -6,6 +6,14 @@ enable wgpu_binding_array;
 
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
+// The rain cover map (rendering::pass::shadow): depth from straight above, and the start of the
+// ShadowView it was drawn with.
+@group(0) @binding(1)
+var<uniform> rain_view_proj: mat4x4<f32>;
+@group(0) @binding(2)
+var rain_cover: texture_depth_2d;
+@group(0) @binding(3)
+var rain_cover_sampler: sampler_comparison;
 
 // Every material texture (rendering::pass::material::BindlessTextures), indexed by
 // `material_slots`. The size mirrors `MAX_BINDLESS_TEXTURES`.
@@ -109,10 +117,8 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
     out.base_color = m.base_color;
     out.emissive = m.emissive;
     out.diffuse_transmission = m.diffuse_transmission;
-    // The weather wets everything at least as much as it says, and rings every puddle while it rains.
-    // shortcut: rooms get wet too; mask by the sky's visibility if an indoor scene sets weather.
-    out.wet = vec4f(max(m.wet.x, camera.fog.w), m.wet.yzw);
-    out.ripples = select(m.ripples, vec4f(RAIN_RIPPLES.x * camera.fog_color.w, RAIN_RIPPLES.yzw), m.ripples.w <= 0.0 && camera.fog_color.w > 0.0);
+    out.wet = m.wet;
+    out.ripples = m.ripples;
     out.layers = m.layers;
     out.sheen = m.sheen;
     out.subsurface = m.subsurface;
@@ -142,6 +148,33 @@ const RIPPLE_LAYERS: i32 = 4;
 const RAIN_RIPPLES: vec4<f32> = vec4f(14.0, 0.9, 0.12, 0.35);
 // Ring wavefront thickness, as a share of the ring's full radius.
 const RIPPLE_WIDTH: f32 = 0.15;
+// How far off the surface (m) its cover is looked up: walls are judged by the side they face,
+// ceilings from below themselves, and slopes don't cover themselves within the filter.
+const RAIN_COVER_OFFSET: f32 = 0.5;
+
+// The share of the weather that reaches the surface at `pos` (render-origin space) facing `n`: 0
+// under a roof, 1 in the open and past the map. Four bilinear taps soften the cover's edge.
+fn weather_exposure(pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    if camera.fog.w + camera.fog_color.w + camera.weather.x + camera.weather.y <= 0.0 {
+        return 0.0;
+    }
+    let ndc = (rain_view_proj * vec4f(pos + n * RAIN_COVER_OFFSET, 1.0)).xyz;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        return 1.0;
+    }
+    // Lower than every caster, over cleared texels, is still open.
+    let depth = saturate(ndc.z);
+    let texel = 1.0 / vec2f(textureDimensions(rain_cover));
+    var open = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let tap = vec2f(f32(i & 1), f32(i >> 1u)) * 2.0 - 1.0;
+        open += textureSampleCompareLevel(rain_cover, rain_cover_sampler, uv + tap * texel, depth);
+    }
+    // The soft edge lies on the open side, half a texel out: a roof ending at a thin wall would
+    // otherwise leak in along the wall.
+    return saturate(open * 0.75 - 2.0);
+}
 
 fn hash21(p: vec2<f32>) -> f32 {
     let q = fract(p * vec2f(123.34, 456.21));
@@ -333,14 +366,20 @@ fn write_gbuffer(
     let time = camera.time.x;
     let metallic = metallic_roughness.b * in.material.z;
     // Snow settles on what faces up (by the mesh's own normal, not its bumps) and frost rimes the
-    // rest, both over any water film. shortcut: rooms get them too, like the wetness.
-    let snow = camera.weather.x * smoothstep(0.55, 0.85, N.y);
-    let frost = camera.weather.y * (1.0 - snow) * FROST_OPACITY;
-    let wet = wetness(world_pos, in.wet, time) * (1.0 - metallic) * (1.0 - snow);
+    // rest, both over any water film.
+    let exposure = weather_exposure(world_pos4.xyz / world_pos4.w, N);
+    let snow = camera.weather.x * exposure * smoothstep(0.55, 0.85, N.y);
+    let frost = camera.weather.y * exposure * (1.0 - snow) * FROST_OPACITY;
+    // The weather wets everything it reaches at least as much as it says, and rings every puddle
+    // there while it rains.
+    let film = vec4f(max(in.wet.x, camera.fog.w * exposure), in.wet.yzw);
+    let wet = wetness(world_pos, film, time) * (1.0 - metallic) * (1.0 - snow);
+    let rain = vec4f(RAIN_RIPPLES.x * camera.fog_color.w, RAIN_RIPPLES.yz, RAIN_RIPPLES.w * exposure);
+    let ripples = select(in.ripples, rain, in.ripples.w <= 0.0 && camera.fog_color.w > 0.0);
     var roughness = mix(mix(metallic_roughness.g * in.material.w, WET_ROUGHNESS, wet), SNOW_ROUGHNESS, snow + frost);
     // Rings on standing water: upward-facing and smooth (wet or not), where reflections show them.
-    if in.ripples.w > 0.0 {
-        let tilt = ripple_tilt(world_pos.xz, in.ripples, time);
+    if ripples.w > 0.0 {
+        let tilt = ripple_tilt(world_pos.xz, ripples, time);
         let fade = smoothstep(0.5, 0.9, world_normal.y) * (1.0 - smoothstep(0.3, 0.7, roughness));
         world_normal = normalize(world_normal + vec3f(tilt.x, 0.0, tilt.y) * fade);
     }

@@ -120,6 +120,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &mut graph,
             camera_node_id,
             camera_buffer_id,
+            &shadow_outputs,
             surface_config,
             ShaderAsset::from_raw(include_str!("../shaders/gbuffer.wgsl")),
         );

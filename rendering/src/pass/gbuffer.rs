@@ -6,6 +6,7 @@ use crate::{
     arena::{GeometryArena, GrowableBuffer, InstanceList},
     pass::material::{BindlessTextures, MATERIAL_RECORD},
     pass::occlusion::OcclusionCuller,
+    pass::shadow::ShadowOutputs,
     pass::{Pass, PassContext, PassDesc},
     resource::{BindingResource, ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
@@ -46,6 +47,8 @@ pub struct GBufferPass {
     camera_bind_group: Option<wgpu::BindGroup>,
 
     camera_buffer_id: ResourceId,
+    rain_cover_id: ResourceId,
+    rain_view_id: ResourceId,
     albedo_id: ResourceId,
     normal_id: ResourceId,
     material_id: ResourceId,
@@ -60,6 +63,7 @@ impl GBufferPass {
         graph: &mut RenderGraph,
         _camera_node_id: NodeId,
         camera_buffer_id: ResourceId,
+        shadow: &ShadowOutputs,
         _surface_config: &wgpu::SurfaceConfiguration,
         shader: ShaderAsset,
     ) -> (Self, GBufferOutputs) {
@@ -122,6 +126,8 @@ impl GBufferPass {
                 material_slots: GrowableBuffer::new("gbuffer_material_slots", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
                 camera_bind_group: None,
                 camera_buffer_id,
+                rain_cover_id: shadow.rain_cover_id,
+                rain_view_id: shadow.rain_view_id,
                 albedo_id,
                 normal_id,
                 material_id,
@@ -141,7 +147,7 @@ impl PassDesc for GBufferPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        vec![self.camera_buffer_id]
+        vec![self.camera_buffer_id, self.rain_cover_id, self.rain_view_id]
     }
 
     fn writes(&self) -> Vec<ResourceId> {
@@ -292,18 +298,38 @@ impl Pass for GBufferPass {
                 .compile(device)
                 .expect("shader compilation failed");
 
+            let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
+                binding,
+                count: None,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            };
             let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gbuffer_camera_layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    count: None,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+                    uniform(1, wgpu::ShaderStages::FRAGMENT),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        count: None,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Depth,
+                        },
                     },
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        count: None,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    },
+                ],
             });
 
             let materials = BindlessTextures::new(device, queue, "gbuffer_materials");
@@ -416,18 +442,29 @@ impl Pass for GBufferPass {
         }
 
         if self.camera_bind_group.is_none()
-            && let (Some(layout), Some(buf)) = (
+            && let (Some(layout), Some(buf), Some(rain_view), Some(&rain_cover)) = (
                 self.camera_bind_group_layout.as_ref(),
                 ctx.buffers.get(&self.camera_buffer_id),
+                ctx.buffers.get(&self.rain_view_id),
+                ctx.views.get(&self.rain_cover_id),
             )
         {
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("rain_cover_sampler"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                compare: Some(wgpu::CompareFunction::LessEqual),
+                ..Default::default()
+            });
             self.camera_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gbuffer_camera_bg"),
                 layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buf.binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf.binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: rain_view.binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(rain_cover) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
             }));
         }
 

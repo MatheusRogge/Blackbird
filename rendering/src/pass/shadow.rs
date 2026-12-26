@@ -46,6 +46,12 @@ const FAR_CASCADE_STEPS: f32 = 8.0;
 const FAR_REFRESH_FRAMES: u64 = 60;
 const VP_SIZE: u64 = std::mem::size_of::<ShadowView>() as u64;
 
+/// The rain cover map: depth from straight above, which `gbuffer` keeps the weather off covered
+/// surfaces with.
+const RAIN_COVER_SIZE: u32 = 1024;
+/// How far it reaches around the camera (m); everything past it counts as open to the sky.
+const RAIN_COVER_RADIUS: f32 = 100.0;
+
 /// One shadow view, at `CASCADE_VP_STRIDE` in the cascade / cube face uniform buffers. Mirrors
 /// `LightUniform` in `shadow.wgsl`.
 #[repr(C)]
@@ -164,6 +170,10 @@ pub struct ShadowOutputs {
     /// Storage `u32` per virtual page (`virtual_shadow::TABLE_LEN`): physical page + 1, 0 if not
     /// resident.
     pub local_pages_id: ResourceId,
+    /// Depth32Float `RAIN_COVER_SIZE`², drawn only while the weather wets or whitens surfaces.
+    pub rain_cover_id: ResourceId,
+    /// Uniform `ShadowView` the rain cover map was drawn with.
+    pub rain_view_id: ResourceId,
 }
 
 type AlbedoCache = HashMap<u64, (wgpu::Texture, wgpu::BindGroup)>;
@@ -334,9 +344,14 @@ pub struct ShadowPass {
     /// The last cascade while the scene reaches past the shadow distance: what it was drawn for,
     /// its view-projection and the frame it was drawn on.
     far_cascade: Option<(FarKey, Mat4, u64)>,
+    rain_cover_id: ResourceId,
+    rain_view_id: ResourceId,
+    rain_bind_group: Option<wgpu::BindGroup>,
+    /// What the rain cover map was drawn for, and the frame it was drawn on.
+    rain_cover: Option<(FarKey, u64)>,
 }
 
-/// What the far cascade's map depends on, but for the casters.
+/// What the far cascade's and the rain cover's maps depend on, but for the casters.
 #[derive(Clone, Copy, PartialEq)]
 struct FarKey {
     cell: [i32; 2],
@@ -413,6 +428,16 @@ impl ShadowPass {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let rain_cover_id = graph.alloc_resource_id(ResourceDescriptor::FixedTexture {
+            size: wgpu::Extent3d { width: RAIN_COVER_SIZE, height: RAIN_COVER_SIZE, depth_or_array_layers: 1 },
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        });
+        let rain_view_id = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
+            size: VP_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let outputs = ShadowOutputs {
             shadow_map_id,
             shadow_params_id,
@@ -421,6 +446,8 @@ impl ShadowPass {
             glass_tint_id,
             local_glass_tint_id,
             local_pages_id,
+            rain_cover_id,
+            rain_view_id,
         };
 
         (
@@ -476,6 +503,10 @@ impl ShadowPass {
                 wind: [0.0; 4],
                 local_params: LocalShadowParams::zeroed(),
                 far_cascade: None,
+                rain_cover_id,
+                rain_view_id,
+                rain_bind_group: None,
+                rain_cover: None,
             },
             outputs,
         )
@@ -483,6 +514,88 @@ impl ShadowPass {
 }
 
 impl ShadowPass {
+    /// Draws the rain cover map while the weather wets or whitens surfaces: again when the camera
+    /// moves a step, and every `FAR_REFRESH_FRAMES` for streamed or moved casters. Moving casters
+    /// stay out, or they would leave their dry patch behind between redraws, and so do plants.
+    fn render_rain_cover(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        ctx: &PassContext<'_>,
+        world: &World,
+        eye: Vec3,
+        casters: [&[Caster<'_>]; 3],
+    ) {
+        if crate::environment::wetness(world) == [0.0; 2] && crate::environment::snow_cover(world) == [0.0; 2] {
+            return;
+        }
+        let dir = -Vec3::unit_y();
+        let view = Mat4::look_at(Vec3::zero(), dir, Vec3::unit_x());
+        let (cell, square) = far_square(&view, eye, RAIN_COVER_RADIUS);
+        let key = FarKey { cell, dir, origin: ctx.origin.offset, radius: RAIN_COVER_RADIUS };
+        if self.rain_cover.is_some_and(|(k, drawn)| k == key && self.frame.saturating_sub(drawn) < FAR_REFRESH_FRAMES) {
+            return;
+        }
+        let (Some(&target), Some(&view_buf), Some(bind_group), Some((_, instance_bg)), Some(pipeline), Some(masked_pipeline)) = (
+            ctx.views.get(&self.rain_cover_id),
+            ctx.buffers.get(&self.rain_view_id),
+            &self.rain_bind_group,
+            &self.instance_bind_group,
+            &self.local_pipeline,
+            &self.local_masked_pipeline,
+        ) else {
+            return;
+        };
+        self.rain_cover = Some((key, self.frame));
+
+        let offset = ctx.origin.offset_f32();
+        let covers = |c: &&Caster<'_>| !c.sways && !c.bounds.is_empty() && !self.last_moved.contains_key(&c.id);
+        let [opaque, masked, glass] = casters.map(|list| list.iter().filter(covers).collect::<Vec<_>>());
+        let bounds: Vec<Aabb> = opaque
+            .iter()
+            .chain(&masked)
+            .chain(&glass)
+            .map(|c| Aabb { min: c.bounds.min - offset, max: c.bounds.max - offset })
+            .collect();
+        let (n, f) = depth_range(&bounds, &view, square).unwrap_or((0.0, 1.0));
+        let vp = ortho_rh_wgpu(square[0], square[1], square[2], square[3], n, f) * view;
+        let uniform = ShadowView {
+            view_proj: vp.into(),
+            light: [dir.x, dir.y, dir.z, 0.0],
+            time_origin: Self::time_origin(self.time, ctx),
+            wind: self.wind,
+        };
+        view_buf.write(queue, bytemuck::bytes_of(&uniform));
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rain_cover"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: target,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, bind_group, &[0]);
+        pass.set_bind_group(1, instance_bg, &[]);
+        pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
+        pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
+        let frustum = Frustum::new(ctx.origin.world_view_proj(vp));
+        pass.set_pipeline(pipeline);
+        for batch in batches(&mut self.instances, visible(opaque.into_iter().chain(glass), &frustum)) {
+            pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
+        }
+        pass.set_pipeline(masked_pipeline);
+        for batch in batches(&mut self.instances, visible(masked, &frustum)) {
+            let Some((_, texture_bg)) = self.masked_textures.get(&batch.key).or(self.masked_textures.get(&0)) else {
+                continue;
+            };
+            pass.set_bind_group(2, texture_bg, &[]);
+            pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
+        }
+    }
+
     /// Local light shadows as virtual shadow maps (`light::virtual_shadow`): resets the pages of
     /// slots whose light, or whose geometry in range, changed; applies the latest page requests
     /// (`pass::shadow_pages`); renders pending pages, all pinned coarse pages plus up to
@@ -995,6 +1108,8 @@ struct Caster<'d> {
     /// The albedo texture (`albedo_key`) for masked meshes and glass, 0 for opaque ones.
     key: u64,
     transform: ultraviolet::DMat4,
+    /// Plants (`MaterialFactors::wind`).
+    sways: bool,
 }
 
 impl<'d> Caster<'d> {
@@ -1006,6 +1121,7 @@ impl<'d> Caster<'d> {
             draw,
             key: if textured { albedo_key(handle.entity) } else { 0 },
             transform: handle.entity.transform,
+            sways: handle.entity.material.wind > 0.0,
         })
     }
 }
@@ -1144,6 +1260,8 @@ impl PassDesc for ShadowPass {
             self.glass_tint_id,
             self.local_glass_tint_id,
             self.local_pages_id,
+            self.rain_cover_id,
+            self.rain_view_id,
         ]
     }
 }
@@ -1386,19 +1504,22 @@ impl Pass for ShadowPass {
                 }],
             }));
 
-            if let Some(&local_vp_buf) = ctx.buffers.get(&self.local_vp_id) {
-                self.local_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("shadow_local_bg"),
+            let view_bind_group = |label: &str, id: &ResourceId| {
+                let buffer = ctx.buffers.get(id)?;
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
                     layout: &bgl,
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             size: wgpu::BufferSize::new(VP_SIZE),
-                            ..local_vp_buf.buffer_binding()
+                            ..buffer.buffer_binding()
                         }),
                     }],
-                }));
-            }
+                }))
+            };
+            self.local_bind_group = view_bind_group("shadow_local_bg", &self.local_vp_id);
+            self.rain_bind_group = view_bind_group("rain_cover_bg", &self.rain_view_id);
 
             self.bgl = Some(bgl);
             self.instance_layout = Some(instance_layout);
@@ -1585,8 +1706,9 @@ impl Pass for ShadowPass {
             return;
         }
 
-        // Every mesh can be drawn once per cascade and once per local light face.
-        let views = NUM_CASCADES + 6 * MAX_SHADOWED_LIGHTS;
+        // Every mesh can be drawn once per cascade, once per local light face and once in the rain
+        // cover map.
+        let views = NUM_CASCADES + 6 * MAX_SHADOWED_LIGHTS + 1;
         self.instances.begin(device, (meshes.len() + glass.len()) * views);
         let generation = (ctx.geometry.generation(), self.instances.generation());
         if self.instance_bind_group.as_ref().is_none_or(|(g, _)| *g != generation)
@@ -1612,6 +1734,8 @@ impl Pass for ShadowPass {
                 alpha_cutoff: None,
             });
         }
+
+        self.render_rain_cover(encoder, queue, ctx, world, eye, [&opaque_casters, &masked_casters, &glass_casters]);
 
         let Some((_, instance_bg)) = self.instance_bind_group.as_ref() else {
             return;
@@ -1764,6 +1888,20 @@ mod tests {
         let e = view.transform_point3(Vec3::new(10.0, 2.0, 5.0));
         let margin = radius * (1.0 - 0.5 / FAR_CASCADE_STEPS);
         assert!(e.x - square[0] >= margin && square[1] - e.x >= margin);
+    }
+
+    #[test]
+    fn the_rain_view_looks_straight_down_with_roofs_nearer_than_floors() {
+        let view = Mat4::look_at(Vec3::zero(), -Vec3::unit_y(), Vec3::unit_x());
+        let eye = Vec3::new(30.0, 2.0, -70.0);
+        let (_, s) = far_square(&view, eye, RAIN_COVER_RADIUS);
+        let house = Aabb { min: eye - Vec3::broadcast(5.0), max: eye + Vec3::broadcast(5.0) };
+        let (n, f) = depth_range([&house], &view, s).unwrap();
+        let vp = ortho_rh_wgpu(s[0], s[1], s[2], s[3], n, f) * view;
+        let (roof, floor) = (vp.transform_point3(eye + Vec3::unit_y() * 5.0), vp.transform_point3(eye - Vec3::unit_y() * 5.0));
+        assert!(0.0 < roof.z && roof.z < floor.z && floor.z < 1.0, "{} {}", roof.z, floor.z);
+        assert!((roof.x - floor.x).abs() < 1e-5 && (roof.y - floor.y).abs() < 1e-5);
+        assert!(floor.x.abs() < 0.1 && floor.y.abs() < 0.1, "the camera stays near the middle");
     }
 
     #[test]
