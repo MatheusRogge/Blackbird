@@ -28,6 +28,8 @@ pub(crate) const PANORAMA_SIZE: (u32, u32) = (256, 128);
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct SkyParams {
     sun: [f32; 4],
+    /// rgb: the first sky light's illuminance above the atmosphere; w: the night sky's airglow
+    /// (nits, `environment::airglow`).
     illuminance: [f32; 4],
     /// x: the aerosols' share of clean air's (`environment::aerosols`); y: the share of the sky the
     /// clouds leave open (1 − coverage), which lights the aerial perspective's air.
@@ -148,7 +150,8 @@ fn sky_params(world: &World) -> SkyParams {
     };
     let sun = -light.direction.normalized();
     let illuminance = light.color * light.intensity * atmosphere::space_illuminance_scale();
-    SkyParams { sun: [sun.x, sun.y, sun.z, 0.0], illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], aerosols }
+    let airglow = crate::environment::airglow(world);
+    SkyParams { sun: [sun.x, sun.y, sun.z, 0.0], illuminance: [illuminance.x, illuminance.y, illuminance.z, airglow], aerosols }
 }
 
 fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 3], workgroup: [u32; 3]) {

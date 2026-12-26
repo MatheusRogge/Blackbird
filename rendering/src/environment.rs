@@ -47,10 +47,17 @@ impl TimeOfDay {
     }
 }
 
-/// Sun heights (sine of its elevation) between which the sun's light fades out after sunset, and
-/// the moon's then fades in: both are dark at the swap.
+/// Sun heights (sine of its elevation) between which the sun's light (its twilight glow in the sky,
+/// its direct light being gone below the horizon) fades out after sunset; the moon then fades in
+/// by `MOONRISE`. Both are dark at the swap, which hides the sky's change of direction; airglow
+/// carries the scene through it.
 const DUSK: [f32; 2] = [-0.05, -0.1];
+const MOONRISE: f32 = -0.12;
+/// Sun height where the stars are fully out.
 const NIGHT: f32 = -0.2;
+/// The night sky's own glow (airglow and starlight) in nits per lux of moonlight, a floor under
+/// the sky from sunset on: π × this lights the ground with ~10 % of the moonlight.
+const AIRGLOW: f32 = 0.03;
 /// Star radiance per unit of moonlight illuminance.
 const STARS: f32 = 1.0;
 /// Stops auto exposure may brighten past what the authored sun at noon needs, so night stays dark
@@ -81,8 +88,14 @@ impl TimeOfDay {
             let intensity = sun.intensity * smoothstep(DUSK[1], DUSK[0], to_sun.y);
             return SkyLight { direction: -to_sun, intensity, color: Vec3::one() };
         }
-        let intensity = sun.intensity * self.moon * smoothstep(DUSK[1], NIGHT, to_sun.y);
+        let intensity = sun.intensity * self.moon * smoothstep(DUSK[1], MOONRISE, to_sun.y);
         SkyLight { direction: to_sun, intensity, color: MOON_COLOR }
+    }
+
+    /// Radiance (nits) of the night sky's airglow under `sun` (the authored light): none by day,
+    /// rising from sunset to full by the moon's swap.
+    pub fn airglow(&self, sun: &SkyLight) -> f32 {
+        sun.intensity * self.moon * AIRGLOW * smoothstep(0.0, DUSK[1], self.sun_direction().y)
     }
 
     /// Radiance (nits) of the brightest stars under `sun` (the authored light): none by day.
@@ -441,6 +454,14 @@ pub fn stars(world: &World) -> f32 {
     }
 }
 
+/// Radiance (nits) of the night sky's airglow under the weather's clock (`TimeOfDay::airglow`).
+pub fn airglow(world: &World) -> f32 {
+    match (world.get_entities::<SkyLight>().first(), time(world)) {
+        (Some(sun), Some(time)) => time.airglow(sun),
+        _ => 0.0,
+    }
+}
+
 /// The most auto exposure may adapt to under the weather's clock: mid-grey ground under the
 /// authored sun overhead (illuminance × 0.18 / π) brought to mid-grey, then `ADAPTATION_STOPS`
 /// brighter.
@@ -620,6 +641,27 @@ mod tests {
         assert!(at(0.0).y < -0.5);
         let turned = TimeOfDay { hour: 12.0, day_of_year: 79.0, north: 90.0, ..Default::default() }.sun_direction();
         assert!(turned.x < -0.5, "north toward +X puts the noon sun at -X: {turned:?}");
+    }
+
+    #[test]
+    fn dusk_never_goes_darker_than_the_airglow() {
+        let sun = sun();
+        let moonlight = sun.intensity * TimeOfDay::default().moon;
+        // Day 232 at latitude 40: the sun sets around 19:00 and is past the swap by 20:15.
+        for minute in 0..240 {
+            let time = TimeOfDay { hour: 18.5 + minute as f32 / 60.0, day_of_year: 232.0, ..Default::default() };
+            let y = time.sun_direction().y;
+            // Until halfway through its fade the sun's twilight glow still lights the sky.
+            if y > (DUSK[0] + DUSK[1]) * 0.5 {
+                continue;
+            }
+            let moon = if y < DUSK[1] { time.light(sun).intensity } else { 0.0 };
+            let ambient = std::f32::consts::PI * time.airglow(&sun);
+            assert!(moon + ambient >= 0.05 * moonlight, "dark at {:.2} h (sun {y:.3}): moon {moon}, airglow {ambient}", time.hour);
+        }
+        let deep = TimeOfDay { hour: 0.0, day_of_year: 232.0, ..Default::default() };
+        assert!((deep.airglow(&sun) - moonlight * AIRGLOW).abs() < 1e-6);
+        assert_eq!(TimeOfDay { hour: 12.0, ..Default::default() }.airglow(&sun), 0.0, "none by day");
     }
 
     #[test]

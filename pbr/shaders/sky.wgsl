@@ -34,10 +34,15 @@ const SKY_VIEW_STEPS: u32 = 30u;
 const AERIAL_STEPS: u32 = 12u;
 
 // Mirrors rendering::pass::sky::SkyParams.
+// The airglow's colour at luminance 1: green-tinted (the 558 nm oxygen line) but seen as blue-grey
+// at night, like the moonlight (environment::MOON_COLOR).
+const AIRGLOW_COLOR = vec3f(0.855, 1.015, 1.282);
+
 struct SkyParams {
     // xyz: toward the first sky light (world, unit).
     sun: vec4<f32>,
-    // rgb: its illuminance above the atmosphere (lux); zero without one.
+    // rgb: its illuminance above the atmosphere (lux); zero without one. w: the night sky's
+    // airglow (nits), added evenly to the sky view.
     illuminance: vec4<f32>,
     // x: the aerosols' share of clean air's (rendering::environment::aerosols); y: the share of the
     // sky the clouds leave open, so sunlight reaches the air below them.
@@ -230,7 +235,7 @@ fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
     // The sun turned about the vertical onto azimuth 0.
     let sun = vec3f(length(params.sun.xz), params.sun.y, 0.0);
     let m = march(viewer(), dir, 1e9, sun, SKY_VIEW_STEPS);
-    textureStore(out_2d, id.xy, vec4f(m.radiance * params.illuminance.rgb, 1.0));
+    textureStore(out_2d, id.xy, vec4f(m.radiance * params.illuminance.rgb + params.illuminance.w * AIRGLOW_COLOR, 1.0));
 }
 
 // Per screen cell and distance slice: rgb the light the air scatters toward the camera (lux-scaled),
