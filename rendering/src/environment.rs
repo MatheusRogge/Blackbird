@@ -475,6 +475,25 @@ pub fn max_exposure(world: &World) -> Option<f32> {
     Some(noon_exposure(world)? * time(world)?.adaptation_stops.exp2())
 }
 
+/// The light levels a scene with a clock spans, which its eyes (`pass::exposure`) are fitted to:
+/// authored suns are often far dimmer than the real one, so absolute levels say nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct LightRange {
+    /// `noon_exposure`.
+    pub noon: f32,
+    /// Stops auto exposure may go past it (`TimeOfDay::adaptation_stops`).
+    pub adaptation_stops: f32,
+    /// Stops from the noon sun down to the full moon.
+    pub moon_stops: f32,
+}
+
+pub fn light_range(world: &World) -> Option<LightRange> {
+    let time = time(world)?;
+    // A real full moon is ~18.6 stops down; a moon brighter than 4 is a stylised one, not daylight.
+    let moon_stops = -time.moon.max(1e-6).log2();
+    Some(LightRange { noon: noon_exposure(world)?, adaptation_stops: time.adaptation_stops, moon_stops: moon_stops.clamp(4.0, 19.0) })
+}
+
 /// Where auto exposure starts before it has measured a frame: `noon_exposure` for the sun or moon
 /// as it shines now, up to `max_exposure`; none without a sun.
 pub fn starting_exposure(world: &World) -> Option<f32> {

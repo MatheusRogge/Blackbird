@@ -12,6 +12,12 @@ const PIXEL_STEP: u32 = 2u;
 @group(0) @binding(0) var t_color: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> histogram: array<atomic<u32>, 64>;
 
+// The eye adapts to what it looks at: pixels at the centre count four times those at the edges.
+fn weight(pixel: vec2<u32>, size: vec2<u32>) -> u32 {
+    let from_centre = (vec2f(pixel) - 0.5 * vec2f(size)) / (0.5 * f32(size.y));
+    return 1u + u32(round(3.0 * exp(-3.0 * dot(from_centre, from_centre))));
+}
+
 var<workgroup> local_bins: array<atomic<u32>, 64>;
 
 @compute @workgroup_size(16, 16)
@@ -29,7 +35,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
         if luminance > 1e-8 {
             bin = min(u32(saturate((log2(luminance) - MIN_LOG2) / LOG2_RANGE) * f32(BINS - 2u)) + 1u, BINS - 1u);
         }
-        atomicAdd(&local_bins[bin], 1u);
+        atomicAdd(&local_bins[bin], weight(pixel, size));
     }
     workgroupBarrier();
     if local < BINS {

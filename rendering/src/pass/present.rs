@@ -7,9 +7,9 @@ use std::sync::{Arc, RwLock};
 use engine_core::world::World;
 
 use crate::{
-    debug_flags::RenderDebugFlags,
+    debug_flags::{GBufferView, RenderDebugFlags},
     graph::NodeId,
-    pass::{PassContext, Pass, PassDesc},
+    pass::{PassContext, Pass, PassDesc, exposure::{NightVision, SharedExposure, night_vision}},
     resource::ResourceId,
     shader::ShaderAsset,
 };
@@ -110,6 +110,8 @@ pub struct PresentPass {
     bind_group_layout: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
     lut: Option<Lut>,
+    exposure: SharedExposure,
+    night: Option<wgpu::Buffer>,
     lit_id: ResourceId,
     debug_overlay_id: ResourceId,
     surface_id: ResourceId,
@@ -124,6 +126,7 @@ impl PresentPass {
         surface_id: ResourceId,
         surface_format: wgpu::TextureFormat,
         shader: ShaderAsset,
+        exposure: SharedExposure,
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> Self {
         Self {
@@ -133,6 +136,8 @@ impl PresentPass {
             bind_group_layout: None,
             sampler: None,
             lut: None,
+            exposure,
+            night: None,
             lit_id,
             debug_overlay_id,
             surface_id,
@@ -161,6 +166,12 @@ impl PresentPass {
                 },
                 texture(2, wgpu::TextureViewDimension::D2),
                 texture(3, wgpu::TextureViewDimension::D3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    count: None,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -252,6 +263,12 @@ impl PresentPass {
                 wgpu::BindGroupEntry { binding: 1, resource: grading.as_entire_binding() },
             ],
         });
+        self.night = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present_night_vision"),
+            size: size_of::<NightVision>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
         self.lut = Some(Lut { view, bake, bake_group, grading, baked: None });
     }
 }
@@ -281,7 +298,7 @@ impl Pass for PresentPass {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassContext<'_>,
-        _world: &World,
+        world: &World,
     ) {
         if self.pipeline.is_none() {
             self.create(device);
@@ -289,11 +306,18 @@ impl Pass for PresentPass {
         let surface_view = ctx.views[&self.surface_id];
         let lit_view = ctx.views[&self.lit_id];
         let Some(&debug_view) = ctx.views.get(&self.debug_overlay_id) else { return };
-        let (Some(pipeline), Some(bgl), Some(sampler), Some(lut)) = (&self.pipeline, &self.bind_group_layout, &self.sampler, &mut self.lut) else {
+        let (Some(pipeline), Some(bgl), Some(sampler), Some(night), Some(lut)) =
+            (&self.pipeline, &self.bind_group_layout, &self.sampler, &self.night, &mut self.lut)
+        else {
             return;
         };
 
-        let grading = Grading::of(&self.debug_flags.read().expect("debug_flags poisoned"));
+        let (grading, view) = {
+            let flags = self.debug_flags.read().expect("debug_flags poisoned");
+            (Grading::of(&flags), flags.view)
+        };
+        let vision = if view == GBufferView::Lit { night_vision(world, &self.exposure) } else { NightVision::default() };
+        queue.write_buffer(night, 0, bytemuck::bytes_of(&vision));
         if lut.baked != Some(grading) {
             queue.write_buffer(&lut.grading, 0, bytemuck::bytes_of(&grading));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("present_lut_bake"), timestamp_writes: None });
@@ -312,6 +336,7 @@ impl Pass for PresentPass {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(debug_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&lut.view) },
+                wgpu::BindGroupEntry { binding: 4, resource: night.as_entire_binding() },
             ],
         });
 

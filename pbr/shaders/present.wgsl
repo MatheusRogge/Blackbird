@@ -14,6 +14,28 @@ var t_debug: texture_2d<f32>;
 @group(0) @binding(3)
 var t_lut: texture_3d<f32>;
 
+// Mirrors `NightVision` in rendering's pass/exposure.rs: how the eye sees what is too dark for its
+// cones. All zero with a fixed exposure, a camera rather than an eye.
+struct NightVision {
+    // Exposed luminance to luminance relative to mid-grey at noon; 0 turns it off.
+    to_noon: f32,
+    // log2 of that where rods start to take over from the cones, and where they have.
+    rods_start: f32,
+    rods_full: f32,
+    // Blur radius as a share of the image's height.
+    blur: f32,
+}
+
+@group(0) @binding(4)
+var<uniform> night: NightVision;
+
+// Rods' response to linear sRGB: blind to red (the Purkinje shift).
+const ROD_RESPONSE: vec3<f32> = vec3f(0.0, 0.6, 0.4);
+// The blue cast rod vision is perceived with, at luminance 1.
+const ROD_TINT: vec3<f32> = vec3f(0.75, 1.0, 1.73);
+// Moonlight still stirs the cones a little.
+const ROD_MAX: f32 = 0.7;
+
 // The LUT's axes: each channel's log2 over these stops of exposed radiance (mid-grey is about
 // log2 0.18 = −2.5). Mirrors `LUT_SIZE` in present.rs.
 const LUT_SIZE: f32 = 48.0;
@@ -44,6 +66,30 @@ fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(t_lut, s_color, uvw, 0.0).rgb;
 }
 
+// `hdr` as adapted eyes see it: below the cones' range colour fades to the rods' bluish grey, with
+// reds darkest, and detail softens. Lamps and what they light stay the cones'.
+fn see(hdr: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    if night.to_noon <= 0.0 {
+        return hdr;
+    }
+    let luminance = max(dot(hdr, vec3f(0.2126, 0.7152, 0.0722)), 1e-10);
+    let rods = ROD_MAX * (1.0 - smoothstep(night.rods_full, night.rods_start, log2(luminance * night.to_noon)));
+    if rods <= 0.0 {
+        return hdr;
+    }
+    let size = vec2f(textureDimensions(t_lit));
+    let r = night.blur * vec2f(size.y / size.x, 1.0);
+    // A bright neighbour (a star, a lamp's edge) must not smear into the dark.
+    let limit = vec3f(4.0 * luminance);
+    var soft = hdr;
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2f(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0;
+        soft += min(textureSampleLevel(t_lit, s_color, uv + corner * r, 0.0).rgb, limit);
+    }
+    soft /= 5.0;
+    return mix(hdr, dot(soft, ROD_RESPONSE) * ROD_TINT, rods);
+}
+
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
@@ -62,7 +108,7 @@ fn dither(linear: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let hdr = textureSample(t_lit, s_color, in.uv).rgb;
-    let mapped = dither(tonemap(hdr), in.position.xy);
+    let mapped = dither(tonemap(see(hdr, in.uv)), in.position.xy);
     let debug = textureSample(t_debug, s_color, in.uv);
     return vec4<f32>(mix(mapped, debug.rgb, debug.a), 1.0);
 }

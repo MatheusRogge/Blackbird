@@ -2,6 +2,8 @@
 //! read back through a ring of buffers without waiting (like `shadow_pages`), steers a shared
 //! adapted exposure toward mid-grey. Only cameras with `Camera::auto_exposure` use it; their own
 //! `exposure` then compensates on top of it (`camera_exposure`), and it costs nothing otherwise.
+//! It adapts as eyes do: to light at once, to darkness slowly and never all the way, and by night
+//! `present.wgsl` sees with the rods (`NightVision`).
 
 use std::sync::{
     Arc, Mutex,
@@ -12,6 +14,7 @@ use engine_core::{entity::EntityKey, world::World};
 
 use crate::{
     camera::Camera,
+    environment::LightRange,
     graph::NodeId,
     pass::{Pass, PassContext, PassDesc},
     resource::ResourceId,
@@ -34,8 +37,21 @@ const LOW_PERCENTILE: f32 = 0.5;
 const HIGH_PERCENTILE: f32 = 0.95;
 /// Exposed luminance the average is brought to (mid-grey before tone mapping).
 const KEY: f32 = 0.18;
-/// Rate (1/s) at which the remaining log2 distance to the target decays: 95 % is covered in 1 s.
-const ADAPT_RATE: f32 = 3.0;
+/// Rates (1/s) at which the remaining log2 distance to the target decays: toward light (95 % in
+/// 1 s), into the dark while the cones adapt (4 s), and past them as the rods do (25 s; minutes in
+/// real eyes).
+const LIGHT_RATE: f32 = 3.0;
+const CONE_RATE: f32 = 0.75;
+const ROD_RATE: f32 = 0.12;
+/// Share of the scene's adaptation range (`LightRange::adaptation_stops`) the cones cover.
+const CONE_SHARE: f32 = 0.6;
+/// Share of the stops a place is darker than noon that eyes make up for: dim places look dim.
+const DARK_COMPENSATION: f32 = 0.85;
+/// Share of the stops from noon to moonlight below which rods start to take over from the cones,
+/// and where they have.
+const RODS: [f32; 2] = [0.8, 1.2];
+/// Radius of the blur of what only rods see, as a share of the image's height (1.5 px at 1080p).
+const ROD_BLUR: f32 = 1.5 / 1080.0;
 
 /// The adapted exposure (physical radiance to display values before compensation) and the camera
 /// it was measured through, `None` until the first histogram comes back.
@@ -54,11 +70,52 @@ pub fn camera_exposure(world: &World, camera: &Camera, adapted: &SharedExposure)
     camera.exposure * adapted.or_else(|| crate::environment::starting_exposure(world)).unwrap_or(1.0)
 }
 
+/// Mirrors `NightVision` in present.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct NightVision {
+    /// Exposed luminance to luminance relative to mid-grey at noon; 0 sees with the cones only.
+    pub to_noon: f32,
+    /// log2 of that where rods start to take over, and where they have.
+    pub rods: [f32; 2],
+    pub blur: f32,
+}
+
+/// How `present` shows the dark parts of a frame: with an adapting camera in a scene whose clock
+/// tells night from day.
+pub fn night_vision(world: &World, adapted: &SharedExposure) -> NightVision {
+    let (Some(camera), Some(range)) = (crate::camera::active(world), crate::environment::light_range(world)) else {
+        return NightVision::default();
+    };
+    if !camera.auto_exposure {
+        return NightVision::default();
+    }
+    NightVision {
+        to_noon: range.noon / (camera_exposure(world, camera, adapted).max(1e-12) * KEY),
+        rods: RODS.map(|share| -share * range.moon_stops),
+        blur: ROD_BLUR,
+    }
+}
+
+/// `current` (log2 exposure) after `elapsed` seconds of adapting toward `target`.
+fn step(current: f32, target: f32, elapsed: f32, range: Option<LightRange>) -> f32 {
+    let rate = if target <= current {
+        LIGHT_RATE
+    } else if let Some(range) = range {
+        // The rods take over in the last stop before the cones' limit.
+        let past = current - range.noon.log2() - range.adaptation_stops * CONE_SHARE;
+        CONE_RATE + (ROD_RATE - CONE_RATE) * (past + 1.0).clamp(0.0, 1.0)
+    } else {
+        CONE_RATE
+    };
+    current + (target - current) * (1.0 - (-rate * elapsed).exp())
+}
+
 /// The adapted exposure after a histogram of a frame rendered with `exposure`: `current` moved for
 /// `elapsed` seconds
 /// toward the exposure that brings the frame's average (between the percentiles, in log2) to `KEY`,
 /// or straight there for the first one.
-fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>, elapsed: f32) -> Option<f32> {
+fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>, elapsed: f32, range: Option<LightRange>) -> Option<f32> {
     let total: u32 = histogram[1..].iter().sum();
     if total == 0 {
         return current;
@@ -75,8 +132,14 @@ fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>, elapsed: 
         seen += count;
     }
     let luminance = (sum / weight).exp2() / exposure;
-    let target = KEY / luminance;
-    Some(current.map_or(target, |m| m * (target / m).powf(1.0 - (-ADAPT_RATE * elapsed).exp())))
+    let mut target = (KEY / luminance).log2();
+    if let Some(range) = range {
+        let noon = range.noon.log2();
+        if target > noon {
+            target = noon + ((target - noon) * DARK_COMPENSATION).min(range.adaptation_stops);
+        }
+    }
+    Some(current.map_or(target, |c| step(c.log2(), target, elapsed, range)).exp2())
 }
 
 #[derive(Default)]
@@ -232,9 +295,8 @@ impl Pass for ExposurePass {
                     }
                     let mut adapted = self.adapted.lock().expect("exposure poisoned");
                     let current = adapted.filter(|&(k, _)| k == key).map(|(_, exposure)| exposure);
-                    if let Some(next) = adapt(&histogram, used, current, std::mem::take(&mut self.elapsed)) {
-                        let max = crate::environment::max_exposure(world).unwrap_or(f32::INFINITY);
-                        *adapted = Some((key, next.min(max)));
+                    if let Some(next) = adapt(&histogram, used, current, std::mem::take(&mut self.elapsed), crate::environment::light_range(world)) {
+                        *adapted = Some((key, next));
                     }
                 }
                 State::Copied(camera_key, used) => {
@@ -297,7 +359,7 @@ mod tests {
     #[test]
     fn a_uniform_frame_is_brought_to_the_key() {
         // Exposed luminance 2 at exposure 0.5: physical 4, so the target exposure is KEY / 4.
-        let target = adapt(&histogram(&[(1.0, 1000)]), 0.5, None, 0.0).unwrap();
+        let target = adapt(&histogram(&[(1.0, 1000)]), 0.5, None, 0.0, None).unwrap();
         assert!((target - KEY / 4.0).abs() / (KEY / 4.0) < 0.15, "{target}");
     }
 
@@ -305,19 +367,36 @@ mod tests {
     fn the_darkest_half_and_brightest_few_are_ignored() {
         // Half the frame black-ish, a few lamps: the average is the mid-tones'.
         let frame = histogram(&[(-10.0, 500), (0.0, 470), (5.5, 30)]);
-        let target = adapt(&frame, 1.0, None, 0.0).unwrap();
+        let target = adapt(&frame, 1.0, None, 0.0, None).unwrap();
         assert!((target - KEY).abs() / KEY < 0.15, "{target}");
     }
 
     #[test]
     fn adaptation_moves_part_of_the_way() {
-        let step = |from, elapsed| adapt(&histogram(&[(0.0, 100)]), 1.0, Some(from), elapsed).unwrap();
+        let step = |from, elapsed| adapt(&histogram(&[(0.0, 100)]), 1.0, Some(from), elapsed, None).unwrap();
         let next = step(KEY * 4.0, 1.0 / 60.0);
         assert!(next < KEY * 4.0 && next > KEY * 3.0, "{next}");
-        assert_eq!(adapt(&[0; BINS], 1.0, Some(2.0), 1.0), Some(2.0), "no pixels: unchanged");
+        assert_eq!(adapt(&[0; BINS], 1.0, Some(2.0), 1.0, None), Some(2.0), "no pixels: unchanged");
         // One second takes as far at 15 fps as at 60.
         let second = |fps: u32| (0..fps).fold(KEY * 1024.0, |from, _| step(from, 1.0 / fps as f32));
         assert!((second(15) / second(60) - 1.0).abs() < 0.01, "{} {}", second(15), second(60));
+    }
+
+    #[test]
+    fn eyes_take_to_light_faster_than_to_darkness_and_to_real_darkness_slowest() {
+        let range = Some(LightRange { noon: 1.0, adaptation_stops: 10.0, moon_stops: 9.0 });
+        let after = |from: f32, to: f32, seconds: u32| (0..seconds * 60).fold(from, |c, _| step(c, to, 1.0 / 60.0, range));
+        assert!(after(8.0, 0.0, 1) < 0.5, "into the light");
+        assert!((0.8..2.5).contains(&after(0.0, 4.0, 1)) && after(0.0, 4.0, 4) > 3.5, "into a dim room");
+        let dark = after(0.0, 10.0, 6);
+        assert!(dark > 5.0 && dark < 8.0, "the cones are done, the rods aren't: {dark}");
+        assert!(after(0.0, 10.0, 40) > 9.7);
+        // Four stops darker than noon, and far past the scene's limit.
+        let settled = |log2| adapt(&histogram(&[(log2, 100)]), 1.0, None, 0.0, range).unwrap().log2();
+        assert!((settled(KEY.log2() - 4.0) - 4.0 * DARK_COMPENSATION).abs() < 0.2, "dim places stay dim");
+        assert!((settled(-20.0 + 8.0) - 10.0 * DARK_COMPENSATION).abs() < 1.0);
+        let capped = adapt(&histogram(&[(-12.0, 100)]), 1.0, None, 0.0, range.map(|r| LightRange { adaptation_stops: 5.0, ..r }));
+        assert_eq!(capped, Some(32.0));
     }
 
     #[test]

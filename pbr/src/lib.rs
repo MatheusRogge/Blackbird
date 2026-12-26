@@ -337,7 +337,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             Arc::clone(&debug_flags),
         );
         graph.add_pass(device, distant_lights_pass);
-        graph.add_pass(device, ExposurePass::new(distant_lights_id, exposure));
+        graph.add_pass(device, ExposurePass::new(distant_lights_id, Arc::clone(&exposure)));
 
         let (taa_pass, taa_id) = TaaPass::new(&mut graph, distant_lights_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);
@@ -379,6 +379,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             surface_view_id,
             surface_config.format,
             ShaderAsset::from_raw(include_str!("../shaders/present.wgsl")),
+            exposure,
             debug_flags,
         );
         graph.add_pass(device, present_pass);
