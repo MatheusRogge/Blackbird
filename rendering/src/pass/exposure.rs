@@ -185,6 +185,14 @@ impl Pass for ExposurePass {
         self.node_id = Some(node_id);
     }
 
+    /// A resize recreates the color target in the same graph slot, so its view keeps the address
+    /// the bind group is keyed by: drop the bind group, or it goes on reading the old texture.
+    fn on_resize(&mut self, _width: u32, _height: u32) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.bind_group = None;
+        }
+    }
+
     fn execute(
         &mut self,
         device: &wgpu::Device,

@@ -4,6 +4,7 @@
 //! cargo run -p sandbox --bin capture -- <asset-root> <scene> <out.png> [options]
 //!   --size WxH           default 1280x720
 //!   --frames N           frames rendered before the capture, so GI can converge (default 400)
+//!   --resize-at F        render at half --size until frame F, then resize to --size (resize bugs)
 //!   --start S            first play the scene S seconds unrendered (animations, weather, clock):
 //!                        rendering starts there and the picture is S + N/60 s in
 //!   --stats              print per-pass CPU/GPU timings after every frame
@@ -80,6 +81,7 @@ struct Options {
     out: PathBuf,
     size: (u32, u32),
     frames: u32,
+    resize_at: Option<u32>,
     start: f32,
     eye: Option<DVec3>,
     target: Option<DVec3>,
@@ -121,6 +123,7 @@ fn parse_args() -> Result<Options> {
         out,
         size: (1280, 720),
         frames: 400,
+        resize_at: None,
         start: 0.0,
         eye: None,
         target: None,
@@ -154,6 +157,7 @@ fn parse_args() -> Result<Options> {
                 options.size = (w.parse()?, h.parse()?);
             }
             "--frames" => options.frames = value()?.parse()?,
+            "--resize-at" => options.resize_at = Some(value()?.parse()?),
             "--start" => options.start = value()?.parse::<f32>()?.max(0.0),
             "--stats" => options.stats = true,
             "--stats-json" => options.stats_json = Some(value()?.into()),
@@ -422,7 +426,8 @@ fn main() -> Result<()> {
     let builder = RenderGraphPBRBuilder::new().with_debug_flags(flags);
 
     let (width, height) = options.size;
-    let mut renderer = pollster::block_on(Renderer::new_headless(builder, width, height))?;
+    let (first_width, first_height) = if options.resize_at.is_some() { (width / 2, height / 2) } else { (width, height) };
+    let mut renderer = pollster::block_on(Renderer::new_headless(builder, first_width, first_height))?;
     for _ in 0..options.reloads {
         for _ in 0..3 {
             renderer.render(&world, None);
@@ -443,6 +448,9 @@ fn main() -> Result<()> {
     profiling::take_scopes();
     let mut recent_stats = VecDeque::with_capacity(options.stats_frames);
     for frame in 0..options.frames {
+        if options.resize_at == Some(frame) {
+            renderer.resize(width, height);
+        }
         {
             let _s = profiling::scope("world_tick");
             world.tick_all(CAPTURE_FRAME_TIME);
