@@ -1,7 +1,8 @@
 //! Auto exposure: a log2-luminance histogram of the exposed frame (`exposure.wgsl`, embedded),
 //! read back through a ring of buffers without waiting (like `shadow_pages`), steers a shared
-//! adapted exposure toward mid-grey. Only cameras with `Camera::auto_exposure` use it; their own
-//! `exposure` then compensates on top of it (`camera_exposure`), and it costs nothing otherwise.
+//! adapted exposure toward `KEY`, sunlit places above it and shaded ones below. Only cameras with
+//! `Camera::auto_exposure` use it; their own `exposure` then compensates on top of it
+//! (`camera_exposure`), and it costs nothing otherwise.
 //! It adapts as eyes do: to light at once, to darkness slowly and never all the way, and by night
 //! `present.wgsl` sees with the rods (`NightVision`).
 
@@ -48,8 +49,14 @@ const CONE_RATE: f32 = 0.75;
 const ROD_RATE: f32 = 0.12;
 /// Share of the scene's adaptation range (`LightRange::adaptation_stops`) the cones cover.
 const CONE_SHARE: f32 = 0.6;
-/// Share of the stops a place is darker than noon that eyes make up for: dim places look dim.
-const DARK_COMPENSATION: f32 = 0.85;
+/// Share of the stops a place is darker than noon that eyes make up for: shade looks darker than
+/// the open.
+const DARK_COMPENSATION: f32 = 0.65;
+/// Stops a place as bright as noon is shown above `KEY`, so that the sun looks bright.
+const SUNLIT_BOOST: f32 = 1.0;
+/// Stops above noon at which nothing of that is left: only lamps brighter than the scene's sun
+/// reach it, and they aren't daylight.
+const LAMPLIT: f32 = 4.0;
 /// Share of the stops from noon to moonlight below which rods start to take over from the cones,
 /// and where they have.
 const RODS: [f32; 2] = [0.8, 1.2];
@@ -114,11 +121,26 @@ fn step(current: f32, target: f32, elapsed: f32, range: Option<LightRange>) -> f
     current + (target - current) * (1.0 - (-rate * elapsed).exp())
 }
 
+/// The stops past noon's exposure to show a place with that needs `stops` to be brought to `KEY`.
+fn perceived(stops: f32) -> f32 {
+    if stops > 0.0 {
+        SUNLIT_BOOST + stops * DARK_COMPENSATION
+    } else {
+        stops + SUNLIT_BOOST * (1.0 + stops / LAMPLIT).max(0.0)
+    }
+}
+
 /// The adapted exposure after a histogram of a frame rendered with `exposure`: `current` moved for
-/// `elapsed` seconds
-/// toward the exposure that brings the frame's average (between the percentiles, in log2) to `KEY`,
-/// or straight there for the first one.
-fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>, elapsed: f32, range: Option<LightRange>) -> Option<f32> {
+/// `elapsed` seconds toward the exposure that shows the frame's average (between the percentiles, in
+/// log2) as `perceived`, or straight there for the first one. `noon` is `environment::noon_exposure`.
+fn adapt(
+    histogram: &[u32; BINS],
+    exposure: f32,
+    current: Option<f32>,
+    elapsed: f32,
+    noon: Option<f32>,
+    range: Option<LightRange>,
+) -> Option<f32> {
     let total: u32 = histogram[1..].iter().sum();
     if total == 0 {
         return current;
@@ -136,11 +158,9 @@ fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>, elapsed: 
     }
     let luminance = (sum / weight).exp2() / exposure;
     let mut target = (KEY / luminance).log2();
-    if let Some(range) = range {
-        let noon = range.noon.log2();
-        if target > noon {
-            target = noon + ((target - noon) * DARK_COMPENSATION).min(range.adaptation_stops);
-        }
+    if let Some(noon) = noon {
+        let stops = perceived(target - noon.log2());
+        target = noon.log2() + range.map_or(stops, |range| stops.min(range.adaptation_stops));
     }
     Some(current.map_or(target, |c| step(c.log2(), target, elapsed, range)).exp2())
 }
@@ -298,7 +318,8 @@ impl Pass for ExposurePass {
                     }
                     let mut adapted = self.adapted.lock().expect("exposure poisoned");
                     let current = adapted.filter(|&(k, _)| k == key).map(|(_, exposure)| exposure);
-                    if let Some(next) = adapt(&histogram, used, current, std::mem::take(&mut self.elapsed), crate::environment::light_range(world)) {
+                    let (noon, range) = (crate::environment::noon_exposure(world), crate::environment::light_range(world));
+                    if let Some(next) = adapt(&histogram, used, current, std::mem::take(&mut self.elapsed), noon, range) {
                         *adapted = Some((key, next));
                     }
                 }
@@ -362,7 +383,7 @@ mod tests {
     #[test]
     fn a_uniform_frame_is_brought_to_the_key() {
         // Exposed luminance 2 at exposure 0.5: physical 4, so the target exposure is KEY / 4.
-        let target = adapt(&histogram(&[(1.0, 1000)]), 0.5, None, 0.0, None).unwrap();
+        let target = adapt(&histogram(&[(1.0, 1000)]), 0.5, None, 0.0, None, None).unwrap();
         assert!((target - KEY / 4.0).abs() / (KEY / 4.0) < 0.15, "{target}");
     }
 
@@ -370,16 +391,16 @@ mod tests {
     fn the_darkest_half_and_brightest_few_are_ignored() {
         // Half the frame black-ish, a few lamps: the average is the mid-tones'.
         let frame = histogram(&[(-10.0, 500), (0.0, 470), (5.5, 30)]);
-        let target = adapt(&frame, 1.0, None, 0.0, None).unwrap();
+        let target = adapt(&frame, 1.0, None, 0.0, None, None).unwrap();
         assert!((target - KEY).abs() / KEY < 0.15, "{target}");
     }
 
     #[test]
     fn adaptation_moves_part_of_the_way() {
-        let step = |from, elapsed| adapt(&histogram(&[(0.0, 100)]), 1.0, Some(from), elapsed, None).unwrap();
+        let step = |from, elapsed| adapt(&histogram(&[(0.0, 100)]), 1.0, Some(from), elapsed, None, None).unwrap();
         let next = step(KEY * 4.0, 1.0 / 60.0);
         assert!(next < KEY * 4.0 && next > KEY * 3.0, "{next}");
-        assert_eq!(adapt(&[0; BINS], 1.0, Some(2.0), 1.0, None), Some(2.0), "no pixels: unchanged");
+        assert_eq!(adapt(&[0; BINS], 1.0, Some(2.0), 1.0, None, None), Some(2.0), "no pixels: unchanged");
         // One second takes as far at 15 fps as at 60.
         let second = |fps: u32| (0..fps).fold(KEY * 1024.0, |from, _| step(from, 1.0 / fps as f32));
         assert!((second(15) / second(60) - 1.0).abs() < 0.01, "{} {}", second(15), second(60));
@@ -394,12 +415,23 @@ mod tests {
         let dark = after(0.0, 10.0, 6);
         assert!(dark > 5.0 && dark < 8.0, "the cones are done, the rods aren't: {dark}");
         assert!(after(0.0, 10.0, 40) > 9.7);
-        // Four stops darker than noon, and far past the scene's limit.
-        let settled = |log2| adapt(&histogram(&[(log2, 100)]), 1.0, None, 0.0, range).unwrap().log2();
-        assert!((settled(KEY.log2() - 4.0) - 4.0 * DARK_COMPENSATION).abs() < 0.2, "dim places stay dim");
-        assert!((settled(-20.0 + 8.0) - 10.0 * DARK_COMPENSATION).abs() < 1.0);
-        let capped = adapt(&histogram(&[(-12.0, 100)]), 1.0, None, 0.0, range.map(|r| LightRange { adaptation_stops: 5.0, ..r }));
+        let capped = adapt(&histogram(&[(-12.0, 100)]), 1.0, None, 0.0, Some(1.0), range.map(|r| LightRange { adaptation_stops: 5.0, ..r }));
         assert_eq!(capped, Some(32.0));
+    }
+
+    #[test]
+    fn the_open_looks_brighter_than_the_shade_with_or_without_a_clock() {
+        // What a place `stops` darker than noon is shown at, in stops from `KEY`.
+        let shown = |stops: f32| {
+            let target = adapt(&histogram(&[(KEY.log2() - stops, 100)]), 1.0, None, 0.0, Some(1.0), None).unwrap();
+            target.log2() - stops
+        };
+        assert!((shown(1.0) - 0.65).abs() < 0.2, "a sunlit roof: {}", shown(1.0));
+        assert!((shown(6.0) + 1.1).abs() < 0.2, "a shaded courtyard: {}", shown(6.0));
+        assert!(shown(-5.0).abs() < 0.2, "lamps far brighter than the sun: {}", shown(-5.0));
+        for quarter in -30..30 {
+            assert!(perceived(quarter as f32 / 4.0) < perceived((quarter + 1) as f32 / 4.0));
+        }
     }
 
     #[test]

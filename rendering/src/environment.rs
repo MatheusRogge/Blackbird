@@ -464,7 +464,7 @@ pub fn airglow(world: &World) -> f32 {
 
 /// The exposure that brings mid-grey ground under the authored sun overhead (illuminance × 0.18 / π)
 /// to mid-grey; none without a sun.
-fn noon_exposure(world: &World) -> Option<f32> {
+pub fn noon_exposure(world: &World) -> Option<f32> {
     let sun = world.get_entities::<SkyLight>().first()?.intensity;
     (sun > 0.0).then(|| std::f32::consts::PI / sun)
 }
