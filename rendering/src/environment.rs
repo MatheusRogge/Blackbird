@@ -462,13 +462,18 @@ pub fn airglow(world: &World) -> f32 {
     }
 }
 
-/// The most auto exposure may adapt to under the weather's clock: mid-grey ground under the
-/// authored sun overhead (illuminance × 0.18 / π) brought to mid-grey, then `ADAPTATION_STOPS`
+/// The exposure that brings mid-grey ground under the authored sun overhead (illuminance × 0.18 / π)
+/// to mid-grey; none without a sun.
+pub fn noon_exposure(world: &World) -> Option<f32> {
+    let sun = world.get_entities::<SkyLight>().first()?.intensity;
+    (sun > 0.0).then(|| std::f32::consts::PI / sun)
+}
+
+/// The most auto exposure may adapt to under the weather's clock: `noon_exposure`, then `ADAPTATION_STOPS`
 /// brighter.
 pub fn max_exposure(world: &World) -> Option<f32> {
     time(world)?;
-    let sun = world.get_entities::<SkyLight>().first()?.intensity.max(1e-6);
-    Some(std::f32::consts::PI / sun * ADAPTATION_STOPS.exp2())
+    Some(noon_exposure(world)? * ADAPTATION_STOPS.exp2())
 }
 
 /// The clouds the weather makes, if it has any.

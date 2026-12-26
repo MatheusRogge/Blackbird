@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use engine_core::world::World;
+use engine_core::{entity::EntityKey, world::World};
 
 use crate::{
     camera::Camera,
@@ -34,26 +34,31 @@ const LOW_PERCENTILE: f32 = 0.5;
 const HIGH_PERCENTILE: f32 = 0.95;
 /// Exposed luminance the average is brought to (mid-grey before tone mapping).
 const KEY: f32 = 0.18;
-/// Share of the remaining log2 distance to the target covered per frame (~95 % in 1 s at 60 fps).
-const ADAPT_PER_FRAME: f32 = 0.05;
+/// Rate (1/s) at which the remaining log2 distance to the target decays: 95 % is covered in 1 s.
+const ADAPT_RATE: f32 = 3.0;
 
-/// The adapted exposure (physical radiance to display values before compensation), `None`
-/// until the first histogram comes back.
-pub type SharedExposure = Arc<Mutex<Option<f32>>>;
+/// The adapted exposure (physical radiance to display values before compensation) and the camera
+/// it was measured through, `None` until the first histogram comes back.
+pub type SharedExposure = Arc<Mutex<Option<(EntityKey, f32)>>>;
 
 /// The exposure a frame renders `camera` with: its own, or with auto exposure the adapted one
-/// times its own as compensation.
-pub fn camera_exposure(camera: &Camera, adapted: &SharedExposure) -> f32 {
+/// times its own as compensation. Until the first histogram comes back that is the last camera's
+/// on a cut, or the sun's (`environment::noon_exposure`) in a scene just loaded, whose old camera
+/// is gone.
+pub fn camera_exposure(world: &World, camera: &Camera, adapted: &SharedExposure) -> f32 {
     if !camera.auto_exposure {
         return camera.exposure;
     }
-    camera.exposure * adapted.lock().expect("exposure poisoned").unwrap_or(1.0)
+    let adapted = *adapted.lock().expect("exposure poisoned");
+    let adapted = adapted.filter(|&(key, _)| world.get_entity::<Camera>(key).is_some()).map(|(_, exposure)| exposure);
+    camera.exposure * adapted.or_else(|| crate::environment::noon_exposure(world)).unwrap_or(1.0)
 }
 
-/// The adapted exposure after a histogram of a frame rendered with `exposure`: `current` moved
+/// The adapted exposure after a histogram of a frame rendered with `exposure`: `current` moved for
+/// `elapsed` seconds
 /// toward the exposure that brings the frame's average (between the percentiles, in log2) to `KEY`,
 /// or straight there for the first one.
-fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>) -> Option<f32> {
+fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>, elapsed: f32) -> Option<f32> {
     let total: u32 = histogram[1..].iter().sum();
     if total == 0 {
         return current;
@@ -71,16 +76,16 @@ fn adapt(histogram: &[u32; BINS], exposure: f32, current: Option<f32>) -> Option
     }
     let luminance = (sum / weight).exp2() / exposure;
     let target = KEY / luminance;
-    Some(current.map_or(target, |m| m * (target / m).powf(ADAPT_PER_FRAME)))
+    Some(current.map_or(target, |m| m * (target / m).powf(1.0 - (-ADAPT_RATE * elapsed).exp())))
 }
 
 #[derive(Default)]
 enum State {
     #[default]
     Free,
-    /// Copied in this frame's commands, rendered with this exposure.
-    Copied(f32),
-    Mapping(Arc<AtomicBool>, f32),
+    /// Copied in this frame's commands, rendered through this camera with this exposure.
+    Copied(EntityKey, f32),
+    Mapping(Arc<AtomicBool>, EntityKey, f32),
 }
 
 struct Gpu {
@@ -96,13 +101,15 @@ pub struct ExposurePass {
     node_id: Option<NodeId>,
     color_id: ResourceId,
     adapted: SharedExposure,
+    /// Seconds since a histogram last moved `adapted`.
+    elapsed: f32,
     gpu: Option<Gpu>,
 }
 
 impl ExposurePass {
     /// Measures `color_id`, an HDR frame already multiplied by the exposure.
     pub fn new(color_id: ResourceId, adapted: SharedExposure) -> Self {
-        Self { node_id: None, color_id, adapted, gpu: None }
+        Self { node_id: None, color_id, adapted, elapsed: 0.0, gpu: None }
     }
 
     fn create_gpu(device: &wgpu::Device) -> Gpu {
@@ -203,26 +210,34 @@ impl Pass for ExposurePass {
     ) {
         let gpu = self.gpu.get_or_insert_with(|| Self::create_gpu(device));
         let Some(&color) = ctx.views.get(&self.color_id) else { return };
-        let camera = crate::camera::active(world);
-        let Some(camera) = camera.filter(|c| c.auto_exposure) else { return };
+        let (Some(key), Some(camera)) = (crate::camera::active_key(world), crate::camera::active(world)) else { return };
+        if !camera.auto_exposure {
+            return;
+        }
+        self.elapsed += camera.frame_time;
         // The exposure this frame was lit with, before any histogram below moves it.
-        let exposure = camera_exposure(camera, &self.adapted);
+        let exposure = camera_exposure(world, camera, &self.adapted);
 
         for (buffer, state) in &mut gpu.ring {
             match std::mem::take(state) {
-                State::Mapping(ready, used) if ready.load(Ordering::Acquire) => {
+                State::Mapping(ready, camera_key, used) if ready.load(Ordering::Acquire) => {
                     let histogram: [u32; BINS] = {
                         let data = buffer.slice(..).get_mapped_range().expect("exposure histogram not mapped");
                         bytemuck::cast_slice::<u8, u32>(&data).try_into().expect("histogram length")
                     };
                     buffer.unmap();
+                    // Measured before a cut.
+                    if camera_key != key {
+                        continue;
+                    }
                     let mut adapted = self.adapted.lock().expect("exposure poisoned");
-                    *adapted = adapt(&histogram, used, *adapted);
-                    if let Some(max) = crate::environment::max_exposure(world) {
-                        *adapted = adapted.map(|a| a.min(max));
+                    let current = adapted.filter(|&(k, _)| k == key).map(|(_, exposure)| exposure);
+                    if let Some(next) = adapt(&histogram, used, current, std::mem::take(&mut self.elapsed)) {
+                        let max = crate::environment::max_exposure(world).unwrap_or(f32::INFINITY);
+                        *adapted = Some((key, next.min(max)));
                     }
                 }
-                State::Copied(used) => {
+                State::Copied(camera_key, used) => {
                     let ready = Arc::new(AtomicBool::new(false));
                     let flag = Arc::clone(&ready);
                     buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
@@ -230,7 +245,7 @@ impl Pass for ExposurePass {
                             flag.store(true, Ordering::Release);
                         }
                     });
-                    *state = State::Mapping(ready, used);
+                    *state = State::Mapping(ready, camera_key, used);
                 }
                 other => *state = other,
             }
@@ -238,8 +253,8 @@ impl Pass for ExposurePass {
         let _ = device.poll(wgpu::PollType::Poll);
 
         let Some((buffer, state)) = gpu.ring.iter_mut().find(|(_, s)| matches!(s, State::Free)) else { return };
-        let key = std::ptr::from_ref(color) as usize;
-        if gpu.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
+        let view = std::ptr::from_ref(color) as usize;
+        if gpu.bind_group.as_ref().is_none_or(|(k, _)| *k != view) {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("exposure"),
                 layout: &gpu.layout,
@@ -248,7 +263,7 @@ impl Pass for ExposurePass {
                     wgpu::BindGroupEntry { binding: 1, resource: gpu.histogram.as_entire_binding() },
                 ],
             });
-            gpu.bind_group = Some((key, bind_group));
+            gpu.bind_group = Some((view, bind_group));
         }
         let Some((_, bind_group)) = &gpu.bind_group else { return };
 
@@ -261,7 +276,7 @@ impl Pass for ExposurePass {
             pass.dispatch_workgroups(width.div_ceil(WORKGROUP * PIXEL_STEP), height.div_ceil(WORKGROUP * PIXEL_STEP), 1);
         }
         encoder.copy_buffer_to_buffer(&gpu.histogram, 0, buffer, 0, HISTOGRAM_BYTES);
-        *state = State::Copied(exposure);
+        *state = State::Copied(key, exposure);
     }
 }
 
@@ -282,7 +297,7 @@ mod tests {
     #[test]
     fn a_uniform_frame_is_brought_to_the_key() {
         // Exposed luminance 2 at exposure 0.5: physical 4, so the target exposure is KEY / 4.
-        let target = adapt(&histogram(&[(1.0, 1000)]), 0.5, None).unwrap();
+        let target = adapt(&histogram(&[(1.0, 1000)]), 0.5, None, 0.0).unwrap();
         assert!((target - KEY / 4.0).abs() / (KEY / 4.0) < 0.15, "{target}");
     }
 
@@ -290,14 +305,49 @@ mod tests {
     fn the_darkest_half_and_brightest_few_are_ignored() {
         // Half the frame black-ish, a few lamps: the average is the mid-tones'.
         let frame = histogram(&[(-10.0, 500), (0.0, 470), (5.5, 30)]);
-        let target = adapt(&frame, 1.0, None).unwrap();
+        let target = adapt(&frame, 1.0, None, 0.0).unwrap();
         assert!((target - KEY).abs() / KEY < 0.15, "{target}");
     }
 
     #[test]
     fn adaptation_moves_part_of_the_way() {
-        let next = adapt(&histogram(&[(0.0, 100)]), 1.0, Some(KEY * 4.0)).unwrap();
+        let step = |from, elapsed| adapt(&histogram(&[(0.0, 100)]), 1.0, Some(from), elapsed).unwrap();
+        let next = step(KEY * 4.0, 1.0 / 60.0);
         assert!(next < KEY * 4.0 && next > KEY * 3.0, "{next}");
-        assert_eq!(adapt(&[0; BINS], 1.0, Some(2.0)), Some(2.0), "no pixels: unchanged");
+        assert_eq!(adapt(&[0; BINS], 1.0, Some(2.0), 1.0), Some(2.0), "no pixels: unchanged");
+        // One second takes as far at 15 fps as at 60.
+        let second = |fps: u32| (0..fps).fold(KEY * 1024.0, |from, _| step(from, 1.0 / fps as f32));
+        assert!((second(15) / second(60) - 1.0).abs() < 0.01, "{} {}", second(15), second(60));
+    }
+
+    #[test]
+    fn a_new_scene_starts_from_its_sun_and_a_cut_from_the_last_camera() {
+        let camera = || Camera {
+            up: ultraviolet::Vec3::unit_y(),
+            eye: ultraviolet::DVec3::zero(),
+            target: ultraviolet::DVec3::unit_z(),
+            fovy: 1.0,
+            aspect: None,
+            near: 0.1,
+            far: 100.0,
+            exposure: 2.0,
+            auto_exposure: true,
+            depth_of_field: None,
+            shutter_speed: None,
+            frame_time: crate::camera::DEFAULT_FRAME_TIME,
+            active: false,
+        };
+        let mut world = World::default();
+        let first = world.add_entity(camera());
+        let adapted = SharedExposure::default();
+        assert_eq!(camera_exposure(&world, &camera(), &adapted), 2.0, "nothing to go by");
+        world.add_entity(crate::light::SkyLight { direction: -ultraviolet::Vec3::unit_y(), color: ultraviolet::Vec3::one(), intensity: 100.0 });
+        let sun = 2.0 * std::f32::consts::PI / 100.0;
+        assert_eq!(camera_exposure(&world, &camera(), &adapted), sun);
+        *adapted.lock().unwrap() = Some((first, 0.5));
+        world.add_entity(camera());
+        assert_eq!(camera_exposure(&world, &camera(), &adapted), 1.0, "a cut keeps the last camera's");
+        world.remove_entity(first);
+        assert_eq!(camera_exposure(&world, &camera(), &adapted), sun, "another scene's is dropped");
     }
 }

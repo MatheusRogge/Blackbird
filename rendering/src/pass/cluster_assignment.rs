@@ -190,7 +190,7 @@ impl Pass for ClusterAssignmentPass {
             debug_mode: 0,
             num_sky_lights,
             inv_view: inv_view_arr,
-            exposure: camera_exposure(camera, &self.exposure),
+            exposure: camera_exposure(world, camera, &self.exposure),
             _pad: [0.0; 3],
         };
 

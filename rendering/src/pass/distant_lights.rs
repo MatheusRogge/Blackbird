@@ -212,7 +212,7 @@ impl Pass for DistantLightsPass {
 
         let pixel_angle = 2.0 * (camera.fovy * 0.5).tan() / h as f32;
         let normalization = 3.0 / (std::f32::consts::PI * RADIUS_PX * RADIUS_PX * pixel_angle * pixel_angle);
-        let scale = camera_exposure(camera, &self.exposure) * normalization;
+        let scale = camera_exposure(world, camera, &self.exposure) * normalization;
         let instances: Vec<Sprite> = lights
             .iter()
             .map(|&(position, intensity)| {

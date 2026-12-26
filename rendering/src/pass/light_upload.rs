@@ -320,7 +320,7 @@ impl Pass for LightUploadPass {
             return;
         };
         let view = camera.view_matrix_at(ctx.origin.offset);
-        let exposure = camera_exposure(camera, &self.exposure);
+        let exposure = camera_exposure(world, camera, &self.exposure);
 
         let to_vs = |p: ultraviolet::Vec3| -> [f32; 3] {
             let p = ctx.origin.point(crate::origin::dvec3(p));
