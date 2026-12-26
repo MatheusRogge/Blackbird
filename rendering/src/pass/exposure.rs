@@ -35,8 +35,11 @@ const RING: usize = 3;
 /// (shadows, night sky) and the brightest few (lamps, signs) don't pull the exposure.
 const LOW_PERCENTILE: f32 = 0.5;
 const HIGH_PERCENTILE: f32 = 0.95;
-/// Exposed luminance the average is brought to (mid-grey before tone mapping).
-const KEY: f32 = 0.18;
+/// Exposed luminance the average is brought to: the brighter half of a daylit view reflects about
+/// twice mid-grey, so bringing it to mid-grey would leave every day a stop too dark.
+const KEY: f32 = 0.36;
+/// What `environment::noon_exposure` exposes mid-grey ground at noon to.
+const MID_GREY: f32 = 0.18;
 /// Rates (1/s) at which the remaining log2 distance to the target decays: toward light (95 % in
 /// 1 s), into the dark while the cones adapt (4 s), and past them as the rods do (25 s; minutes in
 /// real eyes).
@@ -91,7 +94,7 @@ pub fn night_vision(world: &World, adapted: &SharedExposure) -> NightVision {
         return NightVision::default();
     }
     NightVision {
-        to_noon: range.noon / (camera_exposure(world, camera, adapted).max(1e-12) * KEY),
+        to_noon: range.noon / (camera_exposure(world, camera, adapted).max(1e-12) * MID_GREY),
         rods: RODS.map(|share| -share * range.moon_stops),
         blur: ROD_BLUR,
     }
