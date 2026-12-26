@@ -436,6 +436,7 @@ impl Pass for CloudsPass {
                 (7, view(sky_view)),
                 (8, wgpu::BindingResource::Sampler(&gpu.clamp)),
                 (21, view(panorama)),
+                (23, shadow_params.binding()),
             ],
         );
         dispatch(encoder, &gpu.panorama, &panorama, [PANORAMA_SIZE.0, rows, 1], [8, 8, 1]);

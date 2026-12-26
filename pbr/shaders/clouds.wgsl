@@ -440,6 +440,22 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_distance, id.xy, vec4f(clouds.distance * 0.001, 0.0, 0.0, 1.0));
 }
 
+// Reflectance of the bare ground that stands in for a scene's missing land, and the share of the
+// sun's light it gets under full cloud.
+const GROUND_ALBEDO: vec3<f32> = vec3f(0.2, 0.193, 0.18);
+const OVERCAST_SUN: f32 = 0.2;
+
+// `sky` below the horizon: the horizon's haze only just under it, then ground lit by the sun and
+// the zenith. The haze alone, all the way down, wraps a scene without land in a bright fog that
+// also lights it from below.
+fn with_ground(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let share = smoothstep(0.02, 0.35, -dir.y);
+    if share <= 0.0 { return sky; }
+    let zenith = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(vec3f(0.0, 1.0, 0.0), params.sun.xyz), 0.0).rgb;
+    let sun = shadow.light.rgb * max(shadow.sun.y, 0.0) * mix(1.0, OVERCAST_SUN, params.wind.z);
+    return mix(sky, GROUND_ALBEDO * (sun / PI + zenith), share);
+}
+
 // Rows of the sky panorama: an eighth of them a frame, cycling, or all of them after a resize.
 // shortcut: no aerial perspective (its volume follows the screen), so reflected far clouds are
 // greyer than on screen; march the air here too if that shows.
@@ -452,7 +468,7 @@ fn cs_panorama(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir = panorama_dir((vec2<f32>(id) + 0.5) / vec2<f32>(size));
     let sky = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(dir, params.sun.xyz), 0.0).rgb;
     let clouds = march(dir, 1e30, interleaved_gradient_noise(vec2<f32>(id)));
-    textureStore(out_panorama, id, vec4f(sky * clouds.color.a + clouds.color.rgb, 1.0));
+    textureStore(out_panorama, id, vec4f(with_ground(sky, dir) * clouds.color.a + clouds.color.rgb, 1.0));
 }
 
 // The cloud shadow map: from each texel's point on the cloud base (flat over the map's 16 km),

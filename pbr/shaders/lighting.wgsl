@@ -1493,7 +1493,9 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         let far_ws4  = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 0.0, 1.0);
         let near_ws4 = camera.inv_view_proj * vec4f(ndc_x, ndc_y, 1.0, 1.0);
         let ray_dir  = normalize(far_ws4.xyz / far_ws4.w - near_ws4.xyz / near_ws4.w);
-        let sky = textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun_direction()), 0.0).rgb;
+        var sky = textureSampleLevel(t_sky_view, probe_sampler, sky_view_uv(ray_dir, sun_direction()), 0.0).rgb;
+        // The panorama's ground, clear of its blurry horizon.
+        sky = mix(sky, sky_color(ray_dir), smoothstep(0.0, 0.05, -ray_dir.y));
         return unreflective((sky + sun_disc(ray_dir) + stars(ray_dir) * cloud_shadow.light.w) * cp.exposure);
     }
 
