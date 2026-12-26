@@ -264,6 +264,10 @@ fn draw_time_of_day(ui: &mut egui::Ui, time: &mut TimeOfDay, label: &mut impl Fn
         ui.label("Moonlight").on_hover_text("The moon's light as a share of the sun's.");
         ui.add(egui::Slider::new(&mut time.moon, 0.0..=0.05).logarithmic(true));
         ui.end_row();
+
+        ui.label("Night adaptation").on_hover_text("Stops auto exposure may brighten past what noon needs. Lower keeps nights darker; the dimmer the moonlight, the more it takes to see by it.");
+        ui.add(egui::DragValue::new(&mut time.adaptation_stops).speed(0.05).range(0.0..=24.0).suffix(" EV"));
+        ui.end_row();
     });
 }
 

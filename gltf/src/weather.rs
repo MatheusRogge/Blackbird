@@ -3,7 +3,7 @@
 //! holds `{ kind?, transition, coverage, humidity, temperature, turbidity, rain, gustiness, wetness and snow_cover (where they start), wind, wind_direction, fog_falloff,
 //! fog_height, fog_color, time? }`, each optional: `kind` (clear | cloudy | overcast | rain | storm | snow)
 //! starts from that preset, the rest override it, and `time` (`{ hour, day_length, latitude,
-//! day_of_year, north, moon }`) is the clock that moves the sun. Older files kept the fog
+//! day_of_year, north, moon, adaptation_stops }`) is the clock that moves the sun. Older files kept the fog
 //! (`fog { density, height_falloff, height, color }`), clouds (`clouds { coverage, wind: [x, z] }`)
 //! and clock (`time_of_day`) beside it; they are folded in, the `weather` key winning. Its
 //! `storms` (`[{ center: [x, z], radius, coverage, precipitation }]`) become
@@ -75,12 +75,21 @@ struct TimeOfDayData {
     day_of_year: f32,
     north: f32,
     moon: f32,
+    adaptation_stops: f32,
 }
 
 impl Default for TimeOfDayData {
     fn default() -> Self {
         let t = TimeOfDay::default();
-        Self { hour: t.hour, day_length: t.day_length, latitude: t.latitude, day_of_year: t.day_of_year, north: t.north, moon: t.moon }
+        Self {
+            hour: t.hour,
+            day_length: t.day_length,
+            latitude: t.latitude,
+            day_of_year: t.day_of_year,
+            north: t.north,
+            moon: t.moon,
+            adaptation_stops: t.adaptation_stops,
+        }
     }
 }
 
@@ -93,6 +102,7 @@ impl From<TimeOfDayData> for TimeOfDay {
             day_of_year: t.day_of_year,
             north: t.north,
             moon: t.moon.max(0.0),
+            adaptation_stops: t.adaptation_stops.clamp(0.0, 24.0),
         }
     }
 }
@@ -219,6 +229,7 @@ pub fn weather_json(w: &Weather) -> Value {
             "day_of_year": time.day_of_year,
             "north": time.north,
             "moon": time.moon,
+            "adaptation_stops": time.adaptation_stops,
         });
     }
     value
@@ -259,7 +270,7 @@ mod tests {
         let mut w = Weather { transition: 12.0, wind_direction: -40.0, fog_height: 3.0, fog_color: ultraviolet::Vec3::new(0.5, 0.25, 1.0), ..Weather::new(WeatherKind::Storm) };
         w.wetness = 0.3;
         w.snow_cover = 0.6;
-        w.time = Some(TimeOfDay { hour: 18.5, day_length: 20.0, ..TimeOfDay::default() });
+        w.time = Some(TimeOfDay { hour: 18.5, day_length: 20.0, adaptation_stops: 12.0, ..TimeOfDay::default() });
         let read = |w: &Weather| read_weather(&doc(&json!({ "weather": weather_json(w) }).to_string())).unwrap();
         assert_eq!(read(&w), w);
         w.time = None;

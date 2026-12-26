@@ -30,11 +30,14 @@ pub struct TimeOfDay {
     pub north: f32,
     /// Moonlight's illuminance as a share of the sun's.
     pub moon: f32,
+    /// Stops auto exposure may brighten past what the authored sun at noon needs, so night stays
+    /// dark (and day interiors still adapt). A moon of 0.002 is 9 stops below the sun, a real full one ~18.
+    pub adaptation_stops: f32,
 }
 
 impl Default for TimeOfDay {
     fn default() -> Self {
-        Self { hour: 10.0, day_length: 0.0, latitude: 40.0, day_of_year: 172.0, north: 0.0, moon: 0.002 }
+        Self { hour: 10.0, day_length: 0.0, latitude: 40.0, day_of_year: 172.0, north: 0.0, moon: 0.002, adaptation_stops: 5.0 }
     }
 }
 
@@ -60,9 +63,6 @@ const NIGHT: f32 = -0.2;
 const AIRGLOW: f32 = 0.03;
 /// Star radiance per unit of moonlight illuminance.
 const STARS: f32 = 1.0;
-/// Stops auto exposure may brighten past what the authored sun at noon needs, so night stays dark
-/// (and day interiors still adapt).
-const ADAPTATION_STOPS: f32 = 5.0;
 /// Moonlight's colour, at luminance 1: cooler than the sun's, as night vision sees it.
 const MOON_COLOR: Vec3 = Vec3::new(0.855, 1.015, 1.282);
 
@@ -464,16 +464,23 @@ pub fn airglow(world: &World) -> f32 {
 
 /// The exposure that brings mid-grey ground under the authored sun overhead (illuminance × 0.18 / π)
 /// to mid-grey; none without a sun.
-pub fn noon_exposure(world: &World) -> Option<f32> {
+fn noon_exposure(world: &World) -> Option<f32> {
     let sun = world.get_entities::<SkyLight>().first()?.intensity;
     (sun > 0.0).then(|| std::f32::consts::PI / sun)
 }
 
-/// The most auto exposure may adapt to under the weather's clock: `noon_exposure`, then `ADAPTATION_STOPS`
-/// brighter.
+/// The most auto exposure may adapt to under the weather's clock: `noon_exposure`, then its
+/// `adaptation_stops` brighter.
 pub fn max_exposure(world: &World) -> Option<f32> {
-    time(world)?;
-    Some(noon_exposure(world)? * ADAPTATION_STOPS.exp2())
+    Some(noon_exposure(world)? * time(world)?.adaptation_stops.exp2())
+}
+
+/// Where auto exposure starts before it has measured a frame: `noon_exposure` for the sun or moon
+/// as it shines now, up to `max_exposure`; none without a sun.
+pub fn starting_exposure(world: &World) -> Option<f32> {
+    let noon = noon_exposure(world)?;
+    let Some(max) = max_exposure(world) else { return Some(noon) };
+    Some((std::f32::consts::PI / sky_lights(world).first()?.intensity).min(max))
 }
 
 /// The clouds the weather makes, if it has any.
@@ -651,6 +658,21 @@ mod tests {
         assert!(at(0.0).y < -0.5);
         let turned = TimeOfDay { hour: 12.0, day_of_year: 79.0, north: 90.0, ..Default::default() }.sun_direction();
         assert!(turned.x < -0.5, "north toward +X puts the noon sun at -X: {turned:?}");
+    }
+
+    #[test]
+    fn auto_exposure_starts_from_the_light_of_the_hour_up_to_the_scenes_ceiling() {
+        let noon = std::f32::consts::PI / sun().intensity;
+        let at = |hour, adaptation_stops| {
+            let mut world = World::default();
+            world.add_entity(sun());
+            world.add_entity(Weather { time: Some(TimeOfDay { hour, moon: 0.001, adaptation_stops, ..Default::default() }), ..Weather::default() });
+            (starting_exposure(&world).unwrap() / noon, max_exposure(&world).unwrap() / noon)
+        };
+        let close = |(a, b): (f32, f32), (c, d): (f32, f32)| (a / c - 1.0).abs() < 1e-3 && (b / d - 1.0).abs() < 1e-3;
+        assert!(close(at(12.0, 5.0), (1.0, 32.0)), "{:?}", at(12.0, 5.0));
+        assert!(close(at(0.0, 5.0), (32.0, 32.0)), "the moon needs more than allowed: {:?}", at(0.0, 5.0));
+        assert!(close(at(0.0, 12.0), (1000.0, 4096.0)), "{:?}", at(0.0, 12.0));
     }
 
     #[test]

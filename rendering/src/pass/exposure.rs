@@ -43,7 +43,7 @@ pub type SharedExposure = Arc<Mutex<Option<(EntityKey, f32)>>>;
 
 /// The exposure a frame renders `camera` with: its own, or with auto exposure the adapted one
 /// times its own as compensation. Until the first histogram comes back that is the last camera's
-/// on a cut, or the sun's (`environment::noon_exposure`) in a scene just loaded, whose old camera
+/// on a cut, or the sun's (`environment::starting_exposure`) in a scene just loaded, whose old camera
 /// is gone.
 pub fn camera_exposure(world: &World, camera: &Camera, adapted: &SharedExposure) -> f32 {
     if !camera.auto_exposure {
@@ -51,7 +51,7 @@ pub fn camera_exposure(world: &World, camera: &Camera, adapted: &SharedExposure)
     }
     let adapted = *adapted.lock().expect("exposure poisoned");
     let adapted = adapted.filter(|&(key, _)| world.get_entity::<Camera>(key).is_some()).map(|(_, exposure)| exposure);
-    camera.exposure * adapted.or_else(|| crate::environment::noon_exposure(world)).unwrap_or(1.0)
+    camera.exposure * adapted.or_else(|| crate::environment::starting_exposure(world)).unwrap_or(1.0)
 }
 
 /// The adapted exposure after a histogram of a frame rendered with `exposure`: `current` moved for
