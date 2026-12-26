@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::gltf::animation::{
-    ClipData, LightProperty, ParticleProperty, Target, TrackData, read_clip_data, standard_tracks,
+    ClipData, LightProperty, ParticleProperty, Target, TrackData, WeatherProperty, read_clip_data, standard_tracks,
 };
 use engine_core::animation::{Curve, Interpolation, Key, Value};
 use gltf_api::Document;
@@ -323,6 +323,7 @@ pub fn label(state: &EditorState, target: EditorTarget) -> String {
             format!("Light {i} · {}", light(p))
         }
         EditorTarget::Scene(Target::ActiveCamera) => "Active camera".to_string(),
+        EditorTarget::Scene(Target::Weather(p)) => format!("Weather · {}", weather_label(p).to_lowercase()),
         EditorTarget::Light(id, p) => {
             let name = state
                 .lights
@@ -331,6 +332,26 @@ pub fn label(state: &EditorState, target: EditorTarget) -> String {
                 .map_or_else(|| "Deleted light".to_string(), |i| format!("Light {}", i + 1));
             format!("{name} · {}", light(p))
         }
+    }
+}
+
+/// The weather inspector's name for `property`.
+pub fn weather_label(property: WeatherProperty) -> &'static str {
+    match property {
+        WeatherProperty::Hour => "Hour",
+        WeatherProperty::Coverage => "Cloud coverage",
+        WeatherProperty::Humidity => "Humidity",
+        WeatherProperty::Rain => "Rain",
+        WeatherProperty::Wind => "Wind",
+        WeatherProperty::Gustiness => "Gustiness",
+        WeatherProperty::WindDirection => "Wind direction",
+        WeatherProperty::Temperature => "Temperature",
+        WeatherProperty::Turbidity => "Turbidity",
+        WeatherProperty::Wetness => "Wetness",
+        WeatherProperty::SnowCover => "Snow cover",
+        WeatherProperty::FogFalloff => "Height falloff",
+        WeatherProperty::FogHeight => "Base height",
+        WeatherProperty::FogColor => "Fog color",
     }
 }
 
@@ -378,6 +399,7 @@ pub fn current_value(state: &EditorState, target: EditorTarget) -> Option<Value>
                 };
                 Some(v1(selected.or(state.main_camera)? as f32))
             }
+            Target::Weather(p) => p.get(state.weather.as_ref()?),
             Target::PunctualLight(..) | Target::AreaLight(..) => None,
         },
         EditorTarget::Light(id, p) => {
@@ -537,7 +559,13 @@ pub fn animatable(state: &EditorState) -> Vec<EditorTarget> {
                 targets.extend([LightProperty::Intensity, LightProperty::Color].map(|p| EditorTarget::Light(light.id, p)));
             }
         }
-        Some(Selection::Object(_) | Selection::Weather | Selection::Terrain) | None => {}
+        Some(Selection::Weather) => {
+            if let Some(weather) = &state.weather {
+                let properties = WeatherProperty::ALL.into_iter().filter(|p| p.get(weather).is_some());
+                targets.extend(properties.map(|p| EditorTarget::Scene(Target::Weather(p))));
+            }
+        }
+        Some(Selection::Object(_) | Selection::Terrain) | None => {}
     }
     targets
 }

@@ -7,7 +7,7 @@ use engine::gltf::particles::{Collision, Lighting, ParticleData, Render, ShapeKi
 use engine::rendering::environment::{TimeOfDay, Weather, WeatherKind};
 use engine::rendering::pass::particle_sim::MAX_PARTICLES;
 
-use engine::gltf::animation::{LightProperty, ParticleProperty, Target};
+use engine::gltf::animation::{LightProperty, ParticleProperty, Target, WeatherProperty};
 
 use super::animation::KeyButtons;
 use crate::animation::{self, EditorTarget};
@@ -43,7 +43,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                 }
                 Some(Selection::Weather) => {
                     if let Some(weather) = &mut state.weather {
-                        draw_weather(ui, weather);
+                        draw_weather(ui, weather, &mut keys);
                     }
                 }
                 Some(Selection::Terrain) => {
@@ -135,7 +135,10 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
         });
 }
 
-fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
+fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather, keys: &mut KeyButtons) {
+    let mut label = |ui: &mut egui::Ui, property| {
+        keys.label(ui, animation::weather_label(property), &[EditorTarget::Scene(Target::Weather(property))])
+    };
     ui.label(egui::RichText::new("🌦 Weather").strong());
     ui.separator();
 
@@ -145,7 +148,7 @@ fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
             weather.time = drives.then(TimeOfDay::default);
         }
         if let Some(time) = &mut weather.time {
-            draw_time_of_day(ui, time);
+            draw_time_of_day(ui, time, &mut label);
         }
     });
 
@@ -163,43 +166,43 @@ fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
             });
             ui.end_row();
 
-            ui.label("Cloud coverage").on_hover_text("Share of the sky the clouds cover; 0: no clouds.");
+            label(ui, WeatherProperty::Coverage).on_hover_text("Share of the sky the clouds cover; 0: no clouds.");
             ui.add(egui::Slider::new(&mut target.coverage, 0.0..=1.0));
             ui.end_row();
 
-            ui.label("Wind").on_hover_text("Carries the clouds and slants the rain.");
+            label(ui, WeatherProperty::Wind).on_hover_text("Carries the clouds and slants the rain.");
             ui.add(egui::DragValue::new(&mut target.wind).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
             ui.end_row();
 
-            ui.label("Gustiness").on_hover_text("How much the wind near the ground surges and lulls: plants and rain move in gusts. The clouds keep the steady wind.");
+            label(ui, WeatherProperty::Gustiness).on_hover_text("How much the wind near the ground surges and lulls: plants and rain move in gusts. The clouds keep the steady wind.");
             ui.add(egui::Slider::new(&mut target.gustiness, 0.0..=1.0));
             ui.end_row();
 
-            ui.label("Wind direction").on_hover_text("Degrees from world +X toward +Z the wind blows toward.");
+            label(ui, WeatherProperty::WindDirection).on_hover_text("Degrees from world +X toward +Z the wind blows toward.");
             ui.add(egui::DragValue::new(&mut weather.wind_direction).speed(1.0).range(-180.0..=180.0).suffix("°"));
             ui.end_row();
 
-            ui.label("Temperature").on_hover_text("The day's mean; the clock swings it warmer mid-afternoon and colder before dawn, more under a clear sky. At 0 °C and below it snows instead of raining.");
+            label(ui, WeatherProperty::Temperature).on_hover_text("The day's mean; the clock swings it warmer mid-afternoon and colder before dawn, more under a clear sky. At 0 °C and below it snows instead of raining.");
             ui.add(egui::DragValue::new(&mut target.temperature).speed(0.2).range(-60.0..=60.0).suffix(" °C"));
             ui.end_row();
 
-            ui.label("Humidity").on_hover_text("Relative humidity at the mean temperature: a haze when humid, fog when the air cools to saturation toward dawn, unless the wind breaks it up.");
+            label(ui, WeatherProperty::Humidity).on_hover_text("Relative humidity at the mean temperature: a haze when humid, fog when the air cools to saturation toward dawn, unless the wind breaks it up.");
             ui.add(egui::Slider::new(&mut target.humidity, 0.0..=1.0));
             ui.end_row();
 
-            ui.label("Turbidity").on_hover_text("Dust, smoke and pollution, as a share of clean air's (1): milkier skies and a dimmer, redder sun. Humid air swells it; rain washes it out.");
+            label(ui, WeatherProperty::Turbidity).on_hover_text("Dust, smoke and pollution, as a share of clean air's (1): milkier skies and a dimmer, redder sun. Humid air swells it; rain washes it out.");
             ui.add(egui::Slider::new(&mut target.turbidity, 0.0..=10.0).logarithmic(true));
             ui.end_row();
 
-            ui.label("Rain").on_hover_text("How hard it rains (or snows, when cold) around the camera; adds mist and moisture.");
+            label(ui, WeatherProperty::Rain).on_hover_text("How hard it rains (or snows, when cold) around the camera; adds mist and moisture.");
             ui.add(egui::Slider::new(&mut target.rain, 0.0..=1.0));
             ui.end_row();
 
-            ui.label("Wetness").on_hover_text("How wet the surfaces start; rain soaks them, sun, wind and dry air dry them.");
+            label(ui, WeatherProperty::Wetness).on_hover_text("How wet the surfaces start; rain soaks them, sun, wind and dry air dry them.");
             ui.add(egui::Slider::new(&mut weather.wetness, 0.0..=1.0));
             ui.end_row();
 
-            ui.label("Snow cover").on_hover_text("How deep the snow starts on upward surfaces; it gathers while it snows and melts above 0 °C.");
+            label(ui, WeatherProperty::SnowCover).on_hover_text("How deep the snow starts on upward surfaces; it gathers while it snows and melts above 0 °C.");
             ui.add(egui::Slider::new(&mut weather.snow_cover, 0.0..=1.0));
             ui.end_row();
 
@@ -211,15 +214,15 @@ fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
 
     egui::CollapsingHeader::new("🌫 Fog").default_open(true).show(ui, |ui| {
         egui::Grid::new("fog_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-            ui.label("Height falloff").on_hover_text("How fast the fog thins with height, per metre (0 = uniform).");
+            label(ui, WeatherProperty::FogFalloff).on_hover_text("How fast the fog thins with height, per metre (0 = uniform).");
             ui.add(egui::DragValue::new(&mut weather.fog_falloff).speed(0.005).range(0.0..=10.0).max_decimals(3).suffix(" /m"));
             ui.end_row();
 
-            ui.label("Base height");
+            label(ui, WeatherProperty::FogHeight);
             ui.add(egui::DragValue::new(&mut weather.fog_height).speed(0.1).suffix(" m"));
             ui.end_row();
 
-            ui.label("Color").on_hover_text("Glow the fog adds on its own, on top of the light it scatters.");
+            label(ui, WeatherProperty::FogColor).on_hover_text("Glow the fog adds on its own, on top of the light it scatters.");
             let mut color: [f32; 3] = weather.fog_color.into();
             if ui.color_edit_button_rgb(&mut color).changed() {
                 weather.fog_color = color.into();
@@ -231,9 +234,9 @@ fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
     });
 }
 
-fn draw_time_of_day(ui: &mut egui::Ui, time: &mut TimeOfDay) {
+fn draw_time_of_day(ui: &mut egui::Ui, time: &mut TimeOfDay, label: &mut impl FnMut(&mut egui::Ui, WeatherProperty) -> egui::Response) {
     egui::Grid::new("time_of_day_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-        ui.label("Hour").on_hover_text("Where the clock starts (and stays, with no day length).");
+        label(ui, WeatherProperty::Hour).on_hover_text("Where the clock starts (and stays, with no day length).");
         ui.add(egui::Slider::new(&mut time.hour, 0.0..=24.0).custom_formatter(|h, _| {
             let minutes = (h * 60.0).round() as u32 % (24 * 60);
             format!("{:02}:{:02}", minutes / 60, minutes % 60)

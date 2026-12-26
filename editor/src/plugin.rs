@@ -1154,6 +1154,8 @@ impl EditorPlugin {
             scene.reset_animation(&mut world);
             // Animated nodes went back to their glTF transforms; put the edited ones back.
             self.applied_transforms.clear();
+            // The weather went back to what it was when first animated; an edit since then wins.
+            self.pushed_weather = None;
         }
         self.previewed = pose.map(|(previewed, _)| previewed);
         match pose {

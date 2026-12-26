@@ -601,6 +601,8 @@ pub struct GltfScene {
     animated_nodes: HashMap<usize, animation::Trs>,
     /// What animation overwrote on entities, for `reset_animation`.
     originals: HashMap<animation::Target, engine_core::animation::Value>,
+    /// The world's `Weather`, which weather tracks animate (found again when it is replaced).
+    weather: Option<EntityKey>,
     skins: Vec<SkinData>,
     /// Skinned mesh entities and their skin's index.
     skinned: Vec<(EntityKey, usize)>,
@@ -704,6 +706,7 @@ impl GltfScene {
             node_lights: HashMap::new(),
             animated_nodes: HashMap::new(),
             originals: HashMap::new(),
+            weather: None,
             pending,
             skins: asset.document.skins().map(|s| SkinData::read(&s, &asset.buffers)).collect(),
             skinned: Vec::new(),

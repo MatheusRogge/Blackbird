@@ -10,6 +10,7 @@ use engine_core::{
 };
 use rendering::{
     camera::Camera,
+    environment::Weather,
     light::{AreaLight, PointLight, SkyLight, SpotLight},
     mesh::{DMat4, Mat4, Mesh},
     origin::{dmat4, dvec3, mat4, vec3},
@@ -45,6 +46,8 @@ pub enum Target {
     CameraFov(usize),
     /// The node whose camera the scene is seen through (its index, held between keys): camera cuts.
     ActiveCamera,
+    /// The world's `Weather` (from root `extras.blackbird_weather`).
+    Weather(WeatherProperty),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +85,120 @@ impl ParticleProperty {
     }
 }
 
+/// A weather control. Animating one sets the weather's target and current state together, so it
+/// follows the curve instead of blending toward it over `Weather::transition`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeatherProperty {
+    /// The clock's hour; keys past 24 wrap, so a curve can run through midnight.
+    Hour,
+    Coverage,
+    Humidity,
+    Rain,
+    Wind,
+    Gustiness,
+    WindDirection,
+    Temperature,
+    Turbidity,
+    Wetness,
+    SnowCover,
+    FogFalloff,
+    FogHeight,
+    FogColor,
+}
+
+impl WeatherProperty {
+    pub const ALL: [Self; 14] = [
+        Self::Hour,
+        Self::Coverage,
+        Self::Humidity,
+        Self::Rain,
+        Self::Wind,
+        Self::Gustiness,
+        Self::WindDirection,
+        Self::Temperature,
+        Self::Turbidity,
+        Self::Wetness,
+        Self::SnowCover,
+        Self::FogFalloff,
+        Self::FogHeight,
+        Self::FogColor,
+    ];
+
+    /// The field's path under `blackbird_weather.weather`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Hour => "time/hour",
+            Self::Coverage => "coverage",
+            Self::Humidity => "humidity",
+            Self::Rain => "rain",
+            Self::Wind => "wind",
+            Self::Gustiness => "gustiness",
+            Self::WindDirection => "wind_direction",
+            Self::Temperature => "temperature",
+            Self::Turbidity => "turbidity",
+            Self::Wetness => "wetness",
+            Self::SnowCover => "snow_cover",
+            Self::FogFalloff => "fog_falloff",
+            Self::FogHeight => "fog_height",
+            Self::FogColor => "fog_color",
+        }
+    }
+
+    /// The value in `weather`'s target state; `None` for the hour without a clock.
+    pub fn get(self, weather: &Weather) -> Option<Value> {
+        let t = &weather.target;
+        let scalar = match self {
+            Self::FogColor => {
+                let c = weather.fog_color;
+                return Some([c.x, c.y, c.z, 0.0]);
+            }
+            Self::Hour => weather.time?.hour,
+            Self::Coverage => t.coverage,
+            Self::Humidity => t.humidity,
+            Self::Rain => t.rain,
+            Self::Wind => t.wind,
+            Self::Gustiness => t.gustiness,
+            Self::WindDirection => weather.wind_direction,
+            Self::Temperature => t.temperature,
+            Self::Turbidity => t.turbidity,
+            Self::Wetness => weather.wetness,
+            Self::SnowCover => weather.snow_cover,
+            Self::FogFalloff => weather.fog_falloff,
+            Self::FogHeight => weather.fog_height,
+        };
+        Some([scalar, 0.0, 0.0, 0.0])
+    }
+
+    /// Writes `v` into `weather`, clamped as `weather::read_weather` clamps the file's.
+    pub fn set(self, weather: &mut Weather, v: Value) {
+        let x = v[0];
+        let state = |w: &mut Weather, f: fn(&mut rendering::environment::WeatherState) -> &mut f32, value: f32| {
+            *f(&mut w.target) = value;
+            *f(&mut w.current) = value;
+        };
+        match self {
+            Self::Hour => {
+                if let Some(time) = &mut weather.time {
+                    time.hour = x.rem_euclid(24.0);
+                }
+            }
+            Self::Coverage => state(weather, |s| &mut s.coverage, x.clamp(0.0, 1.0)),
+            Self::Humidity => state(weather, |s| &mut s.humidity, x.clamp(0.0, 1.0)),
+            Self::Rain => state(weather, |s| &mut s.rain, x.clamp(0.0, 1.0)),
+            Self::Wind => state(weather, |s| &mut s.wind, x.max(0.0)),
+            Self::Gustiness => state(weather, |s| &mut s.gustiness, x.clamp(0.0, 1.0)),
+            Self::Temperature => state(weather, |s| &mut s.temperature, x.clamp(-60.0, 60.0)),
+            Self::Turbidity => state(weather, |s| &mut s.turbidity, x.clamp(0.0, 20.0)),
+            Self::WindDirection => weather.wind_direction = x,
+            Self::Wetness => weather.wetness = x.clamp(0.0, 1.0),
+            Self::SnowCover => weather.snow_cover = x.clamp(0.0, 1.0),
+            Self::FogFalloff => weather.fog_falloff = x.max(0.0),
+            Self::FogHeight => weather.fog_height = x,
+            Self::FogColor => weather.fog_color = Vec3::new(v[0], v[1], v[2]).max_by_component(Vec3::zero()),
+        }
+    }
+}
+
 impl Target {
     pub fn parse(pointer: &str) -> Option<Self> {
         let parts: Vec<&str> = pointer.strip_prefix('/')?.split('/').collect();
@@ -106,6 +223,10 @@ impl Target {
             }
             ["cameras", c, "perspective", "yfov"] => Self::CameraFov(index(c)?),
             ["extras", ACTIVE_CAMERA_KEY] => Self::ActiveCamera,
+            ["extras", crate::weather::EXTRAS_KEY, "weather", rest @ ..] => {
+                let key = rest.join("/");
+                Self::Weather(WeatherProperty::ALL.into_iter().find(|p| p.key() == key)?)
+            }
             _ => return None,
         })
     }
@@ -128,6 +249,7 @@ impl Target {
             Self::Particles(n, p) => format!("/nodes/{n}/extras/blackbird_particles/{}", p.key()),
             Self::CameraFov(c) => format!("/cameras/{c}/perspective/yfov"),
             Self::ActiveCamera => format!("/extras/{ACTIVE_CAMERA_KEY}"),
+            Self::Weather(p) => format!("/extras/{}/weather/{}", crate::weather::EXTRAS_KEY, p.key()),
         }
     }
 
@@ -136,6 +258,8 @@ impl Target {
             Self::Rotation(_) => 4,
             Self::Translation(_) | Self::Scale(_) | Self::EmissiveFactor(_) => 3,
             Self::EmissiveStrength(_) | Self::CameraFov(_) | Self::ActiveCamera => 1,
+            Self::Weather(WeatherProperty::FogColor) => 3,
+            Self::Weather(_) => 1,
             Self::PunctualLight(_, p) | Self::AreaLight(_, p) => match p {
                 LightProperty::Intensity => 1,
                 LightProperty::Color => 3,
@@ -441,6 +565,9 @@ impl GltfScene {
     }
 
     fn apply_samples(&mut self, world: &mut World, samples: Vec<(Target, Value)>) {
+        if samples.iter().any(|(t, _)| matches!(t, Target::Weather(_))) {
+            self.find_weather(world);
+        }
         let mut moved = false;
         for (target, value) in samples {
             moved |= self.apply(world, target, value);
@@ -453,12 +580,20 @@ impl GltfScene {
     /// Writes back every value animation has changed since the last reset, and puts animated
     /// nodes back at their glTF transforms.
     pub fn reset_animation(&mut self, world: &mut World) {
+        self.find_weather(world);
         for (target, value) in std::mem::take(&mut self.originals) {
             self.write(world, target, value);
         }
         if !self.animated_nodes.is_empty() {
             let moved: HashSet<usize> = self.animated_nodes.drain().map(|(node, _)| node).collect();
             self.update_transforms(world, &moved);
+        }
+    }
+
+    /// Points `weather` at the world's `Weather` unless it still does.
+    fn find_weather(&mut self, world: &World) {
+        if self.weather.and_then(|k| world.get_entity::<Weather>(k)).is_none() {
+            self.weather = world.get_entity_handles::<Weather>().first().map(|h| h.id);
         }
     }
 
@@ -550,6 +685,7 @@ impl GltfScene {
                 let node = self.node_cameras.iter().find(|&(_, &k)| world.get_entity::<Camera>(k).is_some_and(|c| c.active))?.0;
                 Some(scalar(*node as f32))
             }
+            Target::Weather(property) => property.get(world.get_entity::<Weather>(self.weather?)?),
             Target::Particles(node, property) => {
                 let e = world.get_entity::<ParticleEmitter>(*self.node_emitters.get(&node)?)?;
                 Some(match property {
@@ -611,6 +747,11 @@ impl GltfScene {
                             c.active = n == node;
                         }
                     }
+                }
+            }
+            Target::Weather(property) => {
+                if let Some(weather) = self.weather.and_then(|k| world.get_entity_mut::<Weather>(k)) {
+                    property.set(weather, v);
                 }
             }
             Target::Particles(node, property) => {
@@ -889,6 +1030,39 @@ mod tests {
     }
 
     #[test]
+    fn weather_tracks_drive_the_weather_and_reset() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [] }],
+            "extras": {
+                "blackbird_weather": { "weather": { "kind": "clear", "time": { "hour": 10 } } },
+                "blackbird_animations": [{ "name": "Front", "autoplay": false, "tracks": [
+                    { "pointer": "/extras/blackbird_weather/weather/rain",
+                      "keys": [{ "time": 0.0, "value": 0.0 }, { "time": 2.0, "value": 1.0 }] },
+                    { "pointer": "/extras/blackbird_weather/weather/time/hour",
+                      "keys": [{ "time": 0.0, "value": 22.0 }, { "time": 2.0, "value": 26.0 }] }
+                ] }]
+            }
+        }"#;
+        let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset::new(document, buffers, images, None)));
+        let mut world = World::default();
+        while scene.load_batch(&mut world, 10) {}
+        let weather = |world: &World| *world.get_entities::<Weather>()[0];
+
+        scene.pose(&mut world, 0, 1.5);
+        let w = weather(&world);
+        assert_eq!((w.target.rain, w.current.rain), (0.75, 0.75), "target and current follow the curve");
+        assert!((w.time.unwrap().hour - 1.0).abs() < 1e-4, "past midnight wraps: {:?}", w.time);
+
+        scene.reset_animation(&mut world);
+        let w = weather(&world);
+        assert_eq!(w.target.rain, 0.0);
+        assert_eq!(w.time.unwrap().hour, 10.0);
+    }
+
+    #[test]
     fn pointers_round_trip() {
         for target in [
             Target::Translation(3),
@@ -900,6 +1074,8 @@ mod tests {
             Target::Particles(29, ParticleProperty::SpawnRate),
             Target::CameraFov(1),
             Target::ActiveCamera,
+            Target::Weather(WeatherProperty::Hour),
+            Target::Weather(WeatherProperty::FogColor),
         ] {
             assert_eq!(Target::parse(&target.pointer()), Some(target));
         }
