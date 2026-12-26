@@ -54,8 +54,10 @@ struct CloudParams {
     sun_illuminance: [f32; 4],
     wind: [f32; 4],
     /// x: most steps through the layer; y: side of the blocks one pixel of is marched per frame;
-    /// z: `CloudVolume`s in `volumes`; w: the weather's rain (`environment::wetness`).
+    /// z: `CloudVolume`s in `volumes`; w: the weather's rain or snow (`WeatherState::rain`).
     march: [f32; 4],
+    /// A lightning flash (`environment::lightning`): centre x, z (world), radius, radiance; 0 none.
+    flash: [f32; 4],
     /// Per `CloudVolume`: centre x, z (world), radius, coverage; then precipitation.
     volumes: [[f32; 4]; 2 * MAX_VOLUMES],
 }
@@ -139,6 +141,8 @@ pub struct CloudsPass {
     targets: Option<((u32, u32), [Target; 2])>,
     /// How far (m) the wind has carried the clouds, wrapped to the weather map.
     wind: [f64; 2],
+    /// Lightning lit the clouds last frame.
+    flashed: bool,
     /// The shadow map's centre (world xz) when it was last rendered, and frames since.
     shadow: (Option<[f64; 2]>, u32),
 }
@@ -173,6 +177,7 @@ impl CloudsPass {
             gpu: None,
             targets: None,
             wind: [0.0; 2],
+            flashed: false,
             shadow: (None, 0),
         };
         (pass, output_id)
@@ -277,7 +282,7 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
     let clouds = environment::clouds(world);
     let wind = [wind[0] as f32, wind[1] as f32, clouds.map_or(0.0, |c| c.coverage), if fresh { 1.0 } else { 0.0 }];
     let (Some(_), Some((sun, illuminance))) = (clouds, first_sun(world)) else {
-        return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4], volumes: [[0.0; 4]; 2 * MAX_VOLUMES] };
+        return CloudParams { sun: [0.0, 1.0, 0.0, 0.0], sun_illuminance: [0.0; 4], wind, march: [0.0; 4], flash: [0.0; 4], volumes: [[0.0; 4]; 2 * MAX_VOLUMES] };
     };
     let mut volumes = [[0.0; 4]; 2 * MAX_VOLUMES];
     let storms = world.get_entities::<CloudVolume>();
@@ -285,16 +290,21 @@ fn cloud_params(world: &World, wind: [f64; 2], fresh: bool) -> CloudParams {
         volumes[2 * i] = [v.center.x as f32, v.center.y as f32, v.radius, v.coverage];
         volumes[2 * i + 1] = [v.precipitation, 0.0, 0.0, 0.0];
     }
-    let rain = environment::wetness(world)[1];
+    // The weather's own, not a local storm's: those shape their clouds themselves.
+    let rain = world.get_entities::<environment::Weather>().first().map_or(0.0, |w| w.current.rain);
     let march = [0.0, 0.0, storms.len().min(MAX_VOLUMES) as f32, rain];
-    CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march, volumes }
+    let eye = crate::camera::active(world).map_or(ultraviolet::DVec3::zero(), |c| c.eye);
+    let flash = environment::lightning(world).map_or([0.0; 4], |f| {
+        [(eye.x + f64::from(f.offset[0])) as f32, (eye.z + f64::from(f.offset[1])) as f32, f.radius, f.radiance]
+    });
+    CloudParams { sun: [sun.x, sun.y, sun.z, 1.0], sun_illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], wind, march, flash, volumes }
 }
 
 /// Toward the first sky light, and its illuminance at the ground.
 fn first_sun(world: &World) -> Option<(Vec3, Vec3)> {
     let light = environment::sky_lights(world).first().copied()?;
     let direction = light.direction.normalized();
-    Some((-direction, atmosphere::ground_color(light.color, direction) * light.intensity))
+    Some((-direction, atmosphere::ground_color(light.color, direction, environment::aerosols(world)) * light.intensity))
 }
 
 fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 3], workgroup: [u32; 3]) {
@@ -361,6 +371,12 @@ impl Pass for CloudsPass {
         let mut params = cloud_params(world, self.wind, fresh);
         params.march[0] = steps as f32;
         params.march[1] = checker as f32;
+        // A flash outruns the history: march every pixel while it lights the clouds and once after.
+        let flashing = params.flash[3] > 0.0;
+        if flashing || self.flashed {
+            params.wind[3] = 1.0;
+        }
+        self.flashed = flashing;
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
         let sun = Vec3::new(params.sun[0], params.sun[1], params.sun[2]);
@@ -407,7 +423,7 @@ impl Pass for CloudsPass {
             ],
         );
         dispatch(encoder, &gpu.march, &march, [size.0, size.1, 1], [8, 8, 1]);
-        let rows = if fresh { PANORAMA_SIZE.1 } else { PANORAMA_SIZE.1 / 8 };
+        let rows = if params.wind[3] > 0.0 { PANORAMA_SIZE.1 } else { PANORAMA_SIZE.1 / 8 };
         let panorama = group(
             &gpu.panorama,
             &[

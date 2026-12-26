@@ -330,7 +330,7 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
         if let Some(kind) = options.weather {
             weather.target = kind.target();
             weather.current = weather.target;
-            weather.wetness = Weather::new(kind).wetness;
+            (weather.wetness, weather.snow_cover) = (Weather::new(kind).wetness, Weather::new(kind).snow_cover);
         }
     }
 

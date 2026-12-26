@@ -469,13 +469,14 @@ impl Pass for LightUploadPass {
         let shadowed = ShadowedLights::new(count, ranked.into_iter().map(|(_, slot)| slot), mask_lights);
         *self.shadow_casters.lock().expect("shadow_casters poisoned") = slots;
 
+        let aerosols = crate::environment::aerosols(world);
         let sky_lights: Vec<GpuSkyLight> = crate::environment::sky_lights(world)
             .iter()
             .take(MAX_SKY_LIGHTS)
             .map(|l| GpuSkyLight {
                 direction_vs: dir_to_vs(l.direction.normalized()),
                 intensity: l.intensity,
-                color: crate::atmosphere::ground_color(l.color, l.direction.normalized()).into(),
+                color: crate::atmosphere::ground_color(l.color, l.direction.normalized(), aerosols).into(),
                 _pad: 0.0,
             })
             .collect();

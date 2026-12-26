@@ -1503,9 +1503,9 @@ fn remove_recovery(scene: &Path) {
 }
 
 /// Keeps the world's one `Weather` in line with `value`. It changes itself every tick (the clock
-/// runs, `current` blends, surfaces soak and dry), so an edit is written into it: the clock keeps its
-/// hour and the wetness its value unless that itself was edited, and `current` and `clock` carry on. The scene loader adds the file's
-/// own too.
+/// runs, `current` blends, surfaces soak, dry and snow over), so an edit is written into it: the
+/// clock keeps its hour and the wetness and snow cover their values unless that itself was edited,
+/// and `current` and `clock` carry on. The scene loader adds the file's own too.
 fn sync_weather(engine: &mut Engine, value: Option<Weather>, pushed: &mut Option<Weather>) {
     let mut world = engine.world();
     let keys: Vec<_> = world.get_entity_handles::<Weather>().iter().map(|h| h.id).collect();
@@ -1520,7 +1520,8 @@ fn sync_weather(engine: &mut Engine, value: Option<Weather>, pushed: &mut Option
             Some(live) => {
                 let time = if pushed.is_none_or(|p| p.time != value.time) { value.time } else { live.time };
                 let wetness = if pushed.is_none_or(|p| p.wetness != value.wetness) { value.wetness } else { live.wetness };
-                *live = Weather { time, wetness, current: live.current, clock: live.clock, ..value };
+                let snow_cover = if pushed.is_none_or(|p| p.snow_cover != value.snow_cover) { value.snow_cover } else { live.snow_cover };
+                *live = Weather { time, wetness, snow_cover, current: live.current, clock: live.clock, ..value };
             }
             None => {
                 world.add_entity(value);

@@ -24,6 +24,8 @@ struct CloudParams {
     // x: most steps through the layer; y: side of the blocks one pixel of is marched per frame;
     // z: storms in `volumes`; w: the weather's rain (0 … 1).
     march: vec4<f32>,
+    // A lightning flash: centre x, z (world), radius (m), radiance (nits); w 0 for none.
+    flash: vec4<f32>,
     // Per storm (rendering::clouds::CloudVolume): centre x, z (world), radius, coverage; then
     // precipitation.
     volumes: array<vec4<f32>, 16>,
@@ -84,6 +86,8 @@ const SHADOW_STEPS: u32 = 32u;
 const SHADOW_MARCH: f32 = 10000.0;
 // Sky light scattered in, as a share of the sky's radiance (the rest is shadowed by cloud above).
 const AMBIENT: f32 = 0.6;
+// A lightning flash's tint: bluish white.
+const FLASH_COLOR: vec3<f32> = vec3f(0.8, 0.87, 1.0);
 // What the base of a full overcast still gets of the sky's light, from the cloud above it.
 const OVERCAST_BASE: f32 = 0.5;
 // Stored where geometry hides every full-resolution pixel: never reprojected or upsampled.
@@ -340,7 +344,12 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
         // dimmer, the more so the fuller the cover.
         let sky = mix(horizon, zenith, saturate(h));
         let grey = vec3f(dot(sky, vec3f(0.2126, 0.7152, 0.0722)) * OVERCAST_BASE);
-        let ambient = mix(sky, grey, params.wind.z * (1.0 - saturate(h))) * AMBIENT;
+        var ambient = mix(sky, grey, params.wind.z * (1.0 - saturate(h))) * AMBIENT;
+        if params.flash.w > 0.0 {
+            // Lightning lights the cloud from inside, fading over its radius.
+            let r = distance(pos.xz, params.flash.xy) / params.flash.z;
+            ambient += FLASH_COLOR * (params.flash.w * exp(-r * r));
+        }
         let source = sun * sun_scattering(pos, planet_pos, phases, d) + ambient;
         // Scattering = extinction (albedo 1): the step's in-scattering, integrated exactly.
         let absorbed = transmittance * (1.0 - step_transmittance);

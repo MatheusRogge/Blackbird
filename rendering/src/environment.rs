@@ -7,7 +7,7 @@ use engine_core::{entity::Entity, world::World};
 use ultraviolet::{Mat4, Vec3};
 
 use crate::{
-    clouds::Clouds,
+    clouds::{CloudVolume, Clouds},
     fog::HeightFog,
     light::SkyLight,
     particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleRender},
@@ -104,10 +104,11 @@ pub enum WeatherKind {
     Overcast,
     Rain,
     Storm,
+    Snow,
 }
 
 impl WeatherKind {
-    pub const ALL: [Self; 5] = [Self::Clear, Self::Cloudy, Self::Overcast, Self::Rain, Self::Storm];
+    pub const ALL: [Self; 6] = [Self::Clear, Self::Cloudy, Self::Overcast, Self::Rain, Self::Storm, Self::Snow];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -116,6 +117,7 @@ impl WeatherKind {
             Self::Overcast => "overcast",
             Self::Rain => "rain",
             Self::Storm => "storm",
+            Self::Snow => "snow",
         }
     }
 
@@ -124,14 +126,15 @@ impl WeatherKind {
     }
 
     pub fn target(self) -> WeatherState {
-        let (coverage, humidity, rain, wind) = match self {
-            Self::Clear => (0.2, 0.3, 0.0, 5.0),
-            Self::Cloudy => (0.45, 0.5, 0.0, 10.0),
-            Self::Overcast => (0.8, 0.75, 0.0, 15.0),
-            Self::Rain => (0.9, 0.9, 0.6, 20.0),
-            Self::Storm => (1.0, 0.95, 1.0, 30.0),
+        let (coverage, humidity, rain, wind, gustiness, temperature) = match self {
+            Self::Clear => (0.2, 0.3, 0.0, 5.0, 0.2, 22.0),
+            Self::Cloudy => (0.45, 0.5, 0.0, 10.0, 0.3, 18.0),
+            Self::Overcast => (0.8, 0.75, 0.0, 15.0, 0.25, 14.0),
+            Self::Rain => (0.9, 0.9, 0.6, 20.0, 0.4, 12.0),
+            Self::Storm => (1.0, 0.95, 1.0, 30.0, 0.8, 20.0),
+            Self::Snow => (0.85, 0.85, 0.5, 8.0, 0.3, -4.0),
         };
-        WeatherState { coverage, humidity, rain, wind }
+        WeatherState { coverage, humidity, rain, wind, gustiness, temperature, turbidity: 1.0 }
     }
 
     /// The preset `state` is exactly, if any.
@@ -141,17 +144,31 @@ impl WeatherKind {
 }
 
 /// The weather's conditions, the ones that blend.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeatherState {
     /// Share of the sky the clouds cover (0..1); 0: no clouds.
     pub coverage: f32,
-    /// 0..1: the air's moisture at the warmest hour; with the clock, rain and wind it makes the fog
-    /// (`Weather::fog_density`).
+    /// 0..1: relative humidity at `temperature`; it rises as the air cools (`Weather::relative_humidity`)
+    /// and makes the fog (`Weather::fog_density`).
     pub humidity: f32,
-    /// 0..1: how hard it rains (`rain`).
+    /// 0..1: how hard it rains, or snows when cold (`rain`, `Weather::snow`).
     pub rain: f32,
     /// m/s, toward `Weather::wind_direction`: carries the clouds and slants the rain.
     pub wind: f32,
+    /// 0..1: how much the wind near the ground surges and lulls around `wind` (`Weather::gust`).
+    pub gustiness: f32,
+    /// °C, the day's mean air temperature, which the clock swings around (`Weather::temperature`).
+    pub temperature: f32,
+    /// Dust, smoke and pollution in the air, as a share of clean air's (1): milkier skies, a
+    /// dimmer, redder sun (`Weather::aerosols`).
+    pub turbidity: f32,
+}
+
+/// Calm: no clouds, rain or wind, dry, mild.
+impl Default for WeatherState {
+    fn default() -> Self {
+        Self { coverage: 0.0, humidity: 0.0, rain: 0.0, wind: 0.0, gustiness: 0.0, temperature: 15.0, turbidity: 1.0 }
+    }
 }
 
 impl WeatherState {
@@ -162,6 +179,9 @@ impl WeatherState {
             humidity: mix(self.humidity, to.humidity),
             rain: mix(self.rain, to.rain),
             wind: mix(self.wind, to.wind),
+            gustiness: mix(self.gustiness, to.gustiness),
+            temperature: mix(self.temperature, to.temperature),
+            turbidity: mix(self.turbidity, to.turbidity),
         }
     }
 }
@@ -186,15 +206,18 @@ pub struct Weather {
     /// 0..1: how wet every surface is, at least, with ripples on upward ones while it rains. It
     /// soaks up in the rain and dries in sun, wind and dry air (`tick`).
     pub wetness: f32,
+    /// 0..1: how deep the snow lies on upward surfaces. It gathers while it snows and melts above
+    /// 0 °C into wetness (`tick`).
+    pub snow_cover: f32,
     /// Seconds the weather has run, the rain's simulation clock.
     pub clock: f64,
 }
 
 impl Weather {
-    /// Already at `kind`'s preset, soaked if it rains.
+    /// Already at `kind`'s preset, soaked if it rains, snowed over if it snows.
     pub fn new(kind: WeatherKind) -> Self {
         let target = kind.target();
-        Self {
+        let mut w = Self {
             time: Some(TimeOfDay::default()),
             target,
             current: target,
@@ -203,28 +226,96 @@ impl Weather {
             fog_falloff: 0.002,
             fog_height: 0.0,
             fog_color: Vec3::zero(),
-            wetness: if target.rain > 0.0 { 1.0 } else { 0.0 },
+            wetness: 0.0,
+            snow_cover: 0.0,
             clock: 0.0,
+        };
+        if target.rain > 0.0 {
+            w.wetness = 1.0 - w.snow();
+            w.snow_cover = w.snow();
         }
+        w
     }
 
-    /// The share of the surfaces' wetness that dries each second now: faster in sun, wind and dry
-    /// air, slowly on a still, humid night.
+    /// The share of the surfaces' wetness that dries each second now: faster in sun, wind, warm and
+    /// dry air, slowly on a still, humid or cold night.
     fn drying(&self) -> f32 {
         let sun = self.time.map_or(0.3, |t| t.sun_direction().y.max(0.0));
-        DRYING * (0.2 + sun + self.current.wind.max(0.0) / 10.0) * (1.0 - 0.8 * self.current.humidity)
+        let warmth = (0.25 + self.temperature() / 20.0).clamp(0.1, 2.0);
+        let dryness = 1.0 - 0.8 * self.relative_humidity().min(1.0);
+        DRYING * (0.2 + sun + self.current.wind.max(0.0) / 10.0) * warmth * dryness
+    }
+
+    /// °C now: the day's mean, swung by the clock up to `DIURNAL_SWING` warmer mid-afternoon and
+    /// colder before dawn, less under cloud, which holds the warmth in and the sun out.
+    pub fn temperature(&self) -> f32 {
+        let swing = DIURNAL_SWING * (1.0 - 0.7 * self.current.coverage);
+        let day = self.time.map_or(0.0, |t| (std::f32::consts::TAU * (t.hour - WARMEST_HOUR) / 24.0).cos());
+        self.current.temperature + swing * day
+    }
+
+    /// Relative humidity now: `humidity` at the mean temperature, carried to the current one with
+    /// the same moisture (Magnus), plus what the rain adds. Past 1 the air is saturated.
+    pub fn relative_humidity(&self) -> f32 {
+        let saturation = |t: f32| (17.62 * t / (243.12 + t)).exp();
+        let c = self.current;
+        c.humidity * saturation(c.temperature) / saturation(self.temperature()) + RAIN_MOISTURE * c.rain
+    }
+
+    /// The air's aerosols as a share of clean air's: `turbidity`, swollen up to threefold as the air
+    /// nears saturation (they draw water) and halved by full rain (it washes them out).
+    pub fn aerosols(&self) -> f32 {
+        let swelling = 1.0 + 2.0 * smoothstep(0.6, 1.0, self.relative_humidity().min(1.0));
+        self.current.turbidity.max(0.0) * swelling * (1.0 - 0.5 * self.current.rain.clamp(0.0, 1.0))
+    }
+
+    /// 0..1: how thundery the weather is: heavy, warm rain under full cover.
+    pub fn storminess(&self) -> f32 {
+        let c = self.current;
+        smoothstep(0.6, 1.0, c.rain) * smoothstep(0.8, 1.0, c.coverage) * smoothstep(5.0, 15.0, self.temperature())
+    }
+
+    /// The lightning flashing now, if any: at full storminess one every `FLASH_INTERVAL` s on
+    /// average, at times and places drawn from the weather's clock (so a replay flashes alike),
+    /// each a few strokes over half a second somewhere 1 to 8 km from the camera.
+    pub fn lightning(&self) -> Option<Flash> {
+        let chance = self.storminess() * FLASH_SLOT / FLASH_INTERVAL;
+        let slot = (self.clock / f64::from(FLASH_SLOT)).floor();
+        let key = slot as i64 as u64;
+        if chance <= 0.0 || unit_hash(key.wrapping_mul(3)) >= chance {
+            return None;
+        }
+        let t = (self.clock - slot * f64::from(FLASH_SLOT)) as f32;
+        let strokes = [(0.0, 1.0), (0.09, 0.5 + 0.5 * unit_hash(key ^ 0x51)), (0.22, 0.3 + 0.7 * unit_hash(key ^ 0xa7))];
+        let brightness: f32 = strokes.iter().filter(|&&(at, _)| t >= at).map(|&(at, amplitude)| amplitude * (-(t - at) / STROKE_DECAY).exp()).sum();
+        if brightness < 0.01 {
+            return None;
+        }
+        let angle = unit_hash(key.wrapping_mul(3) + 1) * std::f32::consts::TAU;
+        let distance = 1000.0 + 7000.0 * unit_hash(key.wrapping_mul(3) + 2);
+        Some(Flash { offset: [angle.cos() * distance, angle.sin() * distance], radius: FLASH_RADIUS, radiance: FLASH_RADIANCE * brightness })
+    }
+
+    /// 0..1: how heavy the frost is: on surfaces below freezing in air near saturation, as on clear
+    /// still nights; gone as soon as the air warms.
+    pub fn frost(&self) -> f32 {
+        smoothstep(1.0, -3.0, self.temperature()) * smoothstep(0.8, 1.0, self.relative_humidity())
+    }
+
+    /// 0..1: how much of the precipitation falls as snow: all of it at 0 °C and below, sleet up to
+    /// `SLEET` °C, rain above.
+    pub fn snow(&self) -> f32 {
+        smoothstep(SLEET, 0.0, self.temperature())
     }
 
     /// Fog extinction per metre at `fog_height` the conditions make now: a haze in humid air, mist
-    /// in the rain, and fog where the air saturates, which it nears as it cools toward dawn and
-    /// which wind breaks up.
+    /// in the rain, and fog where the air saturates, which it nears as it cools toward dawn (most
+    /// under a clear sky) and which wind breaks up.
     pub fn fog_density(&self) -> f32 {
-        let WeatherState { humidity, rain, wind, .. } = self.current;
-        // 1 at dawn, the coolest hour, 0 mid-afternoon; between without a clock.
-        let cool = self.time.map_or(0.5, |t| 0.5 + 0.5 * (std::f32::consts::TAU * (t.hour - 5.0) / 24.0).cos());
-        let relative = humidity + DEW_SWING * cool + RAIN_MOISTURE * rain;
+        let WeatherState { rain, wind, .. } = self.current;
+        let relative = self.relative_humidity();
         let saturated = smoothstep(SATURATION, 1.0, relative) * (-wind.max(0.0) / CALM_WIND).exp();
-        HAZE * humidity + RAIN_MIST * rain + SATURATED_FOG * saturated
+        HAZE * relative.min(1.0) + RAIN_MIST * rain + SATURATED_FOG * saturated
     }
 
     /// The hue the fog's haze gives sunlight travelling along `direction` (unit): its transmittance
@@ -244,10 +335,20 @@ impl Weather {
         t / t.dot(LUMINANCE)
     }
 
-    /// The wind as m/s along world x and z.
-    fn wind(&self) -> [f32; 2] {
+    /// The wind as m/s along world x and z, `gusts` folded in or the steady mean.
+    fn wind(&self, gusts: bool) -> [f32; 2] {
+        let speed = self.current.wind * if gusts { self.gust() } else { 1.0 };
         let (s, c) = self.wind_direction.to_radians().sin_cos();
-        [c * self.current.wind, s * self.current.wind]
+        [c * speed, s * speed]
+    }
+
+    /// What the ground wind is now as a share of `wind`: lulls a little below it and surges up to
+    /// 1 + 1.25 × `gustiness` above, in uneven gusts some seconds apart on the weather's clock.
+    pub fn gust(&self) -> f32 {
+        let t = self.clock;
+        let wave = 0.5 * (t * 0.31).sin() + 0.3 * (t * 0.73 + 1.3).sin() + 0.2 * (t * 1.9 + 4.1).sin();
+        let surge = ((wave as f32 + 1.0) * 0.5).powi(3);
+        1.0 + self.current.gustiness.clamp(0.0, 1.0) * (1.5 * surge - 0.25)
     }
 }
 
@@ -262,8 +363,13 @@ impl Entity for Weather {
         // 95 % of the way in `transition`.
         let t = if self.transition > 0.0 { 1.0 - (-3.0 * delta / self.transition).exp() } else { 1.0 };
         self.current = self.current.lerp(self.target, t);
-        // Wetness decays exactly over the step, so a long one can't overshoot.
-        self.wetness = (self.wetness * (-self.drying() * delta).exp() + SOAKING * self.current.rain * delta).clamp(0.0, 1.0);
+        // Wetness decays exactly over the step, so a long one can't overshoot. Snow doesn't soak.
+        let soaking = SOAKING * self.current.rain * (1.0 - self.snow());
+        // Snow gathers while it snows and melts above freezing, the meltwater wetting the surfaces.
+        let gathered = SNOW_GATHER * self.current.rain * self.snow() * delta;
+        let melted = self.snow_cover * (1.0 - (-MELTING * self.temperature().max(0.0) * delta).exp());
+        self.snow_cover = (self.snow_cover - melted + gathered).clamp(0.0, 1.0);
+        self.wetness = (self.wetness * (-self.drying() * delta).exp() + soaking * delta + melted).clamp(0.0, 1.0);
         if let Some(time) = &mut self.time {
             time.advance(delta);
         }
@@ -274,6 +380,10 @@ impl Entity for Weather {
 /// Wetness full rain adds per second: soaked in about a minute. Real seconds, like `transition`,
 /// not the clock's hours.
 const SOAKING: f32 = 1.0 / 60.0;
+/// Snow cover full snowfall adds per second: deep in about five minutes. Real seconds.
+const SNOW_GATHER: f32 = 1.0 / 300.0;
+/// Share of the snow cover that melts per second per °C above freezing.
+const MELTING: f32 = 1.0 / 3000.0;
 /// Share of the wetness that dries per second, before sun, wind and humidity.
 const DRYING: f32 = 1.0 / 300.0;
 /// Fog per metre in fully humid air that isn't saturated.
@@ -282,8 +392,12 @@ const HAZE: f32 = 0.0002;
 const RAIN_MIST: f32 = 0.0005;
 /// Fog per metre of saturated, still air: about 100 m of visibility.
 const SATURATED_FOG: f32 = 0.03;
-/// Relative humidity the air gains cooling from mid-afternoon to dawn.
-const DEW_SWING: f32 = 0.15;
+/// °C the clock swings the temperature above and below the day's mean under a clear sky.
+const DIURNAL_SWING: f32 = 6.0;
+/// Hour of the day's warmest air (and, twelve hours off, its coldest).
+const WARMEST_HOUR: f32 = 15.0;
+/// °C up to which precipitation is partly snow.
+const SLEET: f32 = 2.0;
 /// Relative humidity full rain adds.
 const RAIN_MOISTURE: f32 = 0.1;
 /// Relative humidity where fog starts to form, full at 1.
@@ -339,7 +453,8 @@ pub fn max_exposure(world: &World) -> Option<f32> {
 /// The clouds the weather makes, if it has any.
 pub fn clouds(world: &World) -> Option<Clouds> {
     let w = weather(world).filter(|w| w.current.coverage > 0.0)?;
-    Some(Clouds { coverage: w.current.coverage, wind: w.wind() })
+    // Gusts are the ground's; the cloud layer drifts with the steady wind.
+    Some(Clouds { coverage: w.current.coverage, wind: w.wind(false) })
 }
 
 /// The weather's height fog, if it has any.
@@ -350,22 +465,92 @@ pub fn fog(world: &World) -> Option<HeightFog> {
     Some(HeightFog { density, height_falloff: w.fog_falloff, height: w.fog_height, color: w.fog_color })
 }
 
-/// The weather's wetness and rain (0..1 each), 0 without a `Weather`.
+/// The weather's wetness and liquid rain (0..1 each; snow makes no ripples) where the camera is,
+/// local storms included (`storm_rain`); 0 without a `Weather`.
 pub fn wetness(world: &World) -> [f32; 2] {
-    weather(world).map_or([0.0; 2], |w| [w.wetness, w.current.rain])
+    let Some(w) = weather(world) else { return [0.0; 2] };
+    let storm = storm_rain(world);
+    // shortcut: under a storm surfaces are wet at once rather than soaking (`tick` can't see the
+    // camera); track a per-storm wetness if walking into one needs to show it soak.
+    let wetness = w.wetness.max(storm * (1.0 - w.snow()));
+    [wetness, w.current.rain.max(storm) * (1.0 - w.snow())]
+}
+
+/// The weather's snow cover and frost (0..1 each), 0 without a `Weather`.
+pub fn snow_cover(world: &World) -> [f32; 2] {
+    weather(world).map_or([0.0; 2], |w| [w.snow_cover, w.frost()])
+}
+
+/// The most rain a local storm (`CloudVolume`) drops on the camera: its precipitation, full over
+/// its inner part and fading toward its edge as the clouds' storms do; 0 outside every storm.
+pub fn storm_rain(world: &World) -> f32 {
+    let eye = crate::camera::active(world).map_or(ultraviolet::DVec3::zero(), |c| c.eye);
+    world
+        .get_entities::<CloudVolume>()
+        .iter()
+        .map(|v| {
+            let d = (eye.x - v.center.x).hypot(eye.z - v.center.y) as f32;
+            // clouds.wgsl's edge with the weather map's mean coverage.
+            v.precipitation.clamp(0.0, 1.0) * smoothstep(0.0, 1.0, (1.0 - d / v.radius.max(1.0)) * 2.0 - 0.3)
+        })
+        .fold(0.0, f32::max)
 }
 
 /// Wind (m/s) at which plants sway as much as their material's `wind` says.
 const SWAY_WIND: f32 = 10.0;
-/// The most plants sway, in multiples of their material's `wind`.
-const MAX_SWAY: f32 = 3.0;
+/// The most plants sway in the steady wind, in multiples of their material's `wind`; gusts add to it.
+const MAX_SWAY: f32 = 2.0;
+
+/// The weather's aerosols as a share of clean air's, what the sky and sunlight pass through
+/// (`atmosphere`): `Weather::aerosols` in steps of `AEROSOL_STEP`, so the sky's tables are rebuilt
+/// only when it moves a step; 1 without a `Weather`.
+pub fn aerosols(world: &World) -> f32 {
+    weather(world).map_or(1.0, |w| (w.aerosols() / AEROSOL_STEP).round() * AEROSOL_STEP)
+}
+
+const AEROSOL_STEP: f32 = 1.0 / 16.0;
+
+/// A lightning flash lighting the clouds from inside (`pass::clouds`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flash {
+    /// Metres along world x and z from the camera.
+    pub offset: [f32; 2],
+    /// Metres over which its light fades.
+    pub radius: f32,
+    /// Nits it adds to the clouds' light at its centre.
+    pub radiance: f32,
+}
+
+/// The weather's lightning flashing now, if any (`Weather::lightning`).
+pub fn lightning(world: &World) -> Option<Flash> {
+    weather(world)?.lightning()
+}
+
+/// Seconds per chance of a flash.
+const FLASH_SLOT: f32 = 1.0;
+/// Mean seconds between flashes at full storminess.
+const FLASH_INTERVAL: f32 = 8.0;
+/// Seconds a stroke's light takes to fall to 1/e.
+const STROKE_DECAY: f32 = 0.04;
+const FLASH_RADIUS: f32 = 2500.0;
+/// Nits a flash's first stroke adds to the clouds at its centre.
+const FLASH_RADIANCE: f32 = 600.0;
+
+/// `key` hashed to 0..1 (SplitMix64).
+fn unit_hash(key: u64) -> f32 {
+    let mut z = key.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+}
 
 /// What plants sway by: downwind in world x and z, as long as the wind's strength relative to
-/// `SWAY_WIND`. Without a `Weather`, a steady breeze toward +X+Z at strength 1.
+/// `SWAY_WIND` (capped at `MAX_SWAY`) times its gusts. Without a `Weather`, a steady breeze toward
+/// +X+Z at strength 1.
 pub fn sway(world: &World) -> [f32; 2] {
     weather(world).map_or([0.8, 0.6], |w| {
         let (s, c) = w.wind_direction.to_radians().sin_cos();
-        let strength = (w.current.wind / SWAY_WIND).min(MAX_SWAY);
+        let strength = (w.current.wind / SWAY_WIND).min(MAX_SWAY) * w.gust();
         [c * strength, s * strength]
     })
 }
@@ -374,30 +559,43 @@ pub fn sway(world: &World) -> [f32; 2] {
 const RAIN_DROPS: u32 = 40_000;
 /// Metres the rain falls each second.
 const RAIN_SPEED: f32 = 9.0;
+/// Metres snowflakes fall each second.
+const SNOW_SPEED: f32 = 1.2;
+/// Metres a drop or flake falls through the box before it dies.
+const FALL_HEIGHT: f32 = 15.0;
 
-/// The weather's rain: streaks falling in a box around the camera (`ParticleEmitter::follow_camera`,
-/// raised to `eye_y`), slanted by the wind, dying on visible surfaces. `None` while neither it nor
-/// its target rains; its spawn rate follows `current.rain`, so it thins and stops as that falls.
+/// The weather's rain, or snow when cold (`Weather::snow`, sleet between): streaks, or slow
+/// drifting flakes, falling in a box around the camera (`ParticleEmitter::follow_camera`, raised
+/// to `eye_y`), slanted by the wind, dying on visible surfaces. `None` while neither it nor its
+/// target rains nor a local storm over the camera (`storm_rain`); its spawn rate follows the
+/// heavier of `current.rain` and the storm's, so it thins and stops as that falls.
 pub fn rain(world: &World, eye_y: f32) -> Option<ParticleEmitter> {
-    let w = weather(world).filter(|w| w.current.rain.max(w.target.rain) > 0.0)?;
-    let [x, z] = w.wind();
-    // Drops lean with the wind, up to about 20°.
-    let lean = 3.0 / w.current.wind.max(3.0);
-    let lifetime = [1.4, 1.7];
+    let storm = storm_rain(world);
+    let w = weather(world).filter(|w| w.current.rain.max(w.target.rain).max(storm) > 0.0)?;
+    let falling = w.current.rain.max(storm);
+    let [x, z] = w.wind(true);
+    let snow = w.snow();
+    let mix = |rain: f32, snow_value: f32| rain + (snow_value - rain) * snow;
+    // Drops lean with the wind, up to about 20°; flakes go with it.
+    let lean = mix(3.0 / x.hypot(z).max(3.0), 1.0);
+    let fall = mix(RAIN_SPEED, SNOW_SPEED);
+    let lifetime = [0.85 * FALL_HEIGHT / fall, FALL_HEIGHT / fall];
+    // Spawned upwind by half their drift, so they pass the camera halfway through their life.
+    let upwind = -0.5 * lifetime[1] * lean;
     Some(ParticleEmitter {
-        transform: Mat4::from_translation(Vec3::new(0.0, eye_y + 6.0, 0.0)),
+        transform: Mat4::from_translation(Vec3::new(x * upwind, eye_y + 6.0, z * upwind)),
         shape: EmitterShape::Box { half_extents: Vec3::new(15.0, 8.0, 15.0), shear: Default::default() },
         count: RAIN_DROPS,
-        spawn_rate: w.current.rain.clamp(0.0, 1.0) * RAIN_DROPS as f32 / lifetime[1],
+        spawn_rate: falling.clamp(0.0, 1.0) * RAIN_DROPS as f32 / lifetime[1],
         lifetime,
-        size: [0.0012, 0.0025],
-        velocity: Vec3::new(x * lean, -RAIN_SPEED, z * lean),
-        turbulence: 0.15,
-        color: Vec3::new(0.75, 0.8, 0.9),
-        opacity: 0.2,
+        size: [mix(0.0012, 0.004), mix(0.0025, 0.01)],
+        velocity: Vec3::new(x * lean, -fall, z * lean),
+        turbulence: mix(0.15, 0.6),
+        color: Vec3::new(mix(0.75, 0.9), mix(0.8, 0.92), mix(0.9, 0.95)),
+        opacity: mix(0.2, 0.7),
         collision: ParticleCollision::Kill,
-        render: ParticleRender::Streak,
-        stretch: 0.035,
+        render: if snow > 0.5 { ParticleRender::Disc } else { ParticleRender::Streak },
+        stretch: mix(0.035, 0.0),
         follow_camera: true,
         time: w.clock,
         ..Default::default()
@@ -462,13 +660,17 @@ mod tests {
 
     #[test]
     fn humid_still_air_fogs_at_dawn_and_clears_by_afternoon_or_in_wind() {
-        let at = |hour, wind| {
-            let state = WeatherState { humidity: 0.85, wind, ..Default::default() };
-            Weather { time: Some(TimeOfDay { hour, ..Default::default() }), current: state, ..Weather::default() }.fog_density()
+        let weather = |hour, wind, coverage| {
+            let state = WeatherState { humidity: 0.85, wind, coverage, ..Default::default() };
+            Weather { time: Some(TimeOfDay { hour, ..Default::default() }), current: state, ..Weather::default() }
         };
-        assert!(at(5.0, 0.0) > 0.02, "dense at dawn: {}", at(5.0, 0.0));
-        assert!((at(17.0, 0.0) - HAZE * 0.85).abs() < 1e-6, "haze only by afternoon: {}", at(17.0, 0.0));
-        assert!(at(5.0, 15.0) < 0.001, "wind breaks it up: {}", at(5.0, 15.0));
+        let at = |hour, wind| weather(hour, wind, 0.0).fog_density();
+        assert!(at(4.0, 0.0) > 0.02, "dense at dawn: {}", at(4.0, 0.0));
+        assert!(at(15.0, 0.0) < HAZE, "haze only by afternoon: {}", at(15.0, 0.0));
+        assert!(at(4.0, 15.0) < 0.001, "wind breaks it up: {}", at(4.0, 15.0));
+        let (clear, covered) = (weather(3.0, 0.0, 0.0), weather(3.0, 0.0, 1.0));
+        assert!(clear.temperature() < covered.temperature() && covered.temperature() < 15.0, "{} {}", clear.temperature(), covered.temperature());
+        assert!(clear.relative_humidity() > covered.relative_humidity() && clear.relative_humidity() > 1.0, "a clear night cools to saturation");
         let overcast = Weather { current: WeatherKind::Overcast.target(), ..Weather::default() };
         assert!(overcast.fog_density() < 0.0002, "presets keep their light haze: {}", overcast.fog_density());
     }
@@ -491,6 +693,120 @@ mod tests {
         let sunny = dry_after(WeatherKind::Clear.target(), 12.0);
         let night = dry_after(WeatherState { humidity: 0.9, ..Default::default() }, 0.0);
         assert!(sunny < 0.4 && night > 0.8, "sunny noon {sunny}, still humid night {night}");
+    }
+
+    #[test]
+    fn cold_precipitation_falls_as_slow_flakes_that_neither_soak_nor_ripple() {
+        let mut world = World::default();
+        let key = world.add_entity(Weather { time: None, ..Weather::new(WeatherKind::Snow) });
+        let w = world.get_entity::<Weather>(key).unwrap();
+        assert_eq!((w.snow(), w.wetness), (1.0, 0.0), "snowing, and dry");
+        let flakes = rain(&world, 0.0).unwrap();
+        assert!((flakes.velocity.y + SNOW_SPEED).abs() < 1e-4 && flakes.render == ParticleRender::Disc, "{flakes:?}");
+        let mid = flakes.transform.cols[3].xyz() + flakes.velocity * flakes.lifetime[1] * 0.5;
+        assert!(mid.x.hypot(mid.z) < 1e-3, "flakes cross the camera mid-life: {mid:?}");
+        assert_eq!(wetness(&world), [0.0, 0.0]);
+        let w = world.get_entity_mut::<Weather>(key).unwrap();
+        w.tick(60.0);
+        assert_eq!(w.wetness, 0.0);
+        w.current.temperature = 1.0;
+        assert!(w.snow() > 0.0 && w.snow() < 1.0, "sleet");
+        w.current.temperature = 5.0;
+        assert_eq!(w.snow(), 0.0);
+        assert!((rain(&world, 0.0).unwrap().velocity.y + RAIN_SPEED).abs() < 1e-4);
+    }
+
+    #[test]
+    fn humid_air_swells_the_aerosols_and_rain_washes_them_out() {
+        let mut world = World::default();
+        assert_eq!(aerosols(&world), 1.0);
+        let state = WeatherState { humidity: 0.3, ..Default::default() };
+        let key = world.add_entity(Weather { time: None, target: state, current: state, ..Weather::default() });
+        assert_eq!(aerosols(&world), 1.0, "dry clean air");
+        let w = world.get_entity_mut::<Weather>(key).unwrap();
+        w.current.humidity = 0.95;
+        let humid = w.aerosols();
+        w.current.rain = 1.0;
+        assert!(humid > 2.5 && w.aerosols() < humid * 0.6, "{humid} {}", w.aerosols());
+        w.current.turbidity = 0.3;
+        assert_eq!(aerosols(&world) % AEROSOL_STEP, 0.0, "in steps");
+    }
+
+    #[test]
+    fn gusts_surge_and_lull_the_ground_wind_but_not_the_clouds() {
+        let mut w = Weather { time: None, ..Weather::new(WeatherKind::Storm) };
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for _ in 0..600 {
+            w.tick(0.1);
+            low = low.min(w.gust());
+            high = high.max(w.gust());
+        }
+        assert!(low >= 0.75 && low < 0.85 && high > 1.8 && high <= 2.0, "storm gusts {low}..{high}");
+        let mut world = World::default();
+        world.add_entity(w);
+        assert!((clouds(&world).unwrap().wind[0].hypot(clouds(&world).unwrap().wind[1]) - 30.0).abs() < 1e-3, "clouds take the mean");
+        w.current.gustiness = 0.0;
+        assert_eq!(w.gust(), 1.0);
+    }
+
+    #[test]
+    fn storms_flash_with_lightning_now_and_then_and_calm_or_cold_weather_never() {
+        let flashes = |kind: WeatherKind| {
+            let mut w = Weather { time: None, ..Weather::new(kind) };
+            let (mut lit, mut brightest) = (0, 0.0f32);
+            for _ in 0..(120 * 60) {
+                w.tick(1.0 / 60.0);
+                if let Some(f) = w.lightning() {
+                    lit += 1;
+                    brightest = brightest.max(f.radiance);
+                    let d = f.offset[0].hypot(f.offset[1]);
+                    assert!((1000.0..=8000.0).contains(&d), "{d}");
+                }
+            }
+            (lit, brightest)
+        };
+        let (lit, brightest) = flashes(WeatherKind::Storm);
+        // Two minutes at one flash per 8 s, each lit for a few frames.
+        assert!(lit > 20 && lit < 600 && brightest > FLASH_RADIANCE * 0.9, "{lit} frames, {brightest} nits");
+        assert_eq!(flashes(WeatherKind::Rain).0, 0, "steady rain has no thunder");
+        assert_eq!(flashes(WeatherKind::Snow).0, 0);
+        let w = Weather { clock: 1234.5, ..Weather::new(WeatherKind::Storm) };
+        assert_eq!(w.lightning(), Weather { clock: 1234.5, ..Weather::new(WeatherKind::Storm) }.lightning(), "replays alike");
+    }
+
+    #[test]
+    fn a_storm_over_the_camera_rains_and_wets_there_only() {
+        let mut world = World::default();
+        world.add_entity(Weather { time: None, ..Weather::new(WeatherKind::Cloudy) });
+        assert!(rain(&world, 0.0).is_none());
+        let storm = world.add_entity(CloudVolume { center: ultraviolet::DVec2::new(100.0, 0.0), radius: 2000.0, coverage: 1.0, precipitation: 0.8 });
+        assert!((storm_rain(&world) - 0.8).abs() < 1e-4, "inside the inner part: {}", storm_rain(&world));
+        assert!((rain(&world, 0.0).unwrap().spawn_rate - 0.8 * RAIN_DROPS as f32 / (FALL_HEIGHT / RAIN_SPEED)).abs() < 1.0);
+        assert_eq!(wetness(&world), [0.8, 0.8]);
+        world.get_entity_mut::<CloudVolume>(storm).unwrap().center.x = 5000.0;
+        assert_eq!(storm_rain(&world), 0.0, "outside it");
+        assert!(rain(&world, 0.0).is_none());
+    }
+
+    #[test]
+    fn snow_gathers_while_it_snows_and_melts_into_wetness_and_cold_humid_nights_frost() {
+        let mut w = Weather { time: None, ..Weather::new(WeatherKind::Clear) };
+        w.target = WeatherKind::Snow.target();
+        w.current = w.target;
+        for _ in 0..600 {
+            w.tick(1.0);
+        }
+        assert!(w.snow_cover > 0.999 && w.wetness == 0.0, "ten minutes of snow lie deep, dry: {} {}", w.snow_cover, w.wetness);
+        w.target = WeatherState { temperature: 10.0, ..WeatherKind::Clear.target() };
+        w.current = w.target;
+        w.tick(60.0);
+        assert!(w.snow_cover < 0.9 && w.wetness > 0.1, "a thaw melts it into wetness: {} {}", w.snow_cover, w.wetness);
+        let night = |temperature| {
+            let state = WeatherState { humidity: 0.95, temperature, ..Default::default() };
+            Weather { time: None, target: state, current: state, ..Weather::default() }.frost()
+        };
+        assert!(night(-5.0) > 0.8 && night(5.0) == 0.0, "{} {}", night(-5.0), night(5.0));
+        assert_eq!(Weather::new(WeatherKind::Snow).snow_cover, 1.0);
     }
 
     #[test]
@@ -524,14 +840,16 @@ mod tests {
         assert!((0.0006..0.0008).contains(&f.density) && f.height_falloff == 0.002 && f.color == Vec3::one(), "the storm's wind leaves haze and mist: {f:?}");
         assert_eq!(wetness(&world), [1.0, 1.0]);
         let [x, z] = sway(&world);
-        assert!(x.abs() < 1e-4 && (z - MAX_SWAY).abs() < 1e-4, "storm wind sways plants downwind, capped: {x} {z}");
+        let gust = world.get_entity::<Weather>(key).unwrap().gust();
+        assert!(x.abs() < 1e-4 && (z - MAX_SWAY * gust).abs() < 1e-4, "storm wind sways plants downwind, capped, then gusting: {x} {z}");
         let drops = rain(&world, 100.0).unwrap();
-        assert!(drops.follow_camera && drops.transform.cols[3].y == 106.0 && drops.velocity.z > 0.0 && drops.velocity.z <= 3.0, "{drops:?}");
+        assert!(drops.follow_camera && drops.transform.cols[3].y == 106.0 && drops.transform.cols[3].z < 0.0 && drops.velocity.z > 0.0 && drops.velocity.z <= 3.0, "{drops:?}");
         let w = world.get_entity_mut::<Weather>(key).unwrap();
         w.target = WeatherState::default();
         w.current = WeatherState { humidity: 0.5, ..Default::default() };
         assert!(clouds(&world).is_none() && rain(&world, 0.0).is_none(), "coverage and rain 0: none");
-        assert_eq!(fog(&world).map(|f| f.density), Some(0.0001));
+        let haze = fog(&world).unwrap().density;
+        assert!(haze > 0.0 && haze <= HAZE * 0.5, "a light haze, thinner as the morning warms: {haze}");
         world.get_entity_mut::<Weather>(key).unwrap().current.humidity = 0.0;
         assert_eq!(fog(&world), None);
     }

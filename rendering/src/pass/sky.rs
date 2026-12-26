@@ -2,7 +2,8 @@
 //! multiple-scattering tables, built once; then each frame the sky's radiance by direction from
 //! the camera (the background, reflections, probe rays) and the aerial perspective volume
 //! (in-scattering and transmittance before each pixel, applied in composite). Both are lit by the
-//! first `SkyLight`, scaled as `rendering::atmosphere` describes.
+//! first `SkyLight`, scaled as `rendering::atmosphere` describes. The tables are rebuilt when the
+//! weather's aerosols (`environment::aerosols`) change.
 
 use engine_core::world::World;
 
@@ -28,6 +29,8 @@ pub(crate) const PANORAMA_SIZE: (u32, u32) = (256, 128);
 struct SkyParams {
     sun: [f32; 4],
     illuminance: [f32; 4],
+    /// x: the aerosols' share of clean air's (`environment::aerosols`).
+    aerosols: [f32; 4],
 }
 
 /// The sky-view, aerial perspective and sky panorama textures, allocated with the light buffers
@@ -59,6 +62,8 @@ struct Gpu {
     multiscatter_view: wgpu::TextureView,
     /// The per-frame groups (sky view, aerial perspective); `None` until the tables are built.
     frame_groups: Option<[wgpu::BindGroup; 2]>,
+    /// `SkyParams::aerosols` the tables were built for.
+    built_aerosols: Option<f32>,
 }
 
 pub struct SkyPass {
@@ -128,18 +133,20 @@ impl SkyPass {
             transmittance_view: texture("sky_transmittance", TRANSMITTANCE_SIZE.0, TRANSMITTANCE_SIZE.1),
             multiscatter_view: texture("sky_multiscatter", MULTISCATTER_SIZE, MULTISCATTER_SIZE),
             frame_groups: None,
+            built_aerosols: None,
         }
     }
 }
 
-/// `SkyParams` for the first sky light, or none (a black sky, clear air).
+/// `SkyParams` for the first sky light, or none (a black sky), through the weather's aerosols.
 fn sky_params(world: &World) -> SkyParams {
+    let aerosols = [crate::environment::aerosols(world), 0.0, 0.0, 0.0];
     let Some(light) = crate::environment::sky_lights(world).first().copied() else {
-        return SkyParams { sun: [0.0, 1.0, 0.0, 0.0], illuminance: [0.0; 4] };
+        return SkyParams { sun: [0.0, 1.0, 0.0, 0.0], illuminance: [0.0; 4], aerosols };
     };
     let sun = -light.direction.normalized();
     let illuminance = light.color * light.intensity * atmosphere::space_illuminance_scale();
-    SkyParams { sun: [sun.x, sun.y, sun.z, 0.0], illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0] }
+    SkyParams { sun: [sun.x, sun.y, sun.z, 0.0], illuminance: [illuminance.x, illuminance.y, illuminance.z, 0.0], aerosols }
 }
 
 fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 3], workgroup: [u32; 3]) {
@@ -185,7 +192,8 @@ impl Pass for SkyPass {
         else {
             return;
         };
-        queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&sky_params(world)));
+        let params = sky_params(world);
+        queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
         let view = wgpu::BindingResource::TextureView;
         let group = |pipeline: &wgpu::ComputePipeline, entries: &[(u32, wgpu::BindingResource)]| {
@@ -193,14 +201,22 @@ impl Pass for SkyPass {
                 entries.iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding: *binding, resource: resource.clone() }).collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("sky"), layout: &pipeline.get_bind_group_layout(0), entries: &entries })
         };
-        if gpu.frame_groups.is_none() {
-            let transmittance = group(&gpu.transmittance, &[(5, view(&gpu.transmittance_view))]);
+        if gpu.built_aerosols != Some(params.aerosols[0]) {
+            let transmittance = group(&gpu.transmittance, &[(1, gpu.params.as_entire_binding()), (5, view(&gpu.transmittance_view))]);
             dispatch(encoder, &gpu.transmittance, &transmittance, [TRANSMITTANCE_SIZE.0, TRANSMITTANCE_SIZE.1, 1], [8, 8, 1]);
             let multiscatter = group(
                 &gpu.multiscatter,
-                &[(2, view(&gpu.transmittance_view)), (4, wgpu::BindingResource::Sampler(&gpu.sampler)), (5, view(&gpu.multiscatter_view))],
+                &[
+                    (1, gpu.params.as_entire_binding()),
+                    (2, view(&gpu.transmittance_view)),
+                    (4, wgpu::BindingResource::Sampler(&gpu.sampler)),
+                    (5, view(&gpu.multiscatter_view)),
+                ],
             );
             dispatch(encoder, &gpu.multiscatter, &multiscatter, [MULTISCATTER_SIZE, MULTISCATTER_SIZE, 1], [8, 8, 1]);
+            gpu.built_aerosols = Some(params.aerosols[0]);
+        }
+        if gpu.frame_groups.is_none() {
 
             let inputs = |out: u32, target| {
                 [

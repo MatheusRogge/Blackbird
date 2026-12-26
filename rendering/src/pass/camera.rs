@@ -35,6 +35,8 @@ struct CameraUniform {
     pub fog_color: [f32; 4],
     /// xyz: the render origin (`crate::origin`), which every world position above is relative to.
     pub origin: [f32; 4],
+    /// x: the weather's snow cover, y: its frost (`environment::snow_cover`); zw: unused.
+    pub weather: [f32; 4],
 }
 
 /// Halton(2, 3) offset `index` (from 1), in pixels within ±0.5.
@@ -86,6 +88,7 @@ impl CameraUniform {
             fog: [0.0; 4],
             fog_color: [0.0; 4],
             origin: [origin.x as f32, origin.y as f32, origin.z as f32, 0.0],
+            weather: [0.0; 4],
         }
     }
 }
@@ -204,6 +207,7 @@ impl Pass for CameraPass {
         self.time = advance_time(self.time, main_camera);
         uniform.time[0] = self.time;
         [uniform.time[2], uniform.time[3]] = crate::environment::sway(world);
+        [uniform.weather[0], uniform.weather[1]] = crate::environment::snow_cover(world);
         let [wetness, rain] = crate::environment::wetness(world);
         uniform.fog[3] = wetness;
         uniform.fog_color[3] = rain;

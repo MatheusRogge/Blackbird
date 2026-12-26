@@ -16,6 +16,9 @@ const MIE_SCATTERING: f32 = 3.996e-3;
 const MIE_EXTINCTION: f32 = 4.40e-3;
 const MIE_HEIGHT: f32 = 1.2;
 const MIE_G: f32 = 0.8;
+// Extinction of aerosols beyond clean air's, relative to green: finer than the base haze, they
+// take more blue (Ångström exponent about 1.3).
+const AEROSOL_SPECTRUM: vec3<f32> = vec3f(0.86, 1.0, 1.24);
 const OZONE_ABSORPTION: vec3<f32> = vec3f(0.650e-3, 1.881e-3, 0.085e-3);
 const OZONE_CENTER: f32 = 25.0;
 const OZONE_HALF_WIDTH: f32 = 15.0;
@@ -34,6 +37,8 @@ struct SkyParams {
     sun: vec4<f32>,
     // rgb: its illuminance above the atmosphere (lux); zero without one.
     illuminance: vec4<f32>,
+    // x: the aerosols' share of clean air's (rendering::environment::aerosols).
+    aerosols: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
@@ -46,13 +51,13 @@ struct SkyParams {
 
 struct Medium {
     rayleigh: vec3<f32>,
-    mie: f32,
+    mie: vec3<f32>,
     extinction: vec3<f32>,
 }
 
 fn medium(height: f32) -> Medium {
     let rayleigh = RAYLEIGH_SCATTERING * exp(-height / RAYLEIGH_HEIGHT);
-    let mie = exp(-height / MIE_HEIGHT);
+    let mie = exp(-height / MIE_HEIGHT) * (vec3f(1.0) + (params.aerosols.x - 1.0) * AEROSOL_SPECTRUM);
     let ozone = max(1.0 - abs(height - OZONE_CENTER) / OZONE_HALF_WIDTH, 0.0);
     return Medium(rayleigh, MIE_SCATTERING * mie, rayleigh + MIE_EXTINCTION * mie + OZONE_ABSORPTION * ozone);
 }

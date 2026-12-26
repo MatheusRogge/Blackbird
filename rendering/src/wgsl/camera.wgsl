@@ -19,6 +19,8 @@ struct CameraUniform {
     fog_color:      vec4<f32>,
     // xyz: the render origin, which world positions here are relative to (y = 0).
     origin:         vec4<f32>,
+    // x: the weather's snow cover, y: its frost (rendering::environment::snow_cover).
+    weather:        vec4<f32>,
 }
 
 fn clip_to_pixel(h: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {

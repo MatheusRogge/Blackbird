@@ -1,7 +1,7 @@
 //! The scene's weather in root `extras.blackbird_weather` (`EXTRAS_KEY`), read into one
 //! `rendering::environment::Weather` (`read_weather`, written back by `weather_json`). Its `weather`
-//! holds `{ kind?, transition, coverage, humidity, rain, wetness (where it starts), wind, wind_direction, fog_falloff,
-//! fog_height, fog_color, time? }`, each optional: `kind` (clear | cloudy | overcast | rain | storm)
+//! holds `{ kind?, transition, coverage, humidity, temperature, turbidity, rain, gustiness, wetness and snow_cover (where they start), wind, wind_direction, fog_falloff,
+//! fog_height, fog_color, time? }`, each optional: `kind` (clear | cloudy | overcast | rain | storm | snow)
 //! starts from that preset, the rest override it, and `time` (`{ hour, day_length, latitude,
 //! day_of_year, north, moon }`) is the clock that moves the sun. Older files kept the fog
 //! (`fog { density, height_falloff, height, color }`), clouds (`clouds { coverage, wind: [x, z] }`)
@@ -103,8 +103,12 @@ struct WeatherData {
     transition: Option<f32>,
     coverage: Option<f32>,
     humidity: Option<f32>,
+    temperature: Option<f32>,
+    turbidity: Option<f32>,
     rain: Option<f32>,
+    gustiness: Option<f32>,
     wetness: Option<f32>,
+    snow_cover: Option<f32>,
     wind: Option<f32>,
     wind_direction: Option<f32>,
     fog_falloff: Option<f32>,
@@ -156,16 +160,17 @@ pub fn read_weather(doc: &gltf::Document) -> Option<Weather> {
         match d.kind.as_deref().map(|k| (k, WeatherKind::from_name(k))) {
             Some((_, Some(kind))) => {
                 w.target = WeatherState { humidity: kind.target().humidity.max(w.target.humidity), ..kind.target() };
-                w.wetness = Weather::new(kind).wetness;
+                (w.wetness, w.snow_cover) = (Weather::new(kind).wetness, Weather::new(kind).snow_cover);
             }
             Some((name, None)) => log::warn!("invalid {EXTRAS_KEY}.weather.kind: {name}"),
             None => {}
         }
         let t = &mut w.target;
-        for (field, value) in [(&mut t.coverage, d.coverage), (&mut t.humidity, d.humidity), (&mut t.rain, d.rain), (&mut t.wind, d.wind)] {
+        for (field, value) in [(&mut t.coverage, d.coverage), (&mut t.humidity, d.humidity), (&mut t.temperature, d.temperature), (&mut t.turbidity, d.turbidity), (&mut t.rain, d.rain), (&mut t.gustiness, d.gustiness), (&mut t.wind, d.wind)] {
             *field = value.unwrap_or(*field);
         }
         w.wetness = d.wetness.unwrap_or(w.wetness);
+        w.snow_cover = d.snow_cover.unwrap_or(w.snow_cover);
         w.transition = d.transition.unwrap_or(w.transition).max(0.0);
         w.wind_direction = d.wind_direction.unwrap_or(w.wind_direction);
         w.fog_falloff = d.fog_falloff.unwrap_or(w.fog_falloff);
@@ -174,11 +179,14 @@ pub fn read_weather(doc: &gltf::Document) -> Option<Weather> {
         w.time = d.time.map(Into::into).or(w.time);
     }
     let t = &mut w.target;
-    for v in [&mut t.coverage, &mut t.humidity, &mut t.rain] {
+    for v in [&mut t.coverage, &mut t.humidity, &mut t.rain, &mut t.gustiness] {
         *v = v.clamp(0.0, 1.0);
     }
     w.wetness = w.wetness.clamp(0.0, 1.0);
+    w.snow_cover = w.snow_cover.clamp(0.0, 1.0);
     t.wind = t.wind.max(0.0);
+    t.temperature = t.temperature.clamp(-60.0, 60.0);
+    t.turbidity = t.turbidity.clamp(0.0, 20.0);
     w.fog_falloff = w.fog_falloff.max(0.0);
     w.current = w.target;
     Some(w)
@@ -191,8 +199,12 @@ pub fn weather_json(w: &Weather) -> Value {
         "transition": w.transition,
         "coverage": t.coverage,
         "humidity": t.humidity,
+        "temperature": t.temperature,
+        "turbidity": t.turbidity,
+        "gustiness": t.gustiness,
         "rain": t.rain,
         "wetness": w.wetness,
+        "snow_cover": w.snow_cover,
         "wind": t.wind,
         "wind_direction": w.wind_direction,
         "fog_falloff": w.fog_falloff,
@@ -238,7 +250,7 @@ mod tests {
         let w = read_weather(&doc(r#"{"weather": {"kind": "Rain", "rain": 2, "fog_color": [1, 1, 1]}}"#)).unwrap();
         assert_eq!(w.target, WeatherState { rain: 1.0, ..WeatherKind::Rain.target() }, "rain clamped to 1");
         assert_eq!((w.fog_color, w.time, w.transition), (ultraviolet::Vec3::one(), None, 30.0));
-        let w = read_weather(&doc(r#"{"weather": {"kind": "snow"}}"#)).unwrap();
+        let w = read_weather(&doc(r#"{"weather": {"kind": "hail"}}"#)).unwrap();
         assert_eq!(w.target, WeatherState::default(), "an unknown kind is left out");
     }
 
@@ -246,6 +258,7 @@ mod tests {
     fn weather_json_reads_back() {
         let mut w = Weather { transition: 12.0, wind_direction: -40.0, fog_height: 3.0, fog_color: ultraviolet::Vec3::new(0.5, 0.25, 1.0), ..Weather::new(WeatherKind::Storm) };
         w.wetness = 0.3;
+        w.snow_cover = 0.6;
         w.time = Some(TimeOfDay { hour: 18.5, day_length: 20.0, ..TimeOfDay::default() });
         let read = |w: &Weather| read_weather(&doc(&json!({ "weather": weather_json(w) }).to_string())).unwrap();
         assert_eq!(read(&w), w);

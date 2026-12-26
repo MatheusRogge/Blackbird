@@ -171,20 +171,36 @@ fn draw_weather(ui: &mut egui::Ui, weather: &mut Weather) {
             ui.add(egui::DragValue::new(&mut target.wind).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
             ui.end_row();
 
+            ui.label("Gustiness").on_hover_text("How much the wind near the ground surges and lulls: plants and rain move in gusts. The clouds keep the steady wind.");
+            ui.add(egui::Slider::new(&mut target.gustiness, 0.0..=1.0));
+            ui.end_row();
+
             ui.label("Wind direction").on_hover_text("Degrees from world +X toward +Z the wind blows toward.");
             ui.add(egui::DragValue::new(&mut weather.wind_direction).speed(1.0).range(-180.0..=180.0).suffix("°"));
             ui.end_row();
 
-            ui.label("Humidity").on_hover_text("Moisture in the air at the warmest hour: a haze when humid, fog when the air saturates as it cools toward dawn, unless the wind breaks it up.");
+            ui.label("Temperature").on_hover_text("The day's mean; the clock swings it warmer mid-afternoon and colder before dawn, more under a clear sky. At 0 °C and below it snows instead of raining.");
+            ui.add(egui::DragValue::new(&mut target.temperature).speed(0.2).range(-60.0..=60.0).suffix(" °C"));
+            ui.end_row();
+
+            ui.label("Humidity").on_hover_text("Relative humidity at the mean temperature: a haze when humid, fog when the air cools to saturation toward dawn, unless the wind breaks it up.");
             ui.add(egui::Slider::new(&mut target.humidity, 0.0..=1.0));
             ui.end_row();
 
-            ui.label("Rain").on_hover_text("How hard it rains around the camera; adds mist and moisture.");
+            ui.label("Turbidity").on_hover_text("Dust, smoke and pollution, as a share of clean air's (1): milkier skies and a dimmer, redder sun. Humid air swells it; rain washes it out.");
+            ui.add(egui::Slider::new(&mut target.turbidity, 0.0..=10.0).logarithmic(true));
+            ui.end_row();
+
+            ui.label("Rain").on_hover_text("How hard it rains (or snows, when cold) around the camera; adds mist and moisture.");
             ui.add(egui::Slider::new(&mut target.rain, 0.0..=1.0));
             ui.end_row();
 
             ui.label("Wetness").on_hover_text("How wet the surfaces start; rain soaks them, sun, wind and dry air dry them.");
             ui.add(egui::Slider::new(&mut weather.wetness, 0.0..=1.0));
+            ui.end_row();
+
+            ui.label("Snow cover").on_hover_text("How deep the snow starts on upward surfaces; it gathers while it snows and melts above 0 °C.");
+            ui.add(egui::Slider::new(&mut weather.snow_cover, 0.0..=1.0));
             ui.end_row();
 
             ui.label("Transition").on_hover_text("Seconds to blend most of the way to new conditions.");

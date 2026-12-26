@@ -126,6 +126,11 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
 // A water film: wet dielectrics darken (light scatters longer inside the wet pores) and go glossy.
 const WET_DARKENING: f32 = 0.6;
 const WET_ROUGHNESS: f32 = 0.1;
+// Snow and frost: bright, matte.
+const SNOW_ALBEDO: f32 = 0.9;
+const SNOW_ROUGHNESS: f32 = 0.6;
+// How much of the surface a full frost whitens.
+const FROST_OPACITY: f32 = 0.5;
 // Streaks: noise cells across the wall (m) and down it, and how fast they run down (m/s).
 const STREAK_WIDTH: f32 = 0.12;
 const STREAK_LENGTH: f32 = 2.5;
@@ -327,8 +332,12 @@ fn write_gbuffer(
     let world_pos = world_pos4.xyz / world_pos4.w + camera.origin.xyz;
     let time = camera.time.x;
     let metallic = metallic_roughness.b * in.material.z;
-    let wet = wetness(world_pos, in.wet, time) * (1.0 - metallic);
-    var roughness = mix(metallic_roughness.g * in.material.w, WET_ROUGHNESS, wet);
+    // Snow settles on what faces up (by the mesh's own normal, not its bumps) and frost rimes the
+    // rest, both over any water film. shortcut: rooms get them too, like the wetness.
+    let snow = camera.weather.x * smoothstep(0.55, 0.85, N.y);
+    let frost = camera.weather.y * (1.0 - snow) * FROST_OPACITY;
+    let wet = wetness(world_pos, in.wet, time) * (1.0 - metallic) * (1.0 - snow);
+    var roughness = mix(mix(metallic_roughness.g * in.material.w, WET_ROUGHNESS, wet), SNOW_ROUGHNESS, snow + frost);
     // Rings on standing water: upward-facing and smooth (wet or not), where reflections show them.
     if in.ripples.w > 0.0 {
         let tilt = ripple_tilt(world_pos.xz, in.ripples, time);
@@ -350,7 +359,7 @@ fn write_gbuffer(
         discard;
     }
 
-    out.albedo = vec4f(albedo.rgb * mix(1.0, WET_DARKENING, wet), albedo.a);
+    out.albedo = vec4f(mix(albedo.rgb * mix(1.0, WET_DARKENING, wet), vec3f(SNOW_ALBEDO), snow + frost), albedo.a);
     out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
     roughness = specular_aa_roughness(roughness, normal_variance);
     // One model per pixel; a material with several layers keeps the first of these.
@@ -380,7 +389,7 @@ fn write_gbuffer(
         shading = SHADING_TRANSMISSIVE;
         params = diffuse_transmission;
     }
-    out.material = vec4<f32>(roughness, metallic, 1.0, encode_shading(shading));
+    out.material = vec4<f32>(roughness, metallic * (1.0 - snow - frost), 1.0, encode_shading(shading));
     // Alpha: a subsurface material's thickness (m), where its params have no room.
     out.emissive = vec4<f32>(emissive, select(0.0, in.emissive.w, shading == SHADING_SUBSURFACE));
     out.params = params;
