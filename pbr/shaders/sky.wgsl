@@ -23,6 +23,8 @@ const OZONE_ABSORPTION: vec3<f32> = vec3f(0.650e-3, 1.881e-3, 0.085e-3);
 const OZONE_CENTER: f32 = 25.0;
 const OZONE_HALF_WIDTH: f32 = 15.0;
 const GROUND_ALBEDO: f32 = 0.3;
+// The air's light under a full overcast, as a share of the clear sky's luminance.
+const OVERCAST_AIR: f32 = 0.25;
 
 const TRANSMITTANCE_STEPS: u32 = 40u;
 const MULTISCATTER_STEPS: u32 = 20u;
@@ -37,7 +39,8 @@ struct SkyParams {
     sun: vec4<f32>,
     // rgb: its illuminance above the atmosphere (lux); zero without one.
     illuminance: vec4<f32>,
-    // x: the aerosols' share of clean air's (rendering::environment::aerosols).
+    // x: the aerosols' share of clean air's (rendering::environment::aerosols); y: the share of the
+    // sky the clouds leave open, so sunlight reaches the air below them.
     aerosols: vec4<f32>,
 }
 
@@ -241,5 +244,9 @@ fn cs_aerial_perspective(@builtin(global_invocation_id) id: vec3<u32>) {
     let dir = normalize(far.xyz / far.w - camera.inv_view[3].xyz);
     let f = (f32(id.z) + 1.0) / f32(size.z);
     let m = march(viewer(), dir, AERIAL_DISTANCE * f * f, params.sun.xyz, AERIAL_STEPS);
-    textureStore(out_3d, id, vec4f(m.radiance * params.illuminance.rgb, dot(m.transmittance, vec3f(1.0 / 3.0))));
+    // Under cloud the air near the ground is lit by the deck's diffuse grey light, not the sun and
+    // the blue sky: without this a covered scene's distance turns into a bright blue veil.
+    let lit = m.radiance * params.illuminance.rgb;
+    let overcast = vec3f(dot(lit, vec3f(0.2126, 0.7152, 0.0722)) * OVERCAST_AIR);
+    textureStore(out_3d, id, vec4f(mix(overcast, lit, params.aerosols.y), dot(m.transmittance, vec3f(1.0 / 3.0))));
 }

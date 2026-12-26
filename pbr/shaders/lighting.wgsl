@@ -454,11 +454,17 @@ fn probe_offset(slot: u32) -> vec3<f32> {
 
 // Cells over which a cascade fades into the next, coarser one toward its edge.
 const CASCADE_BLEND_CELLS: f32 = 1.0;
+// Cells past the coarsest grid's edge over which it fades into the open sky (`open_sky`).
+const SKY_BLEND_CELLS: f32 = 2.0;
+// Share of the sky's light the ground below the horizon sends back, for `open_sky`.
+const GROUND_BOUNCE: f32 = 0.2;
+const OPEN_SKY_SAMPLES: u32 = 8u;
 
 // `dir` is the direction the irradiance is looked up in: the normal for diffuse, or near the
 // reflection vector as a stand-in for glossy reflections. Bias and visibility always follow `N_ws`.
-// The finest cascade holding the point lights it, fading into the next one over its last cell; the
-// coarsest takes whatever is left, even outside its grid.
+// The finest cascade holding the point lights it, fading into the next one over its last cell; past
+// the coarsest grid, where no probe sees, it fades into the open sky's light, so distant terrain
+// under cloud isn't left black (a scene that fits the grid has nothing out there).
 fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
     var irradiance = vec3f(0.0);
     var remaining = 1.0;
@@ -469,13 +475,36 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
         let biased_pos = pos_ws + (N_ws * probe_params.normal_bias + view_dir * probe_params.view_bias) * scale;
         let grid_pos = (biased_pos - grid.grid_origin) / grid.probe_spacing;
         let last = c + 1u == probe_params.cascade_count;
-        let w = select(saturate(grid_inset(grid_pos, probe_params.grid_dim) / CASCADE_BLEND_CELLS), 1.0, last);
+        let inset = grid_inset(grid_pos, probe_params.grid_dim);
+        let w = select(saturate(inset / CASCADE_BLEND_CELLS), saturate(1.0 + inset / SKY_BLEND_CELLS), last);
         if w <= 0.0 { continue; }
         irradiance += remaining * w * sample_cascade(c, grid_pos, biased_pos, pos_ws, N_ws, dir);
         remaining *= 1.0 - w;
         if remaining <= 0.0 { break; }
     }
+    if remaining > 0.0 {
+        irradiance += remaining * open_sky(dir);
+    }
     return irradiance * probe_params.indirect_intensity;
+}
+
+// The cosine-weighted mean radiance around `dir` (unit) under the open sky, as the probes store
+// it: the sky panorama, clouds included, above the horizon, and the ground's bounce of the zenith's
+// light below. No occlusion: only for points past every probe.
+fn open_sky(dir: vec3<f32>) -> vec3<f32> {
+    let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(dir.y) > 0.99);
+    let t = normalize(cross(up, dir));
+    let b = cross(dir, t);
+    let ground = sky_color(vec3f(0.0, 1.0, 0.0)) * GROUND_BOUNCE;
+    var sum = vec3f(0.0);
+    for (var i = 0u; i < OPEN_SKY_SAMPLES; i++) {
+        // Cosine-distributed on a golden-angle spiral, so a plain mean is the cosine-weighted one.
+        let r = sqrt((f32(i) + 0.5) / f32(OPEN_SKY_SAMPLES));
+        let phi = f32(i) * 2.39996323;
+        let d = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + dir * sqrt(1.0 - r * r));
+        sum += select(ground, sky_color(d), d.y > 0.0);
+    }
+    return sum / f32(OPEN_SKY_SAMPLES);
 }
 
 // Cascade `c`'s probes around `grid_pos` (`biased_pos` in its cells), trilinear and weighted.

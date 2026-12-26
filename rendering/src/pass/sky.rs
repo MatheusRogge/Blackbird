@@ -29,7 +29,8 @@ pub(crate) const PANORAMA_SIZE: (u32, u32) = (256, 128);
 struct SkyParams {
     sun: [f32; 4],
     illuminance: [f32; 4],
-    /// x: the aerosols' share of clean air's (`environment::aerosols`).
+    /// x: the aerosols' share of clean air's (`environment::aerosols`); y: the share of the sky the
+    /// clouds leave open (1 − coverage), which lights the aerial perspective's air.
     aerosols: [f32; 4],
 }
 
@@ -140,7 +141,8 @@ impl SkyPass {
 
 /// `SkyParams` for the first sky light, or none (a black sky), through the weather's aerosols.
 fn sky_params(world: &World) -> SkyParams {
-    let aerosols = [crate::environment::aerosols(world), 0.0, 0.0, 0.0];
+    let open = 1.0 - crate::environment::clouds(world).map_or(0.0, |c| c.coverage.clamp(0.0, 1.0));
+    let aerosols = [crate::environment::aerosols(world), open, 0.0, 0.0];
     let Some(light) = crate::environment::sky_lights(world).first().copied() else {
         return SkyParams { sun: [0.0, 1.0, 0.0, 0.0], illuminance: [0.0; 4], aerosols };
     };
