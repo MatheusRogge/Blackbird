@@ -63,6 +63,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                         .map(|m| EditorTarget::Scene(Target::EmissiveFactor(m)))
                         .collect();
                     let fov = animation::node_camera(state, idx).map(|c| EditorTarget::Scene(Target::CameraFov(c)));
+                    let compensation = animation::node_camera(state, idx).map(|c| EditorTarget::Scene(Target::ExposureCompensation(c)));
                     let was_active = animation::active_camera(state) == Some(idx);
                     let cut_track = state.timeline.clip.and_then(|c| state.clips.get(c)).is_some_and(|clip| {
                         clip.tracks.iter().any(|t| t.target == EditorTarget::Scene(Target::ActiveCamera))
@@ -108,7 +109,8 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                             if let Some(camera) = &mut edit.camera {
                                 let mut active = was_active;
                                 let fov: Vec<EditorTarget> = fov.into_iter().collect();
-                                draw_camera(ui, camera, &mut active, state.camera_settings.exposure_stops, &mut keys, &fov);
+                                let compensation: Vec<EditorTarget> = compensation.into_iter().collect();
+                                draw_camera(ui, camera, &mut active, state.camera_settings.exposure_stops, &mut keys, &fov, &compensation);
                                 if active != was_active {
                                     if !cut_track {
                                         state.main_camera = active.then_some(idx);
@@ -873,6 +875,7 @@ fn draw_camera(
     project_stops: f32,
     keys: &mut KeyButtons,
     fov: &[EditorTarget],
+    compensation: &[EditorTarget],
 ) {
     ui.collapsing("Camera", |ui| {
         ui.horizontal(|ui| {
@@ -940,6 +943,15 @@ fn draw_camera(
                     .num_columns(2)
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
+                        ui.checkbox(&mut p.auto_exposure, "Auto exposure").on_hover_text("Adapt the exposure to the view; aperture, shutter and ISO then only shape depth of field and motion blur.");
+                        ui.end_row();
+
+                        if p.auto_exposure {
+                            keys.label(ui, "Compensation", compensation);
+                            ui.add(egui::DragValue::new(&mut p.exposure_compensation).speed(0.05).range(-10.0..=10.0).suffix(" EV"));
+                            ui.end_row();
+                        }
+
                         ui.label("Aperture");
                         ui.add(egui::DragValue::new(&mut p.aperture).speed(0.05).range(0.7..=64.0).prefix("f/"));
                         ui.end_row();

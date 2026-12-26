@@ -322,6 +322,9 @@ pub fn label(state: &EditorState, target: EditorTarget) -> String {
         EditorTarget::Scene(Target::PunctualLight(i, p) | Target::AreaLight(i, p)) => {
             format!("Light {i} · {}", light(p))
         }
+        EditorTarget::Scene(Target::ExposureCompensation(c)) => {
+            camera_nodes(state, c).first().map_or_else(|| format!("Camera {c}"), |&n| node_name(n)) + " · exposure compensation"
+        }
         EditorTarget::Scene(Target::ActiveCamera) => "Active camera".to_string(),
         EditorTarget::Scene(Target::Weather(p)) => format!("Weather · {}", weather_label(p).to_lowercase()),
         EditorTarget::Light(id, p) => {
@@ -390,6 +393,10 @@ pub fn current_value(state: &EditorState, target: EditorTarget) -> Option<Value>
             Target::CameraFov(c) => {
                 let fov = camera_nodes(state, c).iter().find_map(|n| Some(state.node_edits.get(n)?.camera.as_ref()?.fov_y_deg))?;
                 Some(v1(fov.to_radians()))
+            }
+            Target::ExposureCompensation(c) => {
+                let physical = camera_nodes(state, c).iter().find_map(|n| state.node_edits.get(n)?.camera.as_ref()?.physical)?;
+                Some(v1(physical.exposure_compensation))
             }
             // Keying from a camera's inspector cuts to that camera.
             Target::ActiveCamera => {
@@ -462,7 +469,7 @@ pub fn active_camera(state: &EditorState) -> Option<usize> {
 
 /// Camera node `n`'s world transform and field of view (radians) in the previewed clip at the
 /// playhead, for Assume Camera View. `None` when nothing previews.
-pub fn posed_camera(state: &EditorState, n: usize) -> Option<(Mat4, Option<f32>)> {
+pub fn posed_camera(state: &EditorState, n: usize) -> Option<(Mat4, Option<f32>, Option<f32>)> {
     let clips = previewed(state);
     if clips.is_empty() {
         return None;
@@ -498,8 +505,10 @@ pub fn posed_camera(state: &EditorState, n: usize) -> Option<(Mat4, Option<f32>)
         world = local(parent) * world;
         current = state.node_parents.get(&parent).copied();
     }
-    let fov = node_camera(state, n).and_then(|c| sample(Target::CameraFov(c))).map(|v| v[0]);
-    Some((world, fov))
+    let camera = node_camera(state, n);
+    let fov = camera.and_then(|c| sample(Target::CameraFov(c))).map(|v| v[0]);
+    let compensation = camera.and_then(|c| sample(Target::ExposureCompensation(c))).map(|v| v[0]);
+    Some((world, fov, compensation))
 }
 
 /// How the editor shows a track's values: rotations as Euler degrees, fields of view in degrees,
@@ -552,6 +561,9 @@ pub fn animatable(state: &EditorState) -> Vec<EditorTarget> {
             }
             if let Some(camera) = node_camera(state, n) {
                 targets.extend([Target::CameraFov(camera), Target::ActiveCamera].map(EditorTarget::Scene));
+                if state.node_edits.get(&n).and_then(|e| e.camera.as_ref()?.physical).is_some_and(|p| p.auto_exposure) {
+                    targets.push(EditorTarget::Scene(Target::ExposureCompensation(camera)));
+                }
             }
         }
         Some(Selection::Light(i)) => {

@@ -1281,7 +1281,7 @@ fn load_emitters(document: &gltf::Document, root: DMat4, world: &mut World) -> H
 }
 
 /// Each perspective camera node becomes a `Camera` looking down the node's −Z. Exposure is
-/// 1 unless the camera has physical settings.
+/// 1 unless the camera has physical settings (`PhysicalCamera::camera_exposure`).
 fn load_cameras(document: &gltf::Document, root: DMat4, world: &mut World) -> HashMap<usize, EntityKey> {
     let mut cameras = HashMap::new();
     visit_scene(document, |node, transform| {
@@ -1297,8 +1297,8 @@ fn load_cameras(document: &gltf::Document, root: DMat4, world: &mut World) -> Ha
             fovy: perspective.yfov(),
             near: perspective.znear(),
             far: perspective.zfar().unwrap_or(crate::camera::INFINITE_FAR),
-            exposure: physical.map_or(1.0, |p| p.exposure()),
-            auto_exposure: false,
+            exposure: physical.map_or(1.0, |p| p.camera_exposure()),
+            auto_exposure: physical.is_some_and(|p| p.auto_exposure),
             depth_of_field: physical.and_then(|p| p.depth_of_field()),
             shutter_speed: physical.map(|p| p.shutter_speed),
             frame_time: rendering::camera::DEFAULT_FRAME_TIME,

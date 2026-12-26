@@ -44,6 +44,9 @@ pub enum Target {
     Particles(usize, ParticleProperty),
     /// A perspective camera's vertical field of view, in radians, by its index in `cameras`.
     CameraFov(usize),
+    /// A physical camera's exposure compensation (EV stops), by its index in `cameras`; only
+    /// cameras with auto exposure use it.
+    ExposureCompensation(usize),
     /// The node whose camera the scene is seen through (its index, held between keys): camera cuts.
     ActiveCamera,
     /// The world's `Weather` (from root `extras.blackbird_weather`).
@@ -222,6 +225,7 @@ impl Target {
                 Self::Particles(index(n)?, *ParticleProperty::ALL.iter().find(|q| q.key() == *p)?)
             }
             ["cameras", c, "perspective", "yfov"] => Self::CameraFov(index(c)?),
+            ["cameras", c, "extras", crate::camera::PHYSICAL_KEY, "exposure_compensation"] => Self::ExposureCompensation(index(c)?),
             ["extras", ACTIVE_CAMERA_KEY] => Self::ActiveCamera,
             ["extras", crate::weather::EXTRAS_KEY, "weather", rest @ ..] => {
                 let key = rest.join("/");
@@ -248,6 +252,7 @@ impl Target {
             Self::AreaLight(l, p) => format!("/extras/blackbird_lights/{l}/{}", light(p)),
             Self::Particles(n, p) => format!("/nodes/{n}/extras/blackbird_particles/{}", p.key()),
             Self::CameraFov(c) => format!("/cameras/{c}/perspective/yfov"),
+            Self::ExposureCompensation(c) => format!("/cameras/{c}/extras/{}/exposure_compensation", crate::camera::PHYSICAL_KEY),
             Self::ActiveCamera => format!("/extras/{ACTIVE_CAMERA_KEY}"),
             Self::Weather(p) => format!("/extras/{}/weather/{}", crate::weather::EXTRAS_KEY, p.key()),
         }
@@ -257,7 +262,7 @@ impl Target {
         match self {
             Self::Rotation(_) => 4,
             Self::Translation(_) | Self::Scale(_) | Self::EmissiveFactor(_) => 3,
-            Self::EmissiveStrength(_) | Self::CameraFov(_) | Self::ActiveCamera => 1,
+            Self::EmissiveStrength(_) | Self::CameraFov(_) | Self::ExposureCompensation(_) | Self::ActiveCamera => 1,
             Self::Weather(WeatherProperty::FogColor) => 3,
             Self::Weather(_) => 1,
             Self::PunctualLight(_, p) | Self::AreaLight(_, p) => match p {
@@ -681,6 +686,10 @@ impl GltfScene {
                 let key = self.camera_entities(camera).next()?;
                 Some(scalar(world.get_entity::<Camera>(key)?.fovy))
             }
+            Target::ExposureCompensation(camera) => {
+                let c = self.camera_entities(camera).find_map(|k| world.get_entity::<Camera>(k).filter(|c| c.auto_exposure))?;
+                Some(scalar(c.exposure.log2()))
+            }
             Target::ActiveCamera => {
                 let node = self.node_cameras.iter().find(|&(_, &k)| world.get_entity::<Camera>(k).is_some_and(|c| c.active))?.0;
                 Some(scalar(*node as f32))
@@ -735,6 +744,14 @@ impl GltfScene {
                 for key in keys {
                     if let Some(c) = world.get_entity_mut::<Camera>(key) {
                         c.fovy = v[0].clamp(0.01, 3.1);
+                    }
+                }
+            }
+            Target::ExposureCompensation(camera) => {
+                let keys: Vec<EntityKey> = self.camera_entities(camera).collect();
+                for key in keys {
+                    if let Some(c) = world.get_entity_mut::<Camera>(key).filter(|c| c.auto_exposure) {
+                        c.exposure = v[0].clamp(-20.0, 20.0).exp2();
                     }
                 }
             }
@@ -1030,6 +1047,34 @@ mod tests {
     }
 
     #[test]
+    fn an_auto_exposure_camera_loads_and_animates_its_compensation() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "cameras": [{ "type": "perspective", "perspective": { "yfov": 1.0, "znear": 0.1 },
+                "extras": { "blackbird_physical": { "aperture": 2.8, "shutter_speed": 0.01, "iso": 100,
+                    "auto_exposure": true, "exposure_compensation": 1.0 } } }],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "camera": 0 }],
+            "extras": { "blackbird_animations": [{ "name": "Night", "autoplay": false, "tracks": [
+                { "pointer": "/cameras/0/extras/blackbird_physical/exposure_compensation", "keys": [
+                    { "time": 0.0, "value": 0.0 }, { "time": 2.0, "value": -2.0 }] }] }] }
+        }"#;
+        let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let mut scene = GltfScene::new(std::sync::Arc::new(crate::GLTFAsset::new(document, buffers, images, None)));
+        let mut world = World::default();
+        while scene.load_batch(&mut world, 10) {}
+        let exposure = |world: &World| world.get_entities::<Camera>()[0].exposure;
+        assert!(world.get_entities::<Camera>()[0].auto_exposure);
+        assert_eq!(exposure(&world), 2.0, "+1 EV of compensation");
+
+        scene.pose(&mut world, 0, 1.0);
+        assert!((exposure(&world) - 0.5).abs() < 1e-6);
+        scene.reset_animation(&mut world);
+        assert_eq!(exposure(&world), 2.0);
+    }
+
+    #[test]
     fn weather_tracks_drive_the_weather_and_reset() {
         let json = r#"{
             "asset": { "version": "2.0" },
@@ -1073,6 +1118,7 @@ mod tests {
             Target::AreaLight(4, LightProperty::Intensity),
             Target::Particles(29, ParticleProperty::SpawnRate),
             Target::CameraFov(1),
+            Target::ExposureCompensation(2),
             Target::ActiveCamera,
             Target::Weather(WeatherProperty::Hour),
             Target::Weather(WeatherProperty::FogColor),

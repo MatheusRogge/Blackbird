@@ -21,12 +21,23 @@ pub struct PhysicalCamera {
     /// exposure-only cameras want.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth_of_field: Option<FocusSettings>,
+    /// Adapt the exposure to the frame (`Camera::auto_exposure`) instead of using aperture,
+    /// shutter and ISO, which then only shape depth of field and motion blur.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_exposure: bool,
+    /// EV stops added to the adapted exposure with `auto_exposure`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exposure_compensation: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 impl Default for PhysicalCamera {
     /// "Sunny 16": f/16, 1/125 s, ISO 100.
     fn default() -> Self {
-        Self { aperture: 16.0, shutter_speed: 1.0 / 125.0, iso: 100.0, depth_of_field: None }
+        Self { aperture: 16.0, shutter_speed: 1.0 / 125.0, iso: 100.0, depth_of_field: None, auto_exposure: false, exposure_compensation: 0.0 }
     }
 }
 
@@ -62,6 +73,12 @@ impl PhysicalCamera {
     /// sensor's maximum luminance (Lagarde & de Rousiers, "Moving Frostbite to PBR").
     pub fn exposure(&self) -> f32 {
         1.0 / (1.2 * self.ev100().exp2())
+    }
+
+    /// `Camera::exposure` for this camera: the physical exposure, or with `auto_exposure` the
+    /// compensation as a multiplier.
+    pub fn camera_exposure(&self) -> f32 {
+        if self.auto_exposure { self.exposure_compensation.exp2() } else { self.exposure() }
     }
 
     /// The renderer's depth of field for this camera, if it has one.
@@ -125,8 +142,19 @@ mod tests {
 
         let cameras: Vec<_> = document.cameras().map(|c| PhysicalCamera::read(&c)).collect();
         assert_eq!(cameras[0], None);
-        assert_eq!(cameras[1], Some(PhysicalCamera { aperture: 2.8, shutter_speed: 0.01, iso: 400.0, depth_of_field: None }));
+        assert_eq!(cameras[1], Some(PhysicalCamera { aperture: 2.8, shutter_speed: 0.01, iso: 400.0, ..Default::default() }));
         assert_eq!(main_camera(&document.default_scene().unwrap()), Some(1));
+    }
+
+    #[test]
+    fn auto_exposure_makes_the_exposure_a_compensation() {
+        let camera: PhysicalCamera =
+            serde_json::from_str(r#"{ "aperture": 8.0, "shutter_speed": 0.01, "iso": 100.0, "auto_exposure": true, "exposure_compensation": -1.0 }"#).unwrap();
+        assert_eq!(camera.camera_exposure(), 0.5);
+        let fixed = PhysicalCamera { auto_exposure: false, ..camera };
+        assert_eq!(fixed.camera_exposure(), fixed.exposure());
+        let json = serde_json::to_value(PhysicalCamera::default()).unwrap();
+        assert!(json.get("auto_exposure").is_none() && json.get("exposure_compensation").is_none(), "defaults stay out of files");
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //!   --eye x,y,z          camera position (default: the scene's main camera)
 //!   --target x,y,z       point the camera looks at
 //!   --exposure E         linear exposure override (the compensation with --auto-exposure)
-//!   --auto-exposure      adapt the exposure to the frame (`Camera::auto_exposure`)
+//!   --auto-exposure      adapt the exposure to the frame (`Camera::auto_exposure`); a camera
+//!                        that wasn't adapting gets a compensation of 1 (scene cameras with
+//!                        `auto_exposure` adapt without it)
 //!   --focus D --f-stop N depth of field: focus distance in metres (default 5), f-number (default 2.8)
 //!   --focus-range M --near-blur X --far-blur X --max-blur PX --autofocus   its shaping (defaults 0, 1, 1, 32)
 //!   --quality T          low|medium|high|ultra (default ultra): applies the tier's knobs where it appears, so options after it override them
@@ -361,10 +363,14 @@ fn load_scene(options: &Options, world: &mut World) -> Result<Vec<GltfScene>> {
     if let Some(target) = options.target {
         camera.target = target;
     }
+    // A fixed exposure (a physical camera's is ~1e-4) would black out the frame as a compensation.
+    if options.auto_exposure && !camera.auto_exposure {
+        camera.auto_exposure = true;
+        camera.exposure = 1.0;
+    }
     if let Some(exposure) = options.exposure {
         camera.exposure = exposure;
     }
-    camera.auto_exposure = options.auto_exposure;
     if options.depth_of_field.is_some() {
         camera.depth_of_field = options.depth_of_field;
     }
