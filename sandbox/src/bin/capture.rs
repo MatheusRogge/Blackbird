@@ -4,6 +4,8 @@
 //! cargo run -p sandbox --bin capture -- <asset-root> <scene> <out.png> [options]
 //!   --size WxH           default 1280x720
 //!   --frames N           frames rendered before the capture, so GI can converge (default 400)
+//!   --start S            first play the scene S seconds unrendered (animations, weather, clock):
+//!                        rendering starts there and the picture is S + N/60 s in
 //!   --stats              print per-pass CPU/GPU timings after every frame
 //!   --stats-json PATH    write median / mean / max of every timing over the last frames as JSON
 //!   --stats-frames N     frames --stats-json summarizes (default 60)
@@ -78,6 +80,7 @@ struct Options {
     out: PathBuf,
     size: (u32, u32),
     frames: u32,
+    start: f32,
     eye: Option<DVec3>,
     target: Option<DVec3>,
     exposure: Option<f32>,
@@ -118,6 +121,7 @@ fn parse_args() -> Result<Options> {
         out,
         size: (1280, 720),
         frames: 400,
+        start: 0.0,
         eye: None,
         target: None,
         exposure: None,
@@ -150,6 +154,7 @@ fn parse_args() -> Result<Options> {
                 options.size = (w.parse()?, h.parse()?);
             }
             "--frames" => options.frames = value()?.parse()?,
+            "--start" => options.start = value()?.parse::<f32>()?.max(0.0),
             "--stats" => options.stats = true,
             "--stats-json" => options.stats_json = Some(value()?.into()),
             "--stats-frames" => options.stats_frames = value()?.parse()?,
@@ -425,6 +430,17 @@ fn main() -> Result<()> {
         clear_scene(&mut world);
         scenes = load_scene(&options, &mut world)?;
     }
+    // In frame-sized steps, so what integrates over time (wetness, snow, blending conditions) ends
+    // where real playback would leave it.
+    for _ in 0..(options.start / CAPTURE_FRAME_TIME).round() as u32 {
+        world.tick_all(CAPTURE_FRAME_TIME);
+        if options.animate {
+            for scene in &mut scenes {
+                scene.animate(&mut world, CAPTURE_FRAME_TIME);
+            }
+        }
+    }
+    profiling::take_scopes();
     let mut recent_stats = VecDeque::with_capacity(options.stats_frames);
     for frame in 0..options.frames {
         {
