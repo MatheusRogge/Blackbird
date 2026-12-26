@@ -526,7 +526,11 @@ impl ShadowPass {
         eye: Vec3,
         casters: [&[Caster<'_>]; 3],
     ) {
-        if crate::environment::wetness(world) == [0.0; 2] && crate::environment::snow_cover(world) == [0.0; 2] {
+        // `particle_sim` stops the rain and snow with it too.
+        if crate::environment::wetness(world) == [0.0; 2]
+            && crate::environment::snow_cover(world) == [0.0; 2]
+            && crate::environment::rain(world, eye.y).is_none()
+        {
             return;
         }
         let dir = -Vec3::unit_y();

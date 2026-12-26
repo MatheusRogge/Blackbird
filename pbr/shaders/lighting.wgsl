@@ -2756,7 +2756,12 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance
     return out;
 }
 
-// Additive: rgb is added to the scene, alpha leaves it unchanged.
+// A streak or splash is gone from a pixel by the next frame, so `taa` averaging it into its history
+// would all but erase it: `taa` takes this many times its coverage of the pixel from this frame.
+const PARTICLE_REACTIVE: f32 = 8.0;
+
+// Additive: rgb is added to the scene; alpha lowers the scene's from 1 by the share `taa` should
+// take from this frame.
 @fragment
 fn fs_particle(in: ParticleVertex) -> @location(0) vec4<f32> {
     var shape: f32;
@@ -2784,7 +2789,9 @@ fn fs_particle(in: ParticleVertex) -> @location(0) vec4<f32> {
         soft = select(0.0, 1.0, scene - in.depth > -PARTICLE_REST_TOLERANCE);
     }
     if soft <= 0.0 { discard; }
-    return vec4f(in.radiance * (cp.exposure * in.weight * shape * soft), 0.0);
+    let coverage = in.weight * shape * soft;
+    let reactive = select(saturate(coverage * PARTICLE_REACTIVE), 0.0, in.kind == RENDER_DISC);
+    return vec4f(in.radiance * (cp.exposure * coverage), reactive);
 }
 
 // ---------------------------------------------------------------------------------------------

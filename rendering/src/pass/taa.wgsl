@@ -20,7 +20,8 @@ override USE_HISTORY: bool = true;
 // Per pixel, the UV offset to where its surface was last frame (`gbuffer`).
 @group(0) @binding(5) var t_velocity: texture_2d<f32>;
 
-// Share of the current frame in the result.
+// Share of the current frame in the result; more where fast particles lowered its alpha
+// (`fs_particle`).
 const CURRENT_WEIGHT: f32 = 0.1;
 // History is clipped to the neighbourhood's mean ± this many standard deviations.
 const CLIP_SIGMAS: f32 = 1.0;
@@ -122,6 +123,7 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
         }
     }
     let current = sum / weight_sum;
+    let weight = max(CURRENT_WEIGHT, 1.0 - textureLoad(t_color, nearest, 0).a);
     if !USE_HISTORY {
         return vec4f(current, 1.0);
     }
@@ -132,7 +134,7 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
         return vec4f(current, 1.0);
     }
     let history = clip_to_box(compress(sample_history(history_uv, out_dims)), mean - CLIP_SIGMAS * sigma, mean + CLIP_SIGMAS * sigma);
-    return vec4f(max(expand(mix(history, compress(current), CURRENT_WEIGHT)), vec3f(0.0)), 1.0);
+    return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
 }
 
 @fragment
@@ -153,7 +155,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             m2 += c * c;
         }
     }
-    let current = textureLoad(t_color, px, 0).rgb;
+    let sample = textureLoad(t_color, px, 0);
+    let current = sample.rgb;
+    let weight = max(CURRENT_WEIGHT, 1.0 - sample.a);
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
 
@@ -175,5 +179,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let history = clip_to_box(compress(sample_history(history_uv, dims)), mean - CLIP_SIGMAS * sigma, mean + CLIP_SIGMAS * sigma);
-    return vec4f(max(expand(mix(history, compress(current), CURRENT_WEIGHT)), vec3f(0.0)), 1.0);
+    return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
 }

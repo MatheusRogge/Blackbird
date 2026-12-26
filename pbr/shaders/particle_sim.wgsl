@@ -15,6 +15,7 @@ const FLAG_PREWARM: u32 = 1u;
 const FLAG_SETTLE: u32 = 8u;
 const FLAG_KILL: u32 = 16u;
 const FLAG_SPLASH: u32 = 32u;
+const FLAG_WEATHER: u32 = 64u;
 // A drop that hits a surface under FLAG_SPLASH becomes a splash this many times its size, living
 // this long (± 25 %).
 const SPLASH_SCALE: f32 = 12.0;
@@ -46,6 +47,10 @@ struct ParticleState {
 @group(0) @binding(5) var t_depth: texture_depth_2d;
 @group(0) @binding(6) var t_normal: texture_2d<f32>;
 @group(0) @binding(7) var<uniform> camera: CameraUniform;
+// The rain cover map (rendering::pass::shadow): depth from straight above, and the start of the
+// ShadowView it was drawn with.
+@group(0) @binding(8) var<uniform> rain_view_proj: mat4x4<f32>;
+@group(0) @binding(9) var rain_cover: texture_depth_2d;
 
 fn pcg(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
@@ -190,6 +195,14 @@ fn to_screen(pos: vec3<f32>) -> Screen {
     return s;
 }
 
+// Whether something stands between `pos` and the sky: a roof, or the ground it fell through.
+fn covered(pos: vec3<f32>) -> bool {
+    let ndc = (rain_view_proj * vec4f(pos, 1.0)).xyz;
+    if any(abs(ndc.xy) >= vec2f(1.0)) { return false; }
+    let texel = vec2<i32>((ndc.xy * vec2f(0.5, -0.5) + 0.5) * vec2f(textureDimensions(rain_cover)));
+    return textureLoad(rain_cover, texel, 0) < saturate(ndc.z);
+}
+
 // `p` has just moved from `previous`: a step that crosses from in front of the visible surface to
 // just behind it hits the surface. Then it settles there (FLAG_SETTLE), dies (FLAG_KILL) or turns
 // into a splash (FLAG_SPLASH).
@@ -250,6 +263,10 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3<u32>) {
         p.pos += flow(e, p.pos, p.rand) * dt;
         if (e.info.y & (FLAG_SETTLE | FLAG_KILL | FLAG_SPLASH)) != 0u {
             collide(&p, previous, e.info.y);
+        }
+        // New drops get here a frame old, before they have faded in.
+        if (e.info.y & FLAG_WEATHER) != 0u && covered(p.pos) {
+            p.age = p.life;
         }
     }
     particles[i] = p;

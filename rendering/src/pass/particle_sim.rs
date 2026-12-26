@@ -11,7 +11,7 @@ use crate::{
     graph::{NodeId, RenderGraph},
     origin::RenderOrigin,
     particles::{EmitterShape, ParticleCollision, ParticleEmitter, ParticleLighting, ParticleRender},
-    pass::{Pass, PassContext, PassDesc},
+    pass::{Pass, PassContext, PassDesc, shadow::ShadowOutputs},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
 };
@@ -32,6 +32,7 @@ const FLAG_UNLIT: u32 = 4;
 const FLAG_SETTLE: u32 = 8;
 const FLAG_KILL: u32 = 16;
 const FLAG_SPLASH: u32 = 32;
+const FLAG_WEATHER: u32 = 64;
 /// `GpuEmitter::info.w`: how the emitter's particles are drawn. Mirrored in `lighting.wgsl`.
 const RENDER_DISC: u32 = 0;
 const RENDER_STREAK: u32 = 1;
@@ -137,6 +138,8 @@ pub struct ParticleSimPass {
     depth_id: ResourceId,
     normal_id: ResourceId,
     camera_buffer_id: ResourceId,
+    rain_cover_id: ResourceId,
+    rain_view_id: ResourceId,
     slots_in_use: Arc<AtomicU32>,
 }
 
@@ -147,12 +150,13 @@ struct Pipelines {
 }
 
 impl ParticleSimPass {
-    /// `depth_id` / `normal_id` are the G-buffer's, for collisions.
+    /// `depth_id` / `normal_id` are the G-buffer's, for collisions; `shadow` has the rain cover map.
     pub fn new(
         graph: &mut RenderGraph,
         depth_id: ResourceId,
         normal_id: ResourceId,
         camera_buffer_id: ResourceId,
+        shadow: &ShadowOutputs,
         shader: ShaderAsset,
         debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, ParticleOutputs) {
@@ -189,6 +193,8 @@ impl ParticleSimPass {
             depth_id,
             normal_id,
             camera_buffer_id,
+            rain_cover_id: shadow.rain_cover_id,
+            rain_view_id: shadow.rain_view_id,
             slots_in_use: Arc::clone(&slots_in_use),
         };
         (pass, ParticleOutputs { particles_id, params_id, state_id, draw_list_id, slots_in_use })
@@ -259,6 +265,8 @@ impl ParticleSimPass {
                 texture(5, wgpu::TextureSampleType::Depth),
                 texture(6, wgpu::TextureSampleType::Float { filterable: false }),
                 buffer(7, wgpu::BufferBindingType::Uniform),
+                buffer(8, wgpu::BufferBindingType::Uniform),
+                texture(9, wgpu::TextureSampleType::Depth),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -318,6 +326,10 @@ fn gpu_emitter(emitter: &ParticleEmitter, state: &mut EmitterState, spawn_start:
     } else {
         local
     });
+    // The weather's own emitter, which is no entity.
+    if state.key == EntityKey::default() {
+        flags |= FLAG_WEATHER;
+    }
     if emitter.light_only {
         flags |= FLAG_LIGHT_ONLY;
     }
@@ -351,7 +363,7 @@ impl PassDesc for ParticleSimPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        vec![self.depth_id, self.normal_id, self.camera_buffer_id]
+        vec![self.depth_id, self.normal_id, self.camera_buffer_id, self.rain_cover_id, self.rain_view_id]
     }
 
     fn writes(&self) -> Vec<ResourceId> {
@@ -377,17 +389,19 @@ impl Pass for ParticleSimPass {
         world: &World,
     ) {
         let buffer = |id| ctx.buffers.get(id).copied();
-        let (Some(particles), Some(params_buf), Some(state_buf), Some(free_list), Some(draw_list), Some(camera)) = (
+        let (Some(particles), Some(params_buf), Some(state_buf), Some(free_list), Some(draw_list), Some(camera), Some(rain_view)) = (
             buffer(&self.particles_id),
             buffer(&self.params_id),
             buffer(&self.state_id),
             buffer(&self.free_list_id),
             buffer(&self.draw_list_id),
             buffer(&self.camera_buffer_id),
+            buffer(&self.rain_view_id),
         ) else {
             return;
         };
-        let (Some(&depth), Some(&normal)) = (ctx.views.get(&self.depth_id), ctx.views.get(&self.normal_id)) else {
+        let view = |id| ctx.views.get(id).copied();
+        let (Some(depth), Some(normal), Some(rain_cover)) = (view(&self.depth_id), view(&self.normal_id), view(&self.rain_cover_id)) else {
             return;
         };
         if self.pipelines.is_none() {
@@ -451,6 +465,8 @@ impl Pass for ParticleSimPass {
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(depth) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(normal) },
                     wgpu::BindGroupEntry { binding: 7, resource: camera.binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: rain_view.binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(rain_cover) },
                 ],
             });
             self.bind_group = Some((key, bind_group));

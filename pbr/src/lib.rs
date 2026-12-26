@@ -305,6 +305,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 gbuffer_outputs.depth_id,
                 gbuffer_outputs.normal_id,
                 camera_buffer_id,
+                &shadow_outputs,
                 ShaderAsset::from_raw(include_str!("../shaders/particle_sim.wgsl")),
                 Arc::clone(&debug_flags),
             );

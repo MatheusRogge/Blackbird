@@ -578,6 +578,11 @@ pub fn sway(world: &World) -> [f32; 2] {
 
 /// Drops at full rain, alive at once.
 const RAIN_DROPS: u32 = 40_000;
+/// Diameters (m) of the smallest and largest drops, a few times a real one's.
+const DROP_SIZE: [f32; 2] = [0.004, 0.008];
+/// Over 1 because a streak spreads its drop's light along its whole length: a drop 5 m away still
+/// covers only about a tenth of what is behind it.
+const DROP_OPACITY: f32 = 10.0;
 /// Metres the rain falls each second.
 const RAIN_SPEED: f32 = 9.0;
 /// Metres snowflakes fall each second.
@@ -587,7 +592,7 @@ const FALL_HEIGHT: f32 = 15.0;
 
 /// The weather's rain, or snow when cold (`Weather::snow`, sleet between): streaks, or slow
 /// drifting flakes, falling in a box around the camera (`ParticleEmitter::follow_camera`, raised
-/// to `eye_y`), slanted by the wind, dying on visible surfaces. `None` while neither it nor its
+/// to `eye_y`), slanted by the wind, dying on visible surfaces and under cover (`shadow`'s rain cover map). `None` while neither it nor its
 /// target rains nor a local storm over the camera (`storm_rain`); its spawn rate follows the
 /// heavier of `current.rain` and the storm's, so it thins and stops as that falls.
 pub fn rain(world: &World, eye_y: f32) -> Option<ParticleEmitter> {
@@ -609,11 +614,11 @@ pub fn rain(world: &World, eye_y: f32) -> Option<ParticleEmitter> {
         count: RAIN_DROPS,
         spawn_rate: falling.clamp(0.0, 1.0) * RAIN_DROPS as f32 / lifetime[1],
         lifetime,
-        size: [mix(0.0012, 0.004), mix(0.0025, 0.01)],
+        size: [mix(DROP_SIZE[0], 0.004), mix(DROP_SIZE[1], 0.01)],
         velocity: Vec3::new(x * lean, -fall, z * lean),
         turbulence: mix(0.15, 0.6),
         color: Vec3::new(mix(0.75, 0.9), mix(0.8, 0.92), mix(0.9, 0.95)),
-        opacity: mix(0.2, 0.7),
+        opacity: mix(DROP_OPACITY, 0.7),
         collision: ParticleCollision::Kill,
         render: if snow > 0.5 { ParticleRender::Disc } else { ParticleRender::Streak },
         stretch: mix(0.035, 0.0),
