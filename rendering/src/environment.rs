@@ -301,7 +301,7 @@ impl Weather {
         let t = (self.clock - slot * f64::from(FLASH_SLOT)) as f32;
         let strokes = [(0.0, 1.0), (0.09, 0.5 + 0.5 * unit_hash(key ^ 0x51)), (0.22, 0.3 + 0.7 * unit_hash(key ^ 0xa7))];
         let brightness: f32 = strokes.iter().filter(|&&(at, _)| t >= at).map(|&(at, amplitude)| amplitude * (-(t - at) / STROKE_DECAY).exp()).sum();
-        if brightness < 0.01 {
+        if brightness < FLASH_END {
             return None;
         }
         let angle = unit_hash(key.wrapping_mul(3) + 1) * std::f32::consts::TAU;
@@ -591,6 +591,9 @@ const STROKE_DECAY: f32 = 0.04;
 const FLASH_RADIUS: f32 = 2500.0;
 /// Nits a flash's first stroke adds to the clouds at its centre.
 const FLASH_RADIANCE: f32 = 600.0;
+
+/// Share of a first stroke's light below which a flash is over: under what shows on a dark night.
+const FLASH_END: f32 = 5e-4;
 
 /// `key` hashed to 0..1 (SplitMix64).
 fn unit_hash(key: u64) -> f32 {

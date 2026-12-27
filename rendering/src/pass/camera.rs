@@ -33,7 +33,9 @@ struct CameraUniform {
     pub fog: [f32; 4],
     /// rgb: the fog's radiance (nits); w: the weather's rain.
     pub fog_color: [f32; 4],
-    /// xyz: the render origin (`crate::origin`), which every world position above is relative to.
+    /// xyz: the render origin (`crate::origin`), which every world position above is relative to;
+    /// w: 1 while lightning flashes (`environment::lightning`) and the frame after, whose history
+    /// holds its light.
     pub origin: [f32; 4],
     /// x: the weather's snow cover, y: its frost (`environment::snow_cover`); zw: x and z of
     /// the unit vector toward the first sky light, whose y is positive.
@@ -104,6 +106,8 @@ pub struct CameraPass {
     prev_origin: ultraviolet::DVec3,
     frame: u32,
     time: f32,
+    /// Lightning flashed last frame.
+    flashed: bool,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
 }
 
@@ -123,6 +127,7 @@ impl CameraPass {
                 prev_origin: ultraviolet::DVec3::zero(),
                 frame: 0,
                 time: 0.0,
+                flashed: false,
                 debug_flags,
             },
             camera_buffer_id,
@@ -213,6 +218,8 @@ impl Pass for CameraPass {
             let toward = -sun.direction.normalized();
             [uniform.weather[2], uniform.weather[3]] = [toward.x, toward.z];
         }
+        let flashing = crate::environment::lightning(world).is_some();
+        uniform.origin[3] = f32::from(std::mem::replace(&mut self.flashed, flashing) || flashing);
         let [wetness, rain] = crate::environment::wetness(world);
         uniform.fog[3] = wetness;
         uniform.fog_color[3] = rain;

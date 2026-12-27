@@ -470,6 +470,8 @@ const OPEN_SKY_SAMPLES: u32 = 8u;
 // under cloud isn't left black (a scene that fits the grid has nothing out there).
 fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
     var irradiance = vec3f(0.0);
+    let flashing = camera.origin.w > 0.0;
+    var opening = 0.0;
     var remaining = 1.0;
     for (var c = 0u; c < probe_params.cascade_count; c++) {
         let grid = probe_params.cascades[c];
@@ -482,11 +484,15 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
         let w = select(saturate(inset / CASCADE_BLEND_CELLS), saturate(1.0 + inset / SKY_BLEND_CELLS), last);
         if w <= 0.0 { continue; }
         irradiance += remaining * w * sample_cascade(c, grid_pos, biased_pos, pos_ws, N_ws, dir);
+        if flashing { opening += remaining * w * sky_opening(c, grid_pos); }
         remaining *= 1.0 - w;
         if remaining <= 0.0 { break; }
     }
     if remaining > 0.0 {
         irradiance += remaining * open_sky(dir);
+    }
+    if opening > 0.0 {
+        irradiance += opening * flash_light(dir);
     }
     return irradiance * probe_params.indirect_intensity;
 }
@@ -508,6 +514,43 @@ fn open_sky(dir: vec3<f32>) -> vec3<f32> {
         sum += select(ground, sky_color(d), d.y > 0.0);
     }
     return sum / f32(OPEN_SKY_SAMPLES);
+}
+
+// `open_sky`'s share from lightning, which probes don't hold (`sample_sky` in probe_trace.wgsl).
+fn flash_light(dir: vec3<f32>) -> vec3<f32> {
+    let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(dir.y) > 0.99);
+    let t = normalize(cross(up, dir));
+    let b = cross(dir, t);
+    let ground = textureSampleLevel(t_sky, probe_sampler, panorama_uv(vec3f(0.0, 1.0, 0.0)), 0.0).a * GROUND_BOUNCE;
+    var sum = 0.0;
+    for (var i = 0u; i < OPEN_SKY_SAMPLES; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(OPEN_SKY_SAMPLES));
+        let phi = f32(i) * 2.39996323;
+        let d = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + dir * sqrt(1.0 - r * r));
+        sum += select(ground, textureSampleLevel(t_sky, probe_sampler, panorama_uv(d), 0.0).a, d.y > 0.0);
+    }
+    return FLASH_COLOR * (sum / f32(OPEN_SKY_SAMPLES));
+}
+
+// How open the sky is above `grid_pos` (0..1): how far cascade `c`'s probes around it see upward,
+// as a share of what their rays reach.
+fn sky_opening(c: u32, grid_pos: vec3<f32>) -> f32 {
+    let grid = probe_params.cascades[c];
+    let dim = vec3<i32>(probe_params.grid_dim);
+    let base = vec3<i32>(floor(grid_pos));
+    let frac = grid_pos - floor(grid_pos);
+    let up_uv = octahedral_encode(vec3f(0.0, 1.0, 0.0));
+    var sum = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let step = vec3i(i & 1, (i >> 1u) & 1, i >> 2u);
+        let cell = grid.cell_origin + clamp(base + step, vec3i(0), dim - 1);
+        let s = (cell % dim + dim) % dim;
+        let slot = c * probe_params.probe_count + u32(s.x + dim.x * (s.y + dim.y * s.z));
+        let w = mix(1.0 - frac, frac, vec3f(step));
+        let seen = textureSampleLevel(visibility_atlas, probe_sampler, visibility_atlas_uv(slot, up_uv), 0.0).r;
+        sum += w.x * w.y * w.z * smoothstep(0.3, 0.9, seen / grid.max_ray_distance);
+    }
+    return sum;
 }
 
 // Cascade `c`'s probes around `grid_pos` (`biased_pos` in its cells), trilinear and weighted.
@@ -1452,7 +1495,8 @@ fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
     if cp.num_sky_lights == 0u {
         return vec3f(0.0);
     }
-    return textureSampleLevel(t_sky, probe_sampler, panorama_uv(ray_dir), 0.0).rgb;
+    let sky = textureSampleLevel(t_sky, probe_sampler, panorama_uv(ray_dir), 0.0);
+    return sky.rgb + FLASH_COLOR * sky.a;
 }
 
 // The sun's disc: the first sky light's illuminance at the camera spread over its solid angle.
@@ -2714,7 +2758,8 @@ fn cs_fog_inject(@builtin(global_invocation_id) id: vec3<u32>) {
     // view depth, with this projection's ratio of distance to depth there.
     let f_centre = (f32(id.z) + 0.5) / slices;
     let prev = camera.prev_view_proj * vec4f(cam + dir * (FOG_VOLUME_DISTANCE * f_centre * f_centre), 1.0);
-    if fog_params.history > 0.0 && prev.w > 0.0 {
+    // Lightning outruns the history.
+    if fog_params.history > 0.0 && prev.w > 0.0 && camera.origin.w == 0.0 {
         let prev_uv = prev.xy / prev.w * vec2f(0.5, -0.5) + 0.5;
         let prev_dist = prev.w / dot(fog_ray(prev_uv), -camera.inv_view[2].xyz);
         let prev_z = sqrt(prev_dist / FOG_VOLUME_DISTANCE);

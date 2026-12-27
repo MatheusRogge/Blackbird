@@ -113,7 +113,11 @@ fn upscaled_history_uv(uv: vec2<f32>, px: vec2<i32>) -> vec2<f32> {
 }
 
 // This frame's share (x) and the standard deviations to clip to (y) for history `moved` pixels away.
+// While lightning changes the light, the history is let go as when moving.
 fn blend_for(moved: vec2<f32>) -> vec2<f32> {
+    if camera.origin.w > 0.0 {
+        return vec2f(CURRENT_WEIGHT, CLIP_SIGMAS);
+    }
     return mix(vec2f(STILL_WEIGHT, STILL_CLIP_SIGMAS), vec2f(CURRENT_WEIGHT, CLIP_SIGMAS), saturate(length(moved)));
 }
 
@@ -125,8 +129,12 @@ fn detail(low: f32, high: f32, mean: f32) -> f32 {
 }
 
 // Whether the input pixels around `px` show one thing moving with the camera alone. A detail held
-// by, or beside, something that moves would stay behind as a ghost.
+// by, or beside, something that moves would stay behind as a ghost, and one held through lightning
+// would stay lit by it.
 fn steady(px: vec2<i32>) -> bool {
+    if camera.origin.w > 0.0 {
+        return false;
+    }
     let size = vec2<i32>(textureDimensions(t_velocity));
     let dims = vec2f(size);
     let velocity = textureLoad(t_velocity, px, 0).xy;

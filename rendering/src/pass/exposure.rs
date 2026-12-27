@@ -338,6 +338,11 @@ impl Pass for ExposurePass {
         }
         let _ = device.poll(wgpu::PollType::Poll);
 
+        // Eyes don't adapt to a flash: measured, it left the night dim for seconds.
+        if crate::environment::lightning(world).is_some() {
+            self.elapsed = 0.0;
+            return;
+        }
         let Some((buffer, state)) = gpu.ring.iter_mut().find(|(_, s)| matches!(s, State::Free)) else { return };
         let view = std::ptr::from_ref(color) as usize;
         if gpu.bind_group.as_ref().is_none_or(|(k, _)| *k != view) {

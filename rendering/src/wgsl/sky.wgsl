@@ -18,7 +18,11 @@ fn sky_view_uv(dir: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
     return vec2f(acos(clamp(cos_azimuth, -1.0, 1.0)) / 3.14159265, v);
 }
 
-// Sky panorama (rendering::pass::clouds) texture coordinates of the world direction `dir` (unit):
+// A lightning flash's tint: bluish white.
+const FLASH_COLOR: vec3<f32> = vec3f(0.8, 0.87, 1.0);
+
+// Sky panorama (rendering::pass::clouds; a: what lightning adds to it, times
+// FLASH_COLOR: apart, as beside it the night's own would be lost to rounding) texture coordinates of the world direction `dir` (unit):
 // u the azimuth round +y, v from straight up (0) to straight down (1).
 fn panorama_uv(dir: vec3<f32>) -> vec2<f32> {
     return vec2f(atan2(dir.z, dir.x) / 6.28318531 + 0.5, acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265);

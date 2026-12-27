@@ -473,6 +473,8 @@ fn shade_hit(pos: vec3<f32>, normal: vec3<f32>, to_probe: vec3<f32>, tri: BvhTri
     return radiance;
 }
 
+// Without lightning: probes average over seconds and take turns, so some kept a flash's glow long
+// after it while others missed it (lighting.wgsl adds it itself, `flash_light`).
 fn sample_sky(ray_dir: vec3<f32>) -> vec3<f32> {
     if light_counts.num_sky == 0u {
         return vec3f(0.0);

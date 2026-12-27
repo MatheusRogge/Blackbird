@@ -17,7 +17,8 @@ struct CameraUniform {
     fog:            vec4<f32>,
     // rgb: the fog's radiance (nits); w: the weather's rain.
     fog_color:      vec4<f32>,
-    // xyz: the render origin, which world positions here are relative to (y = 0).
+    // xyz: the render origin, which world positions here are relative to (y = 0); w: 1 while
+    // lightning flashes and the frame after.
     origin:         vec4<f32>,
     // x: the weather's snow cover, y: its frost (rendering::environment::snow_cover); zw: x and z of
     // the unit vector toward the sun or moon (y > 0).

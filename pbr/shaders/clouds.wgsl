@@ -86,8 +86,6 @@ const SHADOW_STEPS: u32 = 32u;
 const SHADOW_MARCH: f32 = 10000.0;
 // Sky light scattered in, as a share of the sky's radiance (the rest is shadowed by cloud above).
 const AMBIENT: f32 = 0.6;
-// A lightning flash's tint: bluish white.
-const FLASH_COLOR: vec3<f32> = vec3f(0.8, 0.87, 1.0);
 // Under cover, the share of the sky's light that comes down through thin cloud, and the optical depth
 // above that halves it (two-stream: 1 / (1 + depth / this)): thick parts of the deck are dark bellies
 // and thin ones bright breaks. Heights (m) the cloud above is sampled at, and the stretch each stands for.
@@ -330,6 +328,8 @@ struct Clouds {
     color: vec4<f32>,
     // Transmittance-weighted distance (m) to the cloud.
     distance: f32,
+    // Lightning's share of the radiance, times FLASH_COLOR.
+    flash: f32,
 }
 
 // A closed deck where the march gives up, a plain grey (premultiplied, a: its cover); broken clouds
@@ -341,7 +341,7 @@ fn far_deck(horizon: vec3<f32>) -> vec4<f32> {
 
 // The clouds along `dir` up to `limit` m.
 fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
-    var out = Clouds(vec4f(0.0, 0.0, 0.0, 1.0), FADE_END);
+    var out = Clouds(vec4f(0.0, 0.0, 0.0, 1.0), FADE_END, 0.0);
     if params.sun.w <= 0.0 { return out; }
     let eye = camera.inv_view[3].xyz + camera.origin.xyz;
     let origin = vec3f(0.0, PLANET_RADIUS + eye.y, 0.0);
@@ -365,6 +365,7 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     let sun = params.sun_illuminance.rgb;
 
     var radiance = vec3f(0.0);
+    var flash = 0.0;
     var transmittance = 1.0;
     var weighted = 0.0;
     var weight = 0.0;
@@ -388,15 +389,18 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
         inside++;
         let grey = vec3f(dot(sky, vec3f(0.2126, 0.7152, 0.0722)) * overhead);
         var ambient = mix(sky, grey, covered) * AMBIENT;
+        var glow = 0.0;
         if params.flash.w > 0.0 {
             // Lightning lights the cloud from inside, fading over its radius.
             let r = distance(pos.xz, params.flash.xy) / params.flash.z;
-            ambient += FLASH_COLOR * (params.flash.w * exp(-r * r));
+            glow = params.flash.w * exp(-r * r);
+            ambient += FLASH_COLOR * glow;
         }
         let source = sun * sun_scattering(pos, planet_pos, phases, d) + ambient;
         // Scattering = extinction (albedo 1): the step's in-scattering, integrated exactly.
         let absorbed = transmittance * (1.0 - step_transmittance);
         radiance += source * absorbed;
+        flash += glow * absorbed;
         weighted += t * absorbed;
         weight += absorbed;
         transmittance *= step_transmittance;
@@ -405,6 +409,7 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     let fade = 1.0 - smoothstep(FADE_START, FADE_END, start);
     out.color = mix(vec4f(far.rgb, 1.0 - far.a), vec4f(radiance, transmittance), fade);
     out.distance = select(FADE_END, weighted / weight, weight > 0.0);
+    out.flash = flash * fade;
     return out;
 }
 
@@ -512,7 +517,7 @@ fn cs_panorama(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir = panorama_dir((vec2<f32>(id) + 0.5) / vec2<f32>(size));
     let sky = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(dir, params.sun.xyz), 0.0).rgb;
     let clouds = march(dir, SKY_LIMIT, interleaved_gradient_noise(vec2<f32>(id)));
-    textureStore(out_panorama, id, vec4f(with_ground(sky, dir) * clouds.color.a + clouds.color.rgb, 1.0));
+    textureStore(out_panorama, id, vec4f(with_ground(sky, dir) * clouds.color.a + clouds.color.rgb - FLASH_COLOR * clouds.flash, clouds.flash));
 }
 
 // The cloud shadow map: from each texel's point on the cloud base (flat over the map's 16 km),
