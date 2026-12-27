@@ -365,6 +365,8 @@ pub struct EditorState {
 
     pub editor_camera_key: Option<EntityKey>,
     pub camera_settings: CameraSettings,
+    /// The camera is being looked around, orbited or panned with a held mouse button.
+    pub camera_dragging: bool,
     /// The View menu (`gizmos`: markers for unselected lights and objects; the selection's gizmo
     /// is always drawn) and the GI settings, mirrored from the renderer's debug flags by the UI each
     /// frame and saved in `project.json` with the camera settings.
@@ -460,6 +462,7 @@ impl EditorState {
             burst_size: 100,
             editor_camera_key: None,
             camera_settings: CameraSettings::default(),
+            camera_dragging: false,
             view_settings: ViewSettings::default(),
             gi_settings: GiSettings::default(),
             quality: QualitySettings::default(),

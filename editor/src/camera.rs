@@ -82,6 +82,10 @@ impl EditorCameraController {
         }
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     pub fn tick(
         &mut self,
         input: &mut InputBuffer,

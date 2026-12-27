@@ -272,6 +272,7 @@ impl Plugin for EditorPlugin {
             let s = self.state.lock().expect("editor state mutex poisoned");
             (s.viewed_camera().is_some(), s.camera_settings.clone())
         };
+        let mut dragging = false;
         if !in_camera_preview && let Some(ctrl) = &mut self.camera_controller {
             let ui_wants_pointer = engine.ui_wants_pointer();
             let ui_wants_keyboard = engine.ui_wants_keyboard();
@@ -283,7 +284,9 @@ impl Plugin for EditorPlugin {
             if settings.move_speed != speed {
                 self.state.lock().expect("editor state mutex poisoned").camera_settings.move_speed = settings.move_speed;
             }
+            dragging = ctrl.is_dragging();
         }
+        self.state.lock().expect("editor state mutex poisoned").camera_dragging = dragging;
     }
 }
 

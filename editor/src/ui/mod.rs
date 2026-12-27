@@ -51,6 +51,10 @@ impl UiLayer for EditorUiLayer {
         build::draw_log_window(ctx, &mut state);
         draw_camera_hints(ctx);
         draw_prompt(ctx, &mut state);
+        // Not for a click, which selects or opens the Add menu.
+        if state.camera_dragging && ctx.input(|i| i.pointer.is_decidedly_dragging()) {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         state.close_guard.set_veto(state.is_dirty());
         if state.close_guard.take_close_request() {

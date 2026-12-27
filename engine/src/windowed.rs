@@ -44,6 +44,25 @@ impl rendering::renderer::OverlayPass for EguiOverlay {
     }
 }
 
+/// Cursors egui's widgets don't use come out as the arrow.
+#[cfg(feature = "ui")]
+fn to_winit_cursor(icon: ui::egui::CursorIcon) -> winit::window::CursorIcon {
+    use ui::egui::CursorIcon as E;
+    use winit::window::CursorIcon as W;
+    match icon {
+        E::PointingHand => W::Pointer,
+        E::Text => W::Text,
+        E::Grab => W::Grab,
+        E::Grabbing => W::Grabbing,
+        E::NotAllowed => W::NotAllowed,
+        E::ResizeHorizontal | E::ResizeEast | E::ResizeWest | E::ResizeColumn => W::EwResize,
+        E::ResizeVertical | E::ResizeNorth | E::ResizeSouth | E::ResizeRow => W::NsResize,
+        E::ResizeNwSe | E::ResizeNorthWest | E::ResizeSouthEast => W::NwseResize,
+        E::ResizeNeSw | E::ResizeNorthEast | E::ResizeSouthWest => W::NeswResize,
+        _ => W::Default,
+    }
+}
+
 /// Lets an application intercept the window's close button, e.g. to ask about unsaved work.
 /// Cheap to clone; every clone shares the same state, so it can live in the app's own state and
 /// be used from any thread.
@@ -265,6 +284,8 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
             .name("render".into())
             .spawn(move || {
                 let mut renderer = renderer;
+                #[cfg(feature = "ui")]
+                let mut cursor = ui::egui::CursorIcon::Default;
 
                 loop {
                     if let Some((w, h)) = pending_resize.lock().expect("pending_resize poisoned").take() {
@@ -293,6 +314,14 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
                             let overlay: Option<&mut dyn rendering::renderer::OverlayPass> = None;
 
                             renderer.render(&world, overlay);
+
+                            #[cfg(feature = "ui")]
+                            if let Some(icon) = egui_overlay.as_ref().map(|e| e.0.cursor_icon())
+                                && icon != cursor
+                            {
+                                cursor = icon;
+                                window_clone.set_cursor(to_winit_cursor(icon));
+                            }
 
                             if let Ok(mut s) = frame_stats_arc.write() {
                                 *s = renderer.frame_stats().clone();

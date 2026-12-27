@@ -23,10 +23,12 @@ pub const SCENE_VIEWPORT_ID: &str;              // egui temp data key (an egui::
 1. The render thread receives the frame's `Vec<InputEvent>` from the game thread → `on_events`.
 2. `Renderer::render` runs the graph, then calls the overlay with a **non-sRGB view** of the swapchain texture (egui outputs gamma-space colors) and submits it in a separate command buffer.
 3. `execute` runs every layer in order, tessellates, and renders with `LoadOp::Load` on top of the frame.
-4. There is no `egui-winit`, so nothing else applies egui's `PlatformOutput`: `execute` handles `OutputCommand::CopyText` itself through `arboard` (opened on the first copy, from the render thread). Paste, cursor icons and URL opening are not wired.
+4. There is no `egui-winit`, so nothing else applies egui's `PlatformOutput`: `execute` handles `OutputCommand::CopyText` itself through `arboard` (opened on the first copy, from the render thread). Paste and URL opening are not wired.
 5. After the pass it stores `egui_wants_pointer_input()` / `egui_wants_keyboard_input()` into the shared atomics. The game thread reads them through `Engine::ui_wants_pointer()` / `ui_wants_keyboard()`, one frame late.
 
 Layers get `&World` under the render thread's **read** lock. Don't mutate game state from a layer. Share an `Arc<Mutex<_>>` with a plugin instead (that is how `editor` does it), and use `try_lock` so the render thread never blocks on the game thread.
+
+`EguiRenderer::cursor_icon` is the cursor egui asked for last frame; the render thread sets it on the window when it changes (`to_winit_cursor`). A layer picks one with `ctx.set_cursor_icon`.
 
 ## Scene viewport
 A host whose UI shows the scene in only part of the window (the editor's viewport between its panels) stores that rect each frame as egui temp data under `SCENE_VIEWPORT_ID`. `EguiOverlay::scene_viewport` hands it (in physical pixels) to `Renderer::render`, which then renders the graph at that size and has `present` draw it there; without it the scene fills the window. It's read before the graph runs, so it is a frame old. The F1 overlay (`rendering::DebugLayer`) anchors to the same rect.

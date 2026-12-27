@@ -19,6 +19,7 @@ pub struct EguiRenderer {
     ui_wants_keyboard: Arc<AtomicBool>,
     // Opened on the first copy; None until then, or if the platform has no clipboard.
     clipboard: Option<arboard::Clipboard>,
+    cursor_icon: egui::CursorIcon,
 }
 
 impl EguiRenderer {
@@ -46,6 +47,7 @@ impl EguiRenderer {
             ui_wants_pointer,
             ui_wants_keyboard,
             clipboard: None,
+            cursor_icon: egui::CursorIcon::Default,
         }
     }
 
@@ -162,6 +164,11 @@ impl EguiRenderer {
             .then_some([min.x as u32, min.y as u32, (max.x - min.x) as u32, (max.y - min.y) as u32])
     }
 
+    /// The cursor the layers asked for last frame.
+    pub fn cursor_icon(&self) -> egui::CursorIcon {
+        self.cursor_icon
+    }
+
     pub fn execute(
         &mut self,
         device: &wgpu::Device,
@@ -199,6 +206,7 @@ impl EguiRenderer {
             }
         }
 
+        self.cursor_icon = full_output.platform_output.cursor_icon;
         self.ui_wants_pointer
             .store(self.ctx.egui_wants_pointer_input(), Ordering::Relaxed);
         self.ui_wants_keyboard
