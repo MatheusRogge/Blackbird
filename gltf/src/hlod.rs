@@ -1,6 +1,6 @@
 //! Hierarchical LODs of a scene's static meshes: each streaming cell's opaque meshes merged and
 //! simplified (level 0), then 4 × 4 of those (level 1), then 4 × 4 of those (level 2). Colour is
-//! per vertex, each material's mean albedo. What emits light keeps its triangles, as lit windows and
+//! per vertex, each material's mean albedo × the mesh's vertex colour. What emits light keeps its triangles, as lit windows and
 //! lamps are the first things simplifying welds away.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,7 +12,7 @@ use rendering::{
 };
 use ultraviolet::{DVec3, Vec3};
 
-use crate::lod::build_lods;
+use crate::{lod::build_lods, streaming::NodeStreaming};
 
 /// Cells per side an HLOD covers, by level.
 const CELLS: [i32; 3] = [1, 4, 16];
@@ -49,6 +49,12 @@ impl Hlod {
     }
 }
 
+/// Steps per channel (of the square root) triangles are told apart by colour with.
+const SHADES: f32 = 8.0;
+
+/// Meshes wider than this stay out: they would stretch their cell until the camera never left it.
+const MAX_WIDTH: f64 = 2.0 * CELL_SIZE;
+
 /// Metres emitting triangles may stray, at every level: enough to spare the segments of a bulb.
 const GLOW_ERROR: f32 = 0.01;
 
@@ -74,33 +80,59 @@ impl Soup {
         if self.indices.is_empty() {
             return None;
         }
-        let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&self.vertices), size_of::<Vertex>(), std::mem::offset_of!(Vertex, position))
-            .expect("Vertex holds its position");
-        let scale = meshopt::simplify_scale(&adapter);
         let emits = |t: &&[u32; 3]| t.iter().any(|&i| self.vertices[i as usize].tangent[..3].iter().any(|&c| c > 0.0));
         let (glow, dark): (Vec<&[u32; 3]>, Vec<&[u32; 3]>) = self.indices.as_chunks::<3>().0.iter().partition(emits);
         let (mut glow, mut dark) = (glow.into_iter().flatten().copied().collect::<Vec<u32>>(), dark.into_iter().flatten().copied().collect::<Vec<u32>>());
         let child_error = self.error;
+        let mut simplified = false;
         if dark.len() / 3 >= MIN_TRIANGLES {
-            let budget = (SWITCH[level] / SWITCH_PER_ERROR - self.error).max(0.0) as f32 / scale;
-            let mut error = 0.0;
-            let simplified = meshopt::simplify_sloppy(&dark, &adapter, MIN_TRIANGLES * 3, budget, Some(&mut error));
-            if !simplified.is_empty() {
-                self.error += f64::from(error * scale);
-                dark = simplified;
+            let budget = (SWITCH[level] / SWITCH_PER_ERROR - self.error).max(0.0) as f32;
+            // Each shade on its own, or welding would smear roofs down their walls.
+            let mut by_shade: BTreeMap<[u32; 3], Vec<u32>> = BTreeMap::new();
+            for t in dark.as_chunks::<3>().0 {
+                let mean = |c: usize| t.iter().map(|&i| self.vertices[i as usize].color[c]).sum::<f32>() / 3.0;
+                by_shade.entry(std::array::from_fn(|c| (mean(c).max(0.0).sqrt() * SHADES).round() as u32)).or_default().extend(t);
             }
+            dark.clear();
+            let mut worst = 0.0f32;
+            for indices in by_shade.into_values() {
+                // What is under the budget across is dropped.
+                let (fewer, error) = simplified_alone(&self.vertices, &indices, |indices, adapter, scale| {
+                    let mut error = 0.0;
+                    let fewer = meshopt::simplify_sloppy(indices, adapter, 0, budget / scale, Some(&mut error));
+                    (fewer, error)
+                });
+                if !fewer.is_empty() {
+                    worst = worst.max(error);
+                    dark.extend(fewer);
+                }
+            }
+            self.error += f64::from(worst);
+            simplified = true;
         }
         if level == 0 && !glow.is_empty() {
-            glow = meshopt::simplify(&glow, &adapter, 0, GLOW_ERROR / scale, SimplifyOptions::None, None);
+            (glow, _) = simplified_alone(&self.vertices, &glow, |indices, adapter, scale| {
+                (meshopt::simplify(indices, adapter, 0, GLOW_ERROR / scale, SimplifyOptions::None, None), 0.0)
+            });
+        }
+        if dark.is_empty() && glow.is_empty() {
+            return None;
         }
 
         let mut remap = HashMap::new();
         let mut vertices = Vec::new();
-        for i in &mut dark {
-            *i = *remap.entry(*i).or_insert_with(|| {
-                vertices.push(self.vertices[*i as usize]);
-                vertices.len() as u32 - 1
-            });
+        for t in dark.as_chunks_mut::<3>().0 {
+            // Welding leaves a building's corner one of its faces' normals, so each triangle takes its own.
+            let [a, b, c] = t.map(|i| Vec3::from(self.vertices[i as usize].position));
+            let normal = (b - a).cross(c - a);
+            let flat = (simplified && normal.mag_sq() > 0.0).then(|| <[f32; 3]>::from(normal.normalized()));
+            for i in t {
+                let normal = flat.unwrap_or(self.vertices[*i as usize].normal);
+                *i = *remap.entry((*i, normal.map(|c| (c * 64.0).round() as i32))).or_insert_with(|| {
+                    vertices.push(Vertex { normal, ..self.vertices[*i as usize] });
+                    vertices.len() as u32 - 1
+                });
+            }
         }
         // Each emitting triangle moves forward by as much as the walls may have, so they can't bury it.
         let forward = (self.error - child_error) as f32;
@@ -145,6 +177,25 @@ impl Soup {
     }
 }
 
+/// `simplify`'s triangles and error (as a share of the scale it is given, here in metres) for `indices`
+/// with only the vertices they use: it may weld to any it sees.
+fn simplified_alone(
+    vertices: &[Vertex],
+    indices: &[u32],
+    simplify: impl FnOnce(&[u32], &VertexDataAdapter<'_>, f32) -> (Vec<u32>, f32),
+) -> (Vec<u32>, f32) {
+    let mut used = indices.to_vec();
+    used.sort_unstable();
+    used.dedup();
+    let own: Vec<Vertex> = used.iter().map(|&i| vertices[i as usize]).collect();
+    let local: Vec<u32> = indices.iter().map(|i| used.binary_search(i).expect("used holds every index") as u32).collect();
+    let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&own), size_of::<Vertex>(), std::mem::offset_of!(Vertex, position))
+        .expect("Vertex holds its position");
+    let scale = meshopt::simplify_scale(&adapter);
+    let (fewer, error) = simplify(&local, &adapter, scale);
+    (fewer.into_iter().map(|i| used[i as usize]).collect(), error * scale)
+}
+
 /// Each material's mean linear albedo and emitted radiance, factors included, by material index.
 fn material_colors(document: &gltf::Document, images: &[gltf::image::Data]) -> Vec<([f32; 3], [f32; 3])> {
     let mut image_means: HashMap<usize, [f32; 3]> = HashMap::new();
@@ -168,7 +219,7 @@ fn material_colors(document: &gltf::Document, images: &[gltf::image::Data]) -> V
 }
 
 /// The HLODs of `document`'s default scene placed under `root`, children before parents, from
-/// every mesh node but `excluded` and skinned ones (and only their opaque primitives).
+/// every mesh node but `excluded`, skinned and over-wide ones (and only their opaque primitives).
 pub(crate) fn build(document: &gltf::Document, buffers: &[gltf::buffer::Data], images: &[gltf::image::Data], root: DMat4, excluded: &HashSet<usize>) -> Vec<Hlod> {
     let colors = material_colors(document, images);
     let corner = |(x, z): (i32, i32), level: usize| DVec3::new(f64::from(x * CELLS[level]) * CELL_SIZE, 0.0, f64::from(z * CELLS[level]) * CELL_SIZE);
@@ -179,7 +230,12 @@ pub(crate) fn build(document: &gltf::Document, buffers: &[gltf::buffer::Data], i
             continue;
         }
         let world = root * world;
-        let cell = cell_of(world.cols[3].xyz());
+        // By its geometry, not its origin: scenes may bake theirs in place.
+        let Some((min, max)) = NodeStreaming::read(&gltf_node).map(|s| s.bounds(world)) else { continue };
+        if (max.x - min.x).max(max.z - min.z) > MAX_WIDTH {
+            continue;
+        }
+        let cell = cell_of((min + max) * 0.5);
         let origin = corner(cell, 0);
         let mirrored = world.determinant() < 0.0;
         let soup = cells.entry(cell).or_default();
@@ -202,11 +258,13 @@ pub(crate) fn build(document: &gltf::Document, buffers: &[gltf::buffer::Data], i
                 }
             }
             let (color, [r, g, b]) = primitive.material().index().and_then(|i| colors.get(i)).copied().unwrap_or(([1.0; 3], [0.0; 3]));
+            let mut tints: Vec<[f32; 3]> = reader.read_colors(0).map_or_else(Vec::new, |c| c.into_rgb_f32().collect());
+            tints.resize(positions.len(), [1.0; 3]);
             let to_f32 = |v: DVec3| [v.x as f32, v.y as f32, v.z as f32];
-            let vertices = positions.iter().zip(&normals).map(|(p, n)| Vertex {
+            let vertices = positions.iter().zip(&normals).zip(&tints).map(|((p, n), tint)| Vertex {
                 position: to_f32(world.transform_point3(DVec3::from(p.map(f64::from))) - origin),
                 normal: to_f32(world.transform_vec3(DVec3::from(n.map(f64::from))).normalized()),
-                color,
+                color: std::array::from_fn(|c| color[c] * tint[c]),
                 uv: [0.0; 2],
                 tangent: [r, g, b, 1.0],
             });
@@ -307,6 +365,63 @@ mod tests {
                 assert!((lod / before - 1.0).abs() < 0.01, "level {level}: {lod}");
             }
         }
+    }
+
+    #[test]
+    fn simplified_boxes_keep_their_faces_normals() {
+        let mut soup = Soup::default();
+        for house in 0..20 {
+            for axis in 0..3 {
+                for side in [0.0, 1.0] {
+                    let at = |u: f32, v: f32| {
+                        let mut p = [0.0; 3];
+                        (p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3]) = (side * 8.0, u * 8.0, v * 8.0);
+                        let mut normal = [0.0; 3];
+                        normal[axis] = side * 2.0 - 1.0;
+                        // Each face its own colour.
+                        Vertex { position: [p[0] + house as f32 * 12.0, p[1], p[2]], normal, color: normal.map(|c| c * 0.5 + 0.5), uv: [0.0; 2], tangent: [0.0, 0.0, 0.0, 1.0] }
+                    };
+                    let order = if side > 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+                    soup.push([at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)], order);
+                }
+            }
+        }
+        let mesh = soup.finish(0, DVec3::zero()).unwrap().mesh;
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+            let face = (Vec3::from(b.position) - Vec3::from(a.position)).cross(Vec3::from(c.position) - Vec3::from(a.position)).normalized();
+            for v in [a, b, c] {
+                assert!(face.dot(v.normal.into()) > 0.99, "{face:?} {:?}", v.normal);
+                assert_eq!(v.color, v.normal.map(|c| c * 0.5 + 0.5));
+            }
+        }
+    }
+
+    #[test]
+    fn meshes_go_to_the_cell_their_geometry_is_in() {
+        // Three triangles, all of nodes at the origin: at it, 700 m away, and 1 km wide.
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 108, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAvRAAAAAAAAAAAAEAvRAAAAAAAAAAAAAAvRAAAgD8AAAAAAAAAAAAAAAAAAAAAAAB6RAAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 108 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 0, "byteOffset": 36, "componentType": 5126, "count": 3, "type": "VEC3", "min": [700, 0, 0], "max": [701, 1, 0] },
+                { "bufferView": 0, "byteOffset": 72, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1000, 1, 0] }
+            ],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0 } }] },
+                { "primitives": [{ "attributes": { "POSITION": 1 } }] },
+                { "primitives": [{ "attributes": { "POSITION": 2 } }] }
+            ],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2] }],
+            "nodes": [{ "mesh": 0 }, { "mesh": 1 }, { "mesh": 2 }]
+        }"#;
+        let (document, buffers, images) = gltf::import_slice(json.as_bytes()).expect("valid glTF");
+        let hlods = build(&document, &buffers, &images, DMat4::identity(), &HashSet::new());
+        let cells: Vec<_> = hlods.iter().filter(|h| h.level == 0).map(|h| (h.children.clone(), h.min.x, h.max.x)).collect();
+        assert_eq!(cells, [(vec![0], 0.0, 1.0), (vec![1], 700.0, 701.0)]);
     }
 
     #[test]
