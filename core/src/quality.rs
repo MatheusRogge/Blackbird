@@ -80,7 +80,8 @@ pub struct QualityPreset {
     pub cloud_checker: u32,
     /// Frames between cloud shadow map updates.
     pub cloud_shadow_interval: u32,
-    /// Sunlit steps through the height fog past its froxel volume (0: lit by its colour alone).
+    /// Steps through the height fog past its froxel volume, for the sun and for each spot light's beam
+    /// (0: lit by its colour alone).
     pub far_fog_steps: u32,
 }
 
