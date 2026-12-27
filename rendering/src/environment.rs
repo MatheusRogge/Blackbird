@@ -328,15 +328,20 @@ impl Weather {
         let WeatherState { rain, wind, .. } = self.current;
         let relative = self.relative_humidity();
         let saturated = smoothstep(SATURATION, 1.0, relative) * (-wind.max(0.0) / CALM_WIND).exp();
-        HAZE * relative.min(1.0) + RAIN_MIST * rain + SATURATED_FOG * saturated
+        self.haze_density() + RAIN_MIST * rain + SATURATED_FOG * saturated
     }
 
-    /// The hue the fog's haze gives sunlight travelling along `direction` (unit): its transmittance
-    /// through the fog up to the cloud base, at luminance 1, since the passes dim the light by the
-    /// fog themselves. Haze takes more blue than red, so a hazy sun is warmer, the more so the
-    /// lower it stands.
+    /// The share of `fog_density` that is haze: particles fine enough to take more blue than red.
+    fn haze_density(&self) -> f32 {
+        HAZE * self.relative_humidity().min(1.0)
+    }
+
+    /// The hue the haze gives sunlight travelling along `direction` (unit): its transmittance up to
+    /// the cloud base, at luminance 1, since the passes dim the light by the fog themselves. A hazy
+    /// sun is warmer, the more so the lower it stands. The droplets of fog and mist are grey: tinting
+    /// by them too turned moonlit fog brown.
     fn haze(&self, direction: Vec3) -> Vec3 {
-        let (density, falloff) = (self.fog_density(), self.fog_falloff);
+        let (density, falloff) = (self.haze_density(), self.fog_falloff);
         let column = if falloff > 1e-6 {
             density * (falloff * self.fog_height).min(20.0).exp() * (1.0 - (-falloff * HAZE_TOP).exp()) / falloff
         } else {
@@ -419,8 +424,7 @@ const SATURATION: f32 = 0.9;
 const CALM_WIND: f32 = 4.0;
 /// Height (m) of the cloud base, where the fog's haze ends.
 const HAZE_TOP: f32 = 1500.0;
-/// Haze extinction in r, g, b relative to green (Ångström exponent about 0.6: fog droplets are
-/// nearly grey, finer haze less so).
+/// Haze extinction in r, g, b relative to green (Ångström exponent about 0.6).
 const HAZE_SPECTRUM: Vec3 = Vec3::new(0.93, 1.0, 1.11);
 const MAX_HAZE_DEPTH: f32 = 6.0;
 const LUMINANCE: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
@@ -919,6 +923,11 @@ mod tests {
             assert!((c.dot(LUMINANCE) - 1.0).abs() < 1e-4 && c.x > c.y && c.y > c.z, "{c:?}");
         }
         assert!(low.z / low.x < high.z / high.x, "lower is warmer: {high:?} {low:?}");
+        let humid = WeatherState { humidity: 1.0, wind: 20.0, ..WeatherState::default() };
+        world.get_entity_mut::<Weather>(key).unwrap().current = humid;
+        let haze = tint(&mut world, -0.1);
+        world.get_entity_mut::<Weather>(key).unwrap().current = WeatherState { wind: 0.0, ..humid };
+        assert_eq!(tint(&mut world, -0.1), haze, "still air's thick fog is grey");
     }
 
     #[test]

@@ -88,8 +88,18 @@ const SHADOW_MARCH: f32 = 10000.0;
 const AMBIENT: f32 = 0.6;
 // A lightning flash's tint: bluish white.
 const FLASH_COLOR: vec3<f32> = vec3f(0.8, 0.87, 1.0);
-// What the base of a full overcast still gets of the sky's light, from the cloud above it.
-const OVERCAST_BASE: f32 = 0.5;
+// Under cover, the share of the sky's light that comes down through thin cloud, and the optical depth
+// above that halves it (two-stream: 1 / (1 + depth / this)): thick parts of the deck are dark bellies
+// and thin ones bright breaks. Heights (m) the cloud above is sampled at, and the stretch each stands for.
+const OVERCAST_BASE: f32 = 1.0;
+const OVERCAST_DEPTH: f32 = 20.0;
+// Distance (m) of the sky behind everything.
+const SKY_LIMIT: f32 = 1e30;
+// Coverage from which the deck goes on past FADE_END to the horizon, fully closed at 1.
+const CLOSED: f32 = 0.7;
+// How far (share of the layer) the undersides of raining clouds hang down in lumps.
+const RAIN_LUMPS: f32 = 0.25;
+const ABOVE: array<vec2<f32>, 3> = array(vec2f(150.0, 350.0), vec2f(600.0, 700.0), vec2f(1600.0, 1500.0));
 // Stored where geometry hides every full-resolution pixel: never reprojected or upsampled.
 const COVERED: vec4<f32> = vec4f(0.0, 0.0, 0.0, -1.0);
 
@@ -199,12 +209,11 @@ fn density(pos: vec3<f32>, height: f32, cheap: bool) -> f32 {
     let drift = vec3f(params.wind.x, 0.0, params.wind.y);
     var weather = textureSampleLevel(t_weather, s_repeat, (pos.xz + params.wind.xy) / WEATHER_SIZE, 0.0);
     // Storms raise the coverage and grow wet, tall cumulonimbus.
-    // shortcut: a storm reads as one smooth mass (high coverage leaves the shape noise little to
-    // carve); give storms their own shape noise if they need inner structure.
     var sky_coverage = params.wind.z;
     // The weather picks the cloud types: a covered dry sky flattens into stratus, rain darkens the
     // bases (precipitation) and a downpour grows cumulonimbus.
     let rain = params.march.w;
+    var wetness = rain;
     let kind = mix(weather.b, 0.0, 0.7 * sky_coverage * (1.0 - rain));
     weather = vec4f(weather.r, max(weather.g, rain), max(kind, rain * rain), weather.a);
     for (var i = 0u; i < u32(params.march.z); i++) {
@@ -212,6 +221,7 @@ fn density(pos: vec3<f32>, height: f32, cheap: bool) -> f32 {
         // Full over the inner half, then a ragged edge where the weather map's own coverage holds out.
         let f = smoothstep(0.0, 1.0, (1.0 - distance(pos.xz, v.xy) / v.z) * 2.0 - 0.6 + weather.r * 0.6);
         let wet = f * params.volumes[2u * i + 1u].x;
+        wetness = max(wetness, wet);
         sky_coverage = max(sky_coverage, f * v.w);
         weather = vec4f(weather.r, max(weather.gb, vec2f(wet)), weather.a);
     }
@@ -219,9 +229,10 @@ fn density(pos: vec3<f32>, height: f32, cheap: bool) -> f32 {
     if coverage <= 0.0 { return 0.0; }
     // Stratus stays low and flat, cumulonimbus fills the layer; bases round off.
     let top = mix(0.25, 1.0, weather.b);
-    let profile = smoothstep(0.0, 0.08, height) * (1.0 - smoothstep(top * 0.6, top, height));
     let shape = textureSampleLevel(t_shape, s_repeat, (pos + drift) / SHAPE_SIZE, 0.0);
     let fbm = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
+    let bottom = RAIN_LUMPS * wetness * (1.0 - fbm);
+    let profile = smoothstep(bottom, bottom + 0.08, height) * (1.0 - smoothstep(top * 0.6, top, height));
     let base = saturate(remap(shape.r, fbm - 1.0, 1.0, 0.0, 1.0)) * profile;
     var cloud = saturate(remap(base, 1.0 - coverage, 1.0, 0.0, 1.0)) * coverage;
     if cloud <= 0.0 || cheap { return cloud * mix(1.0, 1.6, weather.g); }
@@ -231,6 +242,18 @@ fn density(pos: vec3<f32>, height: f32, cheap: bool) -> f32 {
     let erosion = mix(detail_fbm, 1.0 - detail_fbm, saturate(height * 4.0));
     cloud = saturate(remap(cloud, erosion * 0.35, 1.0, 0.0, 1.0));
     return cloud * mix(1.0, 1.6, weather.g);
+}
+
+// Share of the sky's light left at `pos` after the cloud above it (`OVERCAST_BASE`).
+fn overcast_light(pos: vec3<f32>, height: f32) -> f32 {
+    var depth = 0.0;
+    for (var i = 0; i < 3; i++) {
+        let up = ABOVE[i];
+        let h = height + up.x / (CLOUD_TOP - CLOUD_BOTTOM);
+        if h >= 1.0 { break; }
+        depth += density(pos + vec3f(0.0, up.x, 0.0), h, true) * up.y;
+    }
+    return OVERCAST_BASE / (1.0 + depth * EXTINCTION / OVERCAST_DEPTH);
 }
 
 fn henyey_greenstein(c: f32, g: f32) -> f32 {
@@ -309,6 +332,13 @@ struct Clouds {
     distance: f32,
 }
 
+// A closed deck where the march gives up, a plain grey (premultiplied, a: its cover); broken clouds
+// fade out there.
+fn far_deck(horizon: vec3<f32>) -> vec4<f32> {
+    let closed = smoothstep(CLOSED, 1.0, params.wind.z);
+    return vec4f(vec3f(dot(horizon, vec3f(0.2126, 0.7152, 0.0722)) * AMBIENT * mix(0.5, 0.2, params.march.w)), 1.0) * closed;
+}
+
 // The clouds along `dir` up to `limit` m.
 fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     var out = Clouds(vec4f(0.0, 0.0, 0.0, 1.0), FADE_END);
@@ -316,21 +346,30 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
     let eye = camera.inv_view[3].xyz + camera.origin.xyz;
     let origin = vec3f(0.0, PLANET_RADIUS + eye.y, 0.0);
     let span = layer_span(origin, dir);
-    if span.y <= span.x || span.x > FADE_END || span.x >= limit { return out; }
+    let sinks = span.y <= span.x && dir.y < 0.0 && limit >= SKY_LIMIT;
+    if (span.y <= span.x && !sinks) || span.x >= limit { return out; }
     let start = span.x;
+    let zenith = textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 1.0), 0.0).rgb;
+    let horizon = textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 0.0), 0.0).rgb;
+    // Under the horizon only until the background turns to the panorama, whose `with_ground` holds it.
+    let far = far_deck(horizon) * (1.0 - smoothstep(0.05, 0.1, -dir.y));
+    if sinks || start > FADE_END {
+        out.color = vec4f(far.rgb, 1.0 - far.a);
+        return out;
+    }
     let end = min(min(span.y, start + MAX_MARCH), limit);
     let steps = u32(params.march.x);
     let dt = (end - start) / f32(steps);
     let c = dot(dir, params.sun.xyz);
     let phases = vec3f(phase(c, 1.0), phase(c, 0.5), phase(c, 0.25));
     let sun = params.sun_illuminance.rgb;
-    let zenith = textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 1.0), 0.0).rgb;
-    let horizon = textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 0.0), 0.0).rgb;
 
     var radiance = vec3f(0.0);
     var transmittance = 1.0;
     var weighted = 0.0;
     var weight = 0.0;
+    var inside = 0u;
+    var overhead = 0.0;
     for (var i = 0u; i < steps; i++) {
         let t = start + (f32(i) + jitter) * dt;
         let planet_pos = origin + dir * t;
@@ -343,8 +382,12 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
         // Low in a covered sky the light comes from the cloud overhead, not the blue sky: grey and
         // dimmer, the more so the fuller the cover.
         let sky = mix(horizon, zenith, saturate(h));
-        let grey = vec3f(dot(sky, vec3f(0.2126, 0.7152, 0.0722)) * OVERCAST_BASE);
-        var ambient = mix(sky, grey, params.wind.z * (1.0 - saturate(h))) * AMBIENT;
+        let covered = params.wind.z * (1.0 - saturate(h));
+        // It changes slowly along the ray: every fourth step in cloud will do.
+        if inside % 4u == 0u { overhead = overcast_light(pos, h); }
+        inside++;
+        let grey = vec3f(dot(sky, vec3f(0.2126, 0.7152, 0.0722)) * overhead);
+        var ambient = mix(sky, grey, covered) * AMBIENT;
         if params.flash.w > 0.0 {
             // Lightning lights the cloud from inside, fading over its radius.
             let r = distance(pos.xz, params.flash.xy) / params.flash.z;
@@ -360,7 +403,7 @@ fn march(dir: vec3<f32>, limit: f32, jitter: f32) -> Clouds {
         if transmittance < 0.01 { break; }
     }
     let fade = 1.0 - smoothstep(FADE_START, FADE_END, start);
-    out.color = vec4f(radiance * fade, mix(1.0, transmittance, fade));
+    out.color = mix(vec4f(far.rgb, 1.0 - far.a), vec4f(radiance, transmittance), fade);
     out.distance = select(FADE_END, weighted / weight, weight > 0.0);
     return out;
 }
@@ -374,7 +417,7 @@ fn view_dir(uv: vec2<f32>) -> vec3<f32> {
 // Distance (m) from the camera to the surface at reversed-Z `depth` through `uv`; the sky's is
 // unbounded.
 fn surface_distance(uv: vec2<f32>, depth: f32) -> f32 {
-    if depth <= 0.0 { return 1e30; }
+    if depth <= 0.0 { return SKY_LIMIT; }
     let p = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     return length(p.xyz / p.w - camera.inv_view[3].xyz);
 }
@@ -393,7 +436,7 @@ fn block_limit(id: vec2<u32>, uv: vec2<f32>) -> f32 {
 fn before_layer(dir: vec3<f32>, limit: f32) -> bool {
     let eye_y = camera.inv_view[3].y + camera.origin.y;
     let span = layer_span(vec3f(0.0, PLANET_RADIUS + eye_y, 0.0), dir);
-    return span.y <= span.x || span.x >= limit;
+    return select(span.x >= limit, limit < SKY_LIMIT, span.y <= span.x);
 }
 
 @compute @workgroup_size(8, 8)
@@ -453,7 +496,8 @@ fn with_ground(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     if share <= 0.0 { return sky; }
     let zenith = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(vec3f(0.0, 1.0, 0.0), params.sun.xyz), 0.0).rgb;
     let sun = shadow.light.rgb * max(shadow.sun.y, 0.0) * mix(1.0, OVERCAST_SUN, params.wind.z);
-    return mix(sky, GROUND_ALBEDO * (sun / PI + zenith), share);
+    let deck = far_deck(textureSampleLevel(t_sky_view, s_clamp, vec2f(0.5, 0.0), 0.0).rgb);
+    return mix(sky * (1.0 - deck.a) + deck.rgb, GROUND_ALBEDO * (sun / PI + zenith), share);
 }
 
 // Rows of the sky panorama: an eighth of them a frame, cycling, or all of them after a resize.
@@ -467,7 +511,7 @@ fn cs_panorama(@builtin(global_invocation_id) gid: vec3<u32>) {
     if any(id >= size) { return; }
     let dir = panorama_dir((vec2<f32>(id) + 0.5) / vec2<f32>(size));
     let sky = textureSampleLevel(t_sky_view, s_clamp, sky_view_uv(dir, params.sun.xyz), 0.0).rgb;
-    let clouds = march(dir, 1e30, interleaved_gradient_noise(vec2<f32>(id)));
+    let clouds = march(dir, SKY_LIMIT, interleaved_gradient_noise(vec2<f32>(id)));
     textureStore(out_panorama, id, vec4f(with_ground(sky, dir) * clouds.color.a + clouds.color.rgb, 1.0));
 }
 
