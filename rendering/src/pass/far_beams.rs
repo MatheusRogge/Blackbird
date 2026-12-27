@@ -1,8 +1,7 @@
 //! Spot lights' shafts through the height fog past the froxel volume (`fog_volume`), which ends at
-//! `FOG_VOLUME_DISTANCE`: per pixel, `fs_far_beams` (`lighting.wgsl`, with `lighting`'s groups 1–4)
+//! `FOG_VOLUME_DISTANCE`, and narrow ones' (`BEAM_COS`) from the lamp on: per pixel, `fs_far_beams` (`lighting.wgsl`, with `lighting`'s groups 1–4)
 //! cuts the view ray with each spot's cone and integrates the light scattered there, with the
-//! light's shadows. `composite` adds the result. Only cleared without fog, steps or a spot that
-//! reaches that far.
+//! light's shadows. `composite` adds the result. Only cleared without fog, steps or such a spot.
 
 use std::sync::{Arc, RwLock};
 
@@ -30,9 +29,13 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Mirrors `wgsl/sky.wgsl`.
 const FOG_VOLUME_DISTANCE: f32 = 128.0;
 
-/// Whether `light` lights air farther from `eye` than the froxel volume goes.
-fn reaches_past_volume(eye: Vec3, light: &SpotLight) -> bool {
-    light.intensity > 0.0 && (light.position - eye).mag() + light.radius > FOG_VOLUME_DISTANCE
+/// cos 10°. Mirrors `lighting.wgsl`.
+const BEAM_COS: f32 = 0.98481;
+
+/// Whether `light` is a narrow beam or lights air farther from `eye` than the froxel volume goes.
+fn draws(eye: Vec3, light: &SpotLight) -> bool {
+    light.intensity > 0.0
+        && (light.outer_angle.cos() > BEAM_COS || (light.position - eye).mag() + light.radius > FOG_VOLUME_DISTANCE)
 }
 
 pub struct FarBeamsPass {
@@ -168,7 +171,7 @@ impl Pass for FarBeamsPass {
         } && crate::environment::fog(world).is_some_and(|f| f.density > 0.0)
             && crate::camera::active(world).is_some_and(|camera| {
                 let eye = crate::origin::vec3(camera.eye);
-                world.get_entities::<SpotLight>().into_iter().any(|l| reaches_past_volume(eye, l))
+                world.get_entities::<SpotLight>().into_iter().any(|l| draws(eye, l))
             });
         let lighting_bgs = if enabled { self.bindings.bind_groups(device, ctx) } else { None };
 
@@ -204,8 +207,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_spots_reaching_past_the_volume_count() {
-        let spot = |z: f32, radius: f32, intensity: f32| SpotLight {
+    fn only_narrow_spots_and_those_reaching_past_the_volume_draw() {
+        let spot = |z: f32, radius: f32, intensity: f32, outer_angle: f32| SpotLight {
             position: Vec3::new(0.0, 0.0, z),
             direction: Vec3::unit_x(),
             color: Vec3::one(),
@@ -213,11 +216,12 @@ mod tests {
             radius,
             source_radius: 0.0,
             inner_angle: 0.1,
-            outer_angle: 0.2,
+            outer_angle,
         };
-        let reaches = |light| reaches_past_volume(Vec3::zero(), &light);
-        assert!(!reaches(spot(-20.0, 90.0, 1.0)), "ends at 110 m");
-        assert!(reaches(spot(-180.0, 10.0, 1.0)) && reaches(spot(-20.0, 400.0, 1.0)));
-        assert!(!reaches(spot(-180.0, 10.0, 0.0)), "off");
+        let draws = |light| draws(Vec3::zero(), &light);
+        assert!(!draws(spot(-20.0, 90.0, 1.0, 0.2)), "ends at 110 m");
+        assert!(draws(spot(-20.0, 90.0, 1.0, 0.1)), "narrow");
+        assert!(draws(spot(-180.0, 10.0, 1.0, 0.2)) && draws(spot(-20.0, 400.0, 1.0, 0.2)));
+        assert!(!draws(spot(-180.0, 10.0, 0.0, 0.1)), "off");
     }
 }

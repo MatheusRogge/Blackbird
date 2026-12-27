@@ -2508,10 +2508,20 @@ fn fog_shadow(pos_ws: vec3<f32>, L: vec3<f32>, dist: f32) -> f32 {
     return exp(-height_fog_depth(camera.fog, pos_ws.y, L, dist));
 }
 
+// cos 10°. Mirrored by `rendering::pass::far_beams`.
+const BEAM_COS: f32 = 0.98481;
+
+// Whether `fs_far_beams` draws a spot's whole shaft: the froxels near its lamp are wider than a
+// narrow cone, and showed it as a row of blobs.
+fn is_beam(outer_cos: f32) -> bool {
+    return outer_cos > BEAM_COS && debug.far_fog_steps > 0u;
+}
+
 // Illuminance from every light at a particle, each weighted by the phase function toward the
 // camera (`view_dir`, world). Same lights and falloffs as `direct_lighting`; shadows from
-// `light_shadow_tap` and the fog on the way (`fog_shadow`).
-fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
+// `light_shadow_tap` and the fog on the way (`fog_shadow`). `skip_beams` leaves out the spots
+// `fs_far_beams` draws whole.
+fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pixel: vec2<f32>, skip_beams: bool) -> vec3<f32> {
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
     let V_vs = normalize(view_dir * rot);
     let depth_vs = -pos_vs.z;
@@ -2534,6 +2544,7 @@ fn particle_direct(pos_vs: vec3<f32>, pos_ws: vec3<f32>, view_dir: vec3<f32>, pi
 
     for (var i = 0u; i < spot_count; i++) {
         let light = spot_lights[light_indices[first_index + point_count + i]];
+        if skip_beams && is_beam(light.outer_cos) { continue; }
         let to_light = light.position_vs - pos_vs;
         let dist = length(to_light);
         if dist >= light.radius { continue; }
@@ -2618,7 +2629,7 @@ fn cs_particle_light(@builtin(global_invocation_id) id: vec3<u32>) {
     let view_dir = normalize(cam_pos - p.pos);
     var light = vec3f(0.0);
     if debug.disable_direct == 0u {
-        light += particle_direct(pos_vs, p.pos, view_dir, pixel) / PI;
+        light += particle_direct(pos_vs, p.pos, view_dir, pixel, false) / PI;
     }
     if debug.disable_indirect == 0u && (e.info.y & PARTICLE_FLAG_LIGHT_ONLY) == 0u {
         // DDGI is irradiance per hemisphere: a mote sees both, toward and away from the camera.
@@ -2673,7 +2684,7 @@ fn cs_fog_inject(@builtin(global_invocation_id) id: vec3<u32>) {
     let screen = vec2f(cp.screen_w, cp.screen_h);
     if debug.disable_direct == 0u {
         // `particle_phase` leaves out Henyey–Greenstein's 1 / 4π.
-        light += particle_direct((pos_ws - cam) * rot, pos_ws, -dir, min(uv * screen, screen - 1.0)) / (4.0 * PI);
+        light += particle_direct((pos_ws - cam) * rot, pos_ws, -dir, min(uv * screen, screen - 1.0), true) / (4.0 * PI);
     }
     if debug.disable_indirect == 0u {
         // The mean radiance around the point, from the probes' irradiance toward and away from the camera.
@@ -2728,7 +2739,7 @@ fn cone_span(d: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, c: f32, range: f32)
 }
 
 // The light every spot scatters toward the camera (radiance) in the height fog past the froxel
-// volume, `particle_direct`'s terms integrated over the stretch of the view ray inside its cone.
+// volume, or all along its cone for a narrow one (`is_beam`): `particle_direct`'s terms integrated over the stretch of the view ray inside its cone.
 // Samples are spaced by equal angles at the light (Kulla & Fajardo 2012), which cancels its 1 / d².
 // shortcut: spots only; far lamps have `distant_lights`' discs but no halo in the fog.
 @fragment
@@ -2742,7 +2753,6 @@ fn fs_far_beams(in: VertexOutput) -> @location(0) vec4<f32> {
         let p = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
         surface = length(p.xyz / p.w - cam);
     }
-    if surface <= FOG_VOLUME_DISTANCE { return vec4f(0.0); }
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
     let dir_vs = dir * rot;
     let steps = f32(debug.far_fog_steps);
@@ -2750,9 +2760,11 @@ fn fs_far_beams(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = vec3f(0.0);
     for (var i = 0u; i < light_counts.num_spot; i++) {
         let light = spot_lights[i];
+        let start = select(FOG_VOLUME_DISTANCE, 0.0, is_beam(light.outer_cos));
+        if surface <= start { continue; }
         let axis = normalize(light.direction_vs);
         var span = cone_span(dir_vs, light.position_vs, axis, light.outer_cos, light.radius);
-        span = vec2f(max(span.x, FOG_VOLUME_DISTANCE), min(span.y, surface));
+        span = vec2f(max(span.x, start), min(span.y, surface));
         if span.y <= span.x { continue; }
         let closest = dot(light.position_vs, dir_vs);
         let away = max(length(light.position_vs - dir_vs * closest), max(light.source_radius, 0.05));
