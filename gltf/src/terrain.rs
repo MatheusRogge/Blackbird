@@ -34,8 +34,11 @@ const TILE_QUADS: u32 = 64;
 const MAX_VERTICES_PER_SIDE: u32 = 1025;
 /// Most plants of one kind, which merged chunks copy geometry for.
 const MAX_PLANTS: usize = 200_000;
-/// Metres along each side of the squares whose plants merge into one mesh per model primitive.
-const PLANT_CHUNK: f64 = 64.0;
+/// Metres along each side of the squares whose plants merge into one mesh per model primitive:
+/// halved from the largest until one holds at most `PLANT_CHUNK_TRIANGLES`. Each is culled and
+/// picks its LOD as a whole, so a big one of dense debris draws far more than is seen of it.
+const PLANT_CHUNK: std::ops::RangeInclusive<f64> = 8.0..=64.0;
+const PLANT_CHUNK_TRIANGLES: f64 = 80_000.0;
 
 /// URIs are relative to the scene file, like a buffer's.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -289,11 +292,20 @@ fn next_random(state: &mut u64) -> f64 {
     (z ^ (z >> 31)) as f64 / u64::MAX as f64
 }
 
+/// The side of the chunks for plants of `triangles` each, `density` a square metre.
+fn plant_chunk(density: f64, triangles: usize) -> f64 {
+    let mut side = *PLANT_CHUNK.end();
+    while side > *PLANT_CHUNK.start() && side * side * density * triangles as f64 > PLANT_CHUNK_TRIANGLES {
+        side /= 2.0;
+    }
+    side
+}
+
 /// Copies of `model` (its meshes, placed by their transforms relative to the plant's foot) at
 /// random points of the terrain, kept with the chance of `plant.layer`'s splat weight there (1
 /// without a splat map) where the ground is no steeper than `plant.max_slope`, each turned about Y
-/// and scaled at random. Plants are merged into one mesh per model primitive and `PLANT_CHUNK`
-/// square: thousands of separate meshes cost every pass CPU each frame.
+/// and scaled at random. Plants are merged into one mesh per model primitive and
+/// `plant_chunk` square: thousands of separate meshes cost every pass CPU each frame.
 fn scatter(terrain: &Terrain, splat: Option<&TextureAsset>, plant: &VegetationData, model: &[Mesh]) -> Vec<Mesh> {
     let wanted = (terrain.size[0] * terrain.size[1] * f64::from(plant.density.max(0.0))) as usize;
     if wanted > MAX_PLANTS {
@@ -309,6 +321,7 @@ fn scatter(terrain: &Terrain, splat: Option<&TextureAsset>, plant: &VegetationDa
             f64::from(s.data[(y * s.width as usize + x) * 4 + plant.layer.min(3)]) / 255.0
         })
     };
+    let side = plant_chunk(f64::from(plant.density), model.iter().map(|m| m.indices.len() / 3).sum());
     let mut state = plant.seed;
     // Each plant's foot and placement, by chunk.
     let mut chunks: BTreeMap<(i64, i64), Vec<(DVec3, DMat4)>> = BTreeMap::new();
@@ -329,13 +342,13 @@ fn scatter(terrain: &Terrain, splat: Option<&TextureAsset>, plant: &VegetationDa
         let foot = terrain.origin + DVec3::new(x, field.sample(c, r), z);
         let scale = f64::from(plant.scale[0]) + size * f64::from(plant.scale[1] - plant.scale[0]);
         let placement = DMat4::from_translation(foot) * DMat4::from_rotation_y(turn * TAU) * DMat4::from_scale(scale);
-        let chunk = ((x / PLANT_CHUNK) as i64, (z / PLANT_CHUNK) as i64);
+        let chunk = ((x / side) as i64, (z / side) as i64);
         chunks.entry(chunk).or_default().push((foot, placement));
     }
     chunks
         .into_iter()
         .flat_map(|((cx, cz), plants)| {
-            let corner = terrain.origin + DVec3::new(cx as f64 * PLANT_CHUNK, 0.0, cz as f64 * PLANT_CHUNK);
+            let corner = terrain.origin + DVec3::new(cx as f64 * side, 0.0, cz as f64 * side);
             model.iter().map(move |mesh| merge(mesh, &plants, corner, plant.wind)).collect::<Vec<_>>()
         })
         .collect()
@@ -539,6 +552,12 @@ mod tests {
         let ramp = Terrain { heightfield: Arc::new(Heightfield { columns: 2, rows: 2, heights: vec![0.0, 200.0, 0.0, 200.0] }), ..bumpy(2, 2) };
         assert!(scatter(&ramp, None, &plant, &model).is_empty());
         assert_eq!(count(&scatter(&ramp, None, &VegetationData { max_slope: 46.0, ..plant }, &model)), 10_000);
+    }
+
+    #[test]
+    fn dense_plants_get_smaller_chunks() {
+        // Firs, ferns, and moss.
+        assert_eq!([(0.0028, 200), (0.056, 640), (1.1, 454)].map(|(density, triangles)| plant_chunk(density, triangles)), [64.0, 32.0, 8.0]);
     }
 
     #[test]
