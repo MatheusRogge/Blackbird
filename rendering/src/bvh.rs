@@ -1,8 +1,10 @@
 use bytemuck::{Pod, Zeroable};
 
-/// BLAS nodes and triangles, over every mesh.
-pub const MAX_BVH_NODES: u64 = 1_000_000;
-pub const MAX_BVH_TRIS: u64 = 500_000;
+/// BLAS nodes and triangles, over every mesh. Scenes take about 0.65 nodes per triangle. Either
+/// buffer must stay within the 128 MiB every Vulkan device can bind.
+pub const MAX_BVH_NODES: u64 = 1_500_000;
+pub const MAX_BVH_TRIS: u64 = 2_000_000;
+const _: () = assert!(MAX_BVH_TRIS * size_of::<GpuTriangle>() as u64 <= 128 << 20 && (TLAS_NODES + MAX_BVH_NODES) * size_of::<BvhNode>() as u64 <= 128 << 20);
 /// Meshes in the TLAS. A balanced TLAS over this many fits in `MAX_TLAS_DEPTH`.
 pub const MAX_BVH_INSTANCES: u64 = 1 << (MAX_TLAS_DEPTH - 1);
 /// TLAS nodes come first in the node buffer; BLAS nodes start here.
