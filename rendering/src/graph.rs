@@ -191,6 +191,19 @@ impl GraphContext {
             .collect();
         let (slots, slot_count) = texture_pool::assign(&lifetimes);
 
+        // While another process shares the GPU, NVIDIA's Windows driver (seen on 580.88) can leave the
+        // first render target made here without memory: writes are lost and it reads zero for good.
+        // This one takes the hit instead of the G-buffer's albedo.
+        drop(RenderGraph::allocate_resource(
+            device,
+            &ResourceDescriptor::ScreenTexture {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            },
+            (64, 64),
+            (64, 64),
+        ));
+
         let mut physical: Vec<Option<AllocatedResource>> = Vec::from_fn(slot_count, |_| None);
         let mut allocated = Vec::with_capacity(ids.len());
         for (lifetime, &slot) in lifetimes.iter().zip(&slots) {
