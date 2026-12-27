@@ -25,6 +25,15 @@ override USE_HISTORY: bool = true;
 const CURRENT_WEIGHT: f32 = 0.1;
 // The same where the surface is still on screen, where a longer average costs no sharpness.
 const STILL_WEIGHT: f32 = 0.05;
+// A detail smaller than a pixel (a far window, a wire) is missed by whole frames of the jitter, whose
+// neighbourhood then holds nothing like it and would clip it away: it blinked once a jitter cycle.
+// The history's alpha counts down from 1 since one was last seen, and holds the clip off this long,
+// a little over `JITTER_PERIOD`.
+const LOCK_FRAMES: f32 = 10.0;
+// Contrast (compressed luma) from which such a detail counts.
+const LOCK_CONTRAST: vec2<f32> = vec2f(0.05, 0.15);
+// Pixels a frame of motion apart from the camera's that rule it out.
+const LOCK_MOTION: f32 = 0.25;
 // History is clipped to the neighbourhood's mean ± this many standard deviations.
 const CLIP_SIGMAS: f32 = 1.0;
 // The same where the surface is still on screen: glints and thin edges smaller than a pixel come and
@@ -105,6 +114,61 @@ fn blend_for(moved: vec2<f32>) -> vec2<f32> {
     return mix(vec2f(STILL_WEIGHT, STILL_CLIP_SIGMAS), vec2f(CURRENT_WEIGHT, CLIP_SIGMAS), saturate(length(moved)));
 }
 
+// How much of a sub-pixel detail a 3×3 neighbourhood of lumas (lowest, highest, mean) holds: a few of
+// its samples stand out from the rest, where an edge splits it about evenly.
+fn detail(low: f32, high: f32, mean: f32) -> f32 {
+    let share = (mean - low) / max(high - low, 1e-4);
+    return smoothstep(LOCK_CONTRAST.x, LOCK_CONTRAST.y, high - low) * smoothstep(0.18, 0.28, abs(share - 0.5));
+}
+
+// Whether the input pixels around `px` show one thing moving with the camera alone. A detail held
+// by, or beside, something that moves would stay behind as a ghost.
+fn steady(px: vec2<i32>) -> bool {
+    let size = vec2<i32>(textureDimensions(t_velocity));
+    let dims = vec2f(size);
+    let velocity = textureLoad(t_velocity, px, 0).xy;
+    for (var i = 0; i < 9; i++) {
+        let q = clamp(px + vec2i(i % 3, i / 3) - 1, vec2i(0), size - 1);
+        if textureLoad(t_depth, q, 0) != 0.0 && any(abs(textureLoad(t_velocity, q, 0).xy - velocity) * dims > vec2f(LOCK_MOTION)) {
+            return false;
+        }
+    }
+    let depth = textureLoad(t_depth, px, 0);
+    if depth == 0.0 {
+        return true;
+    }
+    let uv = (vec2f(px) + 0.5) / dims;
+    let point = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let prev = camera.prev_view_proj * vec4f(point.xyz / point.w, 1.0);
+    let ndc = prev.xy / prev.w - camera.jitter.zw + camera.jitter.xy;
+    return all(abs(vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) - uv - velocity) * dims < vec2f(LOCK_MOTION));
+}
+
+// The history at `uv` clipped to `mean` ± `reach`, less so while locked, and its new lock (w).
+fn resolve_history(uv: vec2<f32>, dims: vec2<f32>, mean: vec3<f32>, reach: vec3<f32>, seen: f32, holds: bool) -> vec4<f32> {
+    let raw = compress(sample_history(uv, dims));
+    let last = textureLoad(t_history, vec2<i32>(uv * dims), 0).a;
+    let clipped = clip_to_box(raw, mean - reach, mean + reach);
+    if !holds {
+        return vec4f(clipped, 0.0);
+    }
+    let lock = max(seen, last - 1.0 / LOCK_FRAMES);
+    if lock <= 0.0 {
+        return vec4f(clipped, 0.0);
+    }
+    // Kept within the texels it lies between: unclipped, Catmull-Rom's overshoot would grow every
+    // frame, into black dots beside a detail.
+    let corner = vec2<i32>(floor(uv * dims - 0.5));
+    var lo = vec3f(1.0);
+    var hi = vec3f(0.0);
+    for (var i = 0; i < 4; i++) {
+        let c = compress(textureLoad(t_history, clamp(corner + vec2i(i & 1, i >> 1u), vec2i(0), vec2<i32>(dims) - 1), 0).rgb);
+        lo = min(lo, c);
+        hi = max(hi, c);
+    }
+    return vec4f(mix(clipped, clamp(raw, lo, hi), smoothstep(0.0, 0.2, lock)), lock);
+}
+
 fn upscale(pos: vec2<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(t_color));
     let out_dims = vec2f(textureDimensions(t_history));
@@ -119,10 +183,14 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
     var weight_sum = 0.0;
     var m1 = vec3f(0.0);
     var m2 = vec3f(0.0);
+    var low = 1.0;
+    var high = 0.0;
+    var opaque = 1.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let q = clamp(nearest + vec2i(x, y), vec2i(0), size - 1);
-            let c = textureLoad(t_color, q, 0).rgb;
+            let texel = textureLoad(t_color, q, 0);
+            let c = texel.rgb;
             let d = vec2f(q) + 0.5 - p;
             let w = exp(-2.29 * dot(d, d));
             sum += c * w;
@@ -130,23 +198,28 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
             let k = compress(c);
             m1 += k;
             m2 += k * k;
+            low = min(low, luma(k));
+            high = max(high, luma(k));
+            opaque = min(opaque, texel.a);
         }
     }
     let current = sum / weight_sum;
     if !USE_HISTORY {
-        return vec4f(current, 1.0);
+        return vec4f(current, 0.0);
     }
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
     let history_uv = upscaled_history_uv(uv, nearest);
     if any(history_uv < vec2f(0.0)) || any(history_uv > vec2f(1.0)) {
-        return vec4f(current, 1.0);
+        return vec4f(current, 0.0);
     }
     let blend = blend_for((history_uv - uv) * out_dims);
     let weight = max(blend.x, 1.0 - textureLoad(t_color, nearest, 0).a);
     let reach = blend.y * sigma;
-    let history = clip_to_box(compress(sample_history(history_uv, out_dims)), mean - reach, mean + reach);
-    return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
+    // Not for fast particles (`fs_particle`), whose streaks would linger.
+    let seen = select(0.0, detail(low, high, luma(mean)), opaque >= 1.0);
+    let history = resolve_history(history_uv, out_dims, mean, reach, seen, steady(nearest));
+    return vec4f(max(expand(mix(history.rgb, compress(current), weight)), vec3f(0.0)), history.w);
 }
 
 @fragment
@@ -160,11 +233,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var m1 = vec3f(0.0);
     var m2 = vec3f(0.0);
+    var low = 1.0;
+    var high = 0.0;
+    var opaque = 1.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let c = compress(textureLoad(t_color, clamp(px + vec2i(x, y), vec2i(0), size - 1), 0).rgb);
+            let texel = textureLoad(t_color, clamp(px + vec2i(x, y), vec2i(0), size - 1), 0);
+            let c = compress(texel.rgb);
             m1 += c;
             m2 += c * c;
+            low = min(low, luma(c));
+            high = max(high, luma(c));
+            opaque = min(opaque, texel.a);
         }
     }
     let sample = textureLoad(t_color, px, 0);
@@ -186,12 +266,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         history_uv = select(vec2f(-1.0), vec2f(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5), prev.w > 0.0);
     }
     if any(history_uv < vec2f(0.0)) || any(history_uv > vec2f(1.0)) {
-        return vec4f(current, 1.0);
+        return vec4f(current, 0.0);
     }
 
     let blend = blend_for((history_uv - uv) * dims);
     let weight = max(blend.x, 1.0 - sample.a);
     let reach = blend.y * sigma;
-    let history = clip_to_box(compress(sample_history(history_uv, dims)), mean - reach, mean + reach);
-    return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
+    // Not for fast particles (`fs_particle`), whose streaks would linger.
+    let seen = select(0.0, detail(low, high, luma(mean)), opaque >= 1.0);
+    let history = resolve_history(history_uv, dims, mean, reach, seen, steady(px));
+    return vec4f(max(expand(mix(history.rgb, compress(current), weight)), vec3f(0.0)), history.w);
 }
