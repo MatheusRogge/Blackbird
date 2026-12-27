@@ -354,6 +354,9 @@ impl<B: RenderGraphBuilder> ApplicationHandler for WindowedApplication<B> {
         event: WindowEvent,
     ) {
         match event {
+            // Keys already held as the window gains focus. After Alt+Tab, that Tab came without its Alt
+            // and moved egui's focus onto a widget, which then took the camera's keys.
+            WindowEvent::KeyboardInput { event, is_synthetic: true, .. } if event.state == ElementState::Pressed => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 let scancode = event.physical_key.to_scancode().unwrap_or(0);
                 let key = match &event.logical_key {
