@@ -39,7 +39,7 @@ struct GpuEmitter {
 }
 
 // Mirrors rendering::pass::particle_sim::MAX_EMITTERS.
-const MAX_EMITTERS: u32 = 16u;
+const MAX_EMITTERS: u32 = 256u;
 
 // Particle::flags. A splash (from ParticleCollision::Splash) also rests.
 const PARTICLE_RESTING: u32 = 1u;

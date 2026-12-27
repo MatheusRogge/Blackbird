@@ -2424,11 +2424,14 @@ struct ParticleVertex {
 }
 
 fn particle_emitter(slot: u32) -> u32 {
-    for (var k = 0u; k < particle_params.counts.x; k++) {
-        let s = particle_params.emitters[k].slots;
-        if slot >= s.x && slot < s.x + s.y { return k; }
+    // Emitters' ranges are laid out in order: the last one starting at or before it.
+    var ei = 0u;
+    var end = particle_params.counts.x;
+    while ei + 1u < end {
+        let mid = (ei + end) / 2u;
+        if particle_params.emitters[mid].slots.x <= slot { ei = mid; } else { end = mid; }
     }
-    return 0u;
+    return ei;
 }
 
 // Drawn radius in pixels, at least MIN_PARTICLE_RADIUS_PX.

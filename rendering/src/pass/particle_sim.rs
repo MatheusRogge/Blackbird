@@ -16,8 +16,8 @@ use crate::{
     shader::ShaderAsset,
 };
 
-/// Mirrors `MAX_EMITTERS` in `particle_sim.wgsl` and `lighting.wgsl`.
-pub const MAX_EMITTERS: usize = 16;
+/// Mirrors `MAX_EMITTERS` in `particles.wgsl`. `ParticleParams` has to fit a uniform binding (64 KiB).
+pub const MAX_EMITTERS: usize = 256;
 /// Particle slots shared by every emitter.
 pub const MAX_PARTICLES: u32 = 1 << 17;
 /// Size of one `Particle` in `particle_sim.wgsl`.
@@ -202,6 +202,12 @@ impl ParticleSimPass {
 
     /// Reassigns slot ranges if the emitters changed (keys or counts), in iteration order.
     fn sync_layout(&mut self, emitters: &[(EntityKey, &ParticleEmitter)]) {
+        let fitting = fitting(emitters.iter().map(|(_, e)| e.count));
+        if fitting < emitters.len() && !self.warned_full {
+            log::warn!("particles: more than {MAX_EMITTERS} emitters or {MAX_PARTICLES} particles, skipping the rest");
+            self.warned_full = true;
+        }
+        let emitters = &emitters[..fitting];
         let unchanged = self.states.len() == emitters.len()
             && self.states.iter().zip(emitters).all(|(s, (key, e))| s.key == *key && s.count == e.count);
         if unchanged {
@@ -211,15 +217,6 @@ impl ParticleSimPass {
         self.reset_free_lists = true;
         let mut first = 0;
         for &(key, emitter) in emitters {
-            if self.states.len() == MAX_EMITTERS || first + emitter.count > MAX_PARTICLES {
-                if !self.warned_full {
-                    log::warn!(
-                        "particles: more than {MAX_EMITTERS} emitters or {MAX_PARTICLES} particles, skipping the rest"
-                    );
-                    self.warned_full = true;
-                }
-                break;
-            }
             self.states.push(EmitterState {
                 key,
                 first,
@@ -286,6 +283,18 @@ impl ParticleSimPass {
         };
         Pipelines { simulate: pipeline("cs_simulate"), spawn: pipeline("cs_spawn"), layout }
     }
+}
+
+/// How many of the emitters with these particle `counts`, from the first, there is room for.
+fn fitting(counts: impl Iterator<Item = u32>) -> usize {
+    let mut total = 0u32;
+    counts
+        .take(MAX_EMITTERS)
+        .take_while(|&count| {
+            total = total.saturating_add(count);
+            total <= MAX_PARTICLES
+        })
+        .count()
 }
 
 /// The emitter's GPU parameters for this frame, with `spawn_start` as its first spawn thread and
@@ -436,7 +445,8 @@ impl Pass for ParticleSimPass {
         params.screen = [w as f32, h as f32, 1.0 / (fovy * 0.5).tan(), 0.0];
         let shift = ctx.origin.offset - std::mem::replace(&mut self.origin, ctx.origin.offset);
         params.shift = [shift.x as f32, shift.y as f32, shift.z as f32, 0.0];
-        params_buf.write(queue, bytemuck::bytes_of(&params));
+        let used = std::mem::offset_of!(ParticleParams, emitters) + size_of_val(&params.emitters[..self.states.len()]);
+        params_buf.write(queue, &bytemuck::bytes_of(&params)[..used]);
         self.slots_in_use.store(total, Ordering::Relaxed);
         if total == 0 {
             return;
@@ -506,6 +516,13 @@ mod tests {
 
     fn spawns(emitter: &ParticleEmitter, state: &mut EmitterState) -> u32 {
         gpu_emitter(emitter, state, 0, ultraviolet::DVec3::zero(), RenderOrigin::default()).slots[3]
+    }
+
+    #[test]
+    fn emitters_past_the_limits_are_left_out() {
+        assert_eq!(fitting([1; MAX_EMITTERS + 5].into_iter()), MAX_EMITTERS);
+        assert_eq!(fitting([MAX_PARTICLES - 1, 1, 1].into_iter()), 2);
+        assert_eq!(fitting([5, u32::MAX, 1].into_iter()), 1);
     }
 
     #[test]

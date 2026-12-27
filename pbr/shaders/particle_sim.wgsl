@@ -145,11 +145,14 @@ fn spawn(e: GpuEmitter, slot: u32, generation: u32, age: f32) -> Particle {
 }
 
 fn emitter_of_slot(slot: u32) -> u32 {
-    for (var k = 0u; k < params.counts.x; k++) {
-        let s = params.emitters[k].slots;
-        if slot >= s.x && slot < s.x + s.y { return k; }
+    // Emitters' ranges are laid out in order: the last one starting at or before it.
+    var ei = 0u;
+    var end = params.counts.x;
+    while ei + 1u < end {
+        let mid = (ei + end) / 2u;
+        if params.emitters[mid].slots.x <= slot { ei = mid; } else { end = mid; }
     }
-    return 0u;
+    return ei;
 }
 
 fn push_free(ei: u32, slot: u32) {
@@ -278,10 +281,13 @@ fn cs_spawn(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = id.x;
     if t >= params.counts.z { return; }
 
+    // Emitters' ranges are laid out in order: the last one starting at or before it
+    // (ones spawning nothing share their start with the next).
     var ei = 0u;
-    for (var k = 0u; k < params.counts.x; k++) {
-        let s = params.emitters[k].slots;
-        if t >= s.z && t < s.z + s.w { ei = k; break; }
+    var end = params.counts.x;
+    while ei + 1u < end {
+        let mid = (ei + end) / 2u;
+        if params.emitters[mid].slots.z <= t { ei = mid; } else { end = mid; }
     }
     let e = params.emitters[ei];
     let order = t - e.slots.z;
