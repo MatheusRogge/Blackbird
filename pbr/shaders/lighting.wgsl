@@ -2697,6 +2697,86 @@ fn cs_fog_inject(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(fog_scatter_out, id, value);
 }
 
+// Where the ray `d` (unit) from the origin is inside the cone of half-angle cosine `c` about `axis`
+// (unit) from `apex`, up to `range` from it: (enter, leave), leave <= enter for never.
+fn cone_span(d: vec3<f32>, apex: vec3<f32>, axis: vec3<f32>, c: f32, range: f32) -> vec2<f32> {
+    let closest = dot(apex, d);
+    let half2 = range * range - (dot(apex, apex) - closest * closest);
+    if half2 <= 0.0 { return vec2f(0.0); }
+    var span = closest + vec2f(-1.0, 1.0) * sqrt(half2);
+    // (axis · (p − apex))² = c² |p − apex|² along the ray: A t² + 2 B t + C.
+    let along = dot(d, axis);
+    let start = -dot(apex, axis);
+    let A = along * along - c * c;
+    let B = along * start + c * c * closest;
+    let C = start * start - c * c * dot(apex, apex);
+    let disc = B * B - A * C;
+    if abs(A) < 1e-7 || disc <= 0.0 { return select(vec2f(0.0), span, A > 0.0 && start + along * closest > 0.0); }
+    let root = sqrt(disc) / abs(A);
+    let near = -B / A - root;
+    let far = -B / A + root;
+    if A < 0.0 {
+        // Across the cone, or across the one mirrored behind the light.
+        if start - along * B / A <= 0.0 { return vec2f(0.0); }
+        span = vec2f(max(span.x, near), min(span.y, far));
+    } else if along > 0.0 {
+        span.x = max(span.x, far);
+    } else {
+        span.y = min(span.y, near);
+    }
+    return span;
+}
+
+// The light every spot scatters toward the camera (radiance) in the height fog past the froxel
+// volume, `particle_direct`'s terms integrated over the stretch of the view ray inside its cone.
+// Samples are spaced by equal angles at the light (Kulla & Fajardo 2012), which cancels its 1 / d².
+// shortcut: spots only; far lamps have `distant_lights`' discs but no halo in the fog.
+@fragment
+fn fs_far_beams(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.pos.xy / vec2f(cp.screen_w, cp.screen_h);
+    let cam = camera.inv_view[3].xyz;
+    let dir = fog_ray(uv);
+    let depth = textureLoad(t_depth, vec2<i32>(in.pos.xy), 0);
+    var surface = 1e6;
+    if depth > 0.0 {
+        let p = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+        surface = length(p.xyz / p.w - cam);
+    }
+    if surface <= FOG_VOLUME_DISTANCE { return vec4f(0.0); }
+    let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
+    let dir_vs = dir * rot;
+    let steps = f32(debug.far_fog_steps);
+    let noise = fract(interleaved_gradient_noise(in.pos.xy) + camera.depth_params.z * 0.618034);
+    var color = vec3f(0.0);
+    for (var i = 0u; i < light_counts.num_spot; i++) {
+        let light = spot_lights[i];
+        let axis = normalize(light.direction_vs);
+        var span = cone_span(dir_vs, light.position_vs, axis, light.outer_cos, light.radius);
+        span = vec2f(max(span.x, FOG_VOLUME_DISTANCE), min(span.y, surface));
+        if span.y <= span.x { continue; }
+        let closest = dot(light.position_vs, dir_vs);
+        let away = max(length(light.position_vs - dir_vs * closest), max(light.source_radius, 0.05));
+        let angles = atan((span - closest) / away);
+        for (var s = 0.0; s < steps; s += 1.0) {
+            let t = closest + away * tan(mix(angles.x, angles.y, (s + noise) / steps));
+            let to_light = light.position_vs - dir_vs * t;
+            let dist = length(to_light);
+            let L = to_light / dist;
+            let cone = saturate((dot(-L, axis) - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4));
+            if cone <= 0.0 || dist >= light.radius { continue; }
+            let pos = cam + dir * t;
+            let density = camera.fog.x * exp(-camera.fog.y * (pos.y - camera.fog.z));
+            let vis = light_shadow_tap(light.shadow_slot, pos, rot * L, false)
+                * (fog_shadow(pos, rot * L, dist) * exp(-height_fog_depth(camera.fog, cam.y, dir, t)));
+            // Metres of ray this sample stands for.
+            let length = (away * away + (t - closest) * (t - closest)) / away * (angles.y - angles.x) / steps;
+            color += light.color * vis * (light.intensity * cone * cone * range_attenuation(max(dist, light.source_radius), light.radius)
+                * particle_phase(dot(L, dir_vs)) * density * length / (4.0 * PI));
+        }
+    }
+    return vec4f(color, 1.0);
+}
+
 // Accumulates each screen cell's froxels front to back (slice i spans the squared spacing of
 // `volume_coord`), integrating each slice's in-scattering against its extinction.
 @compute @workgroup_size(8, 8, 1)

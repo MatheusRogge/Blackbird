@@ -30,13 +30,15 @@
 
 // The sun's transmittance through the clouds (rendering::pass::clouds), where `cloud_shadow` says.
 @group(0) @binding(9) var t_cloud_shadow:      texture_2d<f32>;
+// Spot lights' shafts in the fog past the froxel volume (rendering::pass::far_beams), unexposed.
+@group(0) @binding(10) var t_far_beams:       texture_2d<f32>;
 
-@group(0) @binding(10) var<uniform> debug: DebugFlags;
-@group(0) @binding(11) var<uniform> camera: CameraUniform;
+@group(0) @binding(11) var<uniform> debug: DebugFlags;
+@group(0) @binding(12) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(12) var<uniform> cp: ClusterParams;
-@group(0) @binding(13) var<uniform> cloud_shadow: CloudShadow;
-@group(0) @binding(14) var s_linear:           sampler;
+@group(0) @binding(13) var<uniform> cp: ClusterParams;
+@group(0) @binding(14) var<uniform> cloud_shadow: CloudShadow;
+@group(0) @binding(15) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -144,7 +146,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let noise = fract(interleaved_gradient_noise(in.pos.xy) + camera.depth_params.z * 0.618034);
     let light = far_fog_light(camera.inv_view[3].xyz, dir, dist, noise);
     let fog = height_fog(t_fog, s_linear, camera.fog, light, camera.inv_view[3].y, in.pos.xy / dims, dir, dist);
-    return vec4f(color.rgb * fog.a + fog.rgb * cp.exposure, color.a);
+    return vec4f(color.rgb * fog.a + (fog.rgb + textureLoad(t_far_beams, px, 0).rgb) * cp.exposure, color.a);
 }
 
 // The lit image with its reflections.

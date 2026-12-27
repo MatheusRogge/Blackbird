@@ -3,7 +3,7 @@ use ultraviolet::Vec3;
 /// Exponential height fog over the whole scene, as the `environment::Weather` makes it: its density
 /// falls off with height above `height`, so it pools in streets and thins out toward the sky. Lit by
 /// the scene's lights in a froxel volume out to 128 m (`pass::fog_volume`), and past that by its own
-/// colour alone.
+/// colour and spot lights' beams (`pass::far_beams`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeightFog {
     /// Extinction per meter at `height`.

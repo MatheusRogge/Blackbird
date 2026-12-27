@@ -7,6 +7,7 @@ pub mod debug_overlay;
 pub mod distant_lights;
 pub mod dof;
 pub mod exposure;
+pub mod far_beams;
 pub mod fog_volume;
 pub mod fullscreen;
 pub mod cluster_assignment;
