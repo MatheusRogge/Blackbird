@@ -23,8 +23,13 @@ override USE_HISTORY: bool = true;
 // Share of the current frame in the result; more where fast particles lowered its alpha
 // (`fs_particle`).
 const CURRENT_WEIGHT: f32 = 0.1;
+// The same where the surface is still on screen, where a longer average costs no sharpness.
+const STILL_WEIGHT: f32 = 0.05;
 // History is clipped to the neighbourhood's mean ± this many standard deviations.
 const CLIP_SIGMAS: f32 = 1.0;
+// The same where the surface is still on screen: glints and thin edges smaller than a pixel come and
+// go with the jitter, and a tight clip throws their average away every frame.
+const STILL_CLIP_SIGMAS: f32 = 2.0;
 
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
@@ -95,6 +100,11 @@ fn upscaled_history_uv(uv: vec2<f32>, px: vec2<i32>) -> vec2<f32> {
     return select(vec2f(-1.0), vec2f(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5), prev.w > 0.0);
 }
 
+// This frame's share (x) and the standard deviations to clip to (y) for history `moved` pixels away.
+fn blend_for(moved: vec2<f32>) -> vec2<f32> {
+    return mix(vec2f(STILL_WEIGHT, STILL_CLIP_SIGMAS), vec2f(CURRENT_WEIGHT, CLIP_SIGMAS), saturate(length(moved)));
+}
+
 fn upscale(pos: vec2<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(t_color));
     let out_dims = vec2f(textureDimensions(t_history));
@@ -123,7 +133,6 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
         }
     }
     let current = sum / weight_sum;
-    let weight = max(CURRENT_WEIGHT, 1.0 - textureLoad(t_color, nearest, 0).a);
     if !USE_HISTORY {
         return vec4f(current, 1.0);
     }
@@ -133,7 +142,10 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
     if any(history_uv < vec2f(0.0)) || any(history_uv > vec2f(1.0)) {
         return vec4f(current, 1.0);
     }
-    let history = clip_to_box(compress(sample_history(history_uv, out_dims)), mean - CLIP_SIGMAS * sigma, mean + CLIP_SIGMAS * sigma);
+    let blend = blend_for((history_uv - uv) * out_dims);
+    let weight = max(blend.x, 1.0 - textureLoad(t_color, nearest, 0).a);
+    let reach = blend.y * sigma;
+    let history = clip_to_box(compress(sample_history(history_uv, out_dims)), mean - reach, mean + reach);
     return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
 }
 
@@ -157,7 +169,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let sample = textureLoad(t_color, px, 0);
     let current = sample.rgb;
-    let weight = max(CURRENT_WEIGHT, 1.0 - sample.a);
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
 
@@ -178,6 +189,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4f(current, 1.0);
     }
 
-    let history = clip_to_box(compress(sample_history(history_uv, dims)), mean - CLIP_SIGMAS * sigma, mean + CLIP_SIGMAS * sigma);
+    let blend = blend_for((history_uv - uv) * dims);
+    let weight = max(blend.x, 1.0 - sample.a);
+    let reach = blend.y * sigma;
+    let history = clip_to_box(compress(sample_history(history_uv, dims)), mean - reach, mean + reach);
     return vec4f(max(expand(mix(history, compress(current), weight)), vec3f(0.0)), 1.0);
 }

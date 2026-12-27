@@ -47,6 +47,7 @@
 //!   --no-animation       keep scene animations (e.g. flickering lamps) at their first frame
 //!   --hlods              draw far cells as the player does, by their HLODs (`GltfScene::with_hlods`)
 //!   --hold N             ... then keep it still for the last N frames (default 0)
+//!   --grid               draw the editor's ground grid
 //!   --sequence           also write each frame from the start of the move, as <out>_<frame>.png
 //! ```
 
@@ -215,6 +216,7 @@ fn parse_args() -> Result<Options> {
             "--no-ssr" => flags.ssr = false,
             "--no-traced-reflections" => flags.traced_reflections = false,
             "--no-taa" => flags.taa = false,
+            "--grid" => flags.show_grid = true,
             "--no-bloom" => flags.bloom = false,
             "--no-motion-blur" => flags.motion_blur = false,
             "--no-subsurface" => flags.subsurface = false,

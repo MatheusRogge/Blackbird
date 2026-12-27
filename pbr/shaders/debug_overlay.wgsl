@@ -1,11 +1,6 @@
 #import bvh
 #import probes
-
-struct CameraUniforms {
-    view_proj:     mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    inv_view:      mat4x4<f32>,
-}
+#import camera
 
 struct OverlayParams {
     bvh_leaves_only: u32,
@@ -16,9 +11,15 @@ struct OverlayParams {
 
 @group(0) @binding(0) var<storage, read> bvh_nodes:    array<BvhNode>;
 @group(0) @binding(1) var<uniform>       bvh_info:     BvhInfo;
-@group(0) @binding(2) var<uniform>       camera:       CameraUniforms;
+@group(0) @binding(2) var<uniform>       camera:       CameraUniform;
 @group(0) @binding(3) var<uniform>       probe_params: ProbeGridParams;
 @group(0) @binding(4) var<uniform>       overlay:      OverlayParams;
+
+// Everything here is drawn after `taa`, so the frame's jitter must come out or it shakes.
+fn to_clip(world: vec3<f32>) -> vec4<f32> {
+    let clip = camera.view_proj * vec4f(world, 1.0);
+    return vec4f(clip.xy - camera.jitter.xy * clip.w, clip.zw);
+}
 
 // 12 box edges as pairs of corner indices.
 // Corner bit encoding: bit0=X, bit1=Y, bit2=Z (0=min, 1=max).
@@ -33,8 +34,9 @@ const EDGE_CORNERS = array<u32, 24>(
 fn grid_line(xz: vec2<f32>, cell_size: f32) -> f32 {
     let coord = xz / cell_size;
     let d = max(fwidth(coord), vec2<f32>(0.0001));
-    let g = abs(fract(coord - 0.5) - 0.5) / d;
-    return 1.0 - min(min(g.x, g.y), 1.0);
+    // Lines closer than a few pixels fade out before they turn into moire.
+    let line = (1.0 - min(abs(fract(coord - 0.5) - 0.5) / d, vec2f(1.0))) * (1.0 - smoothstep(vec2f(0.1), vec2f(0.4), d));
+    return max(line.x, line.y);
 }
 
 struct GridVertOut {
@@ -55,7 +57,7 @@ fn vs_grid(@builtin(vertex_index) vi: u32) -> GridVertOut {
 @fragment
 fn fs_grid(in: GridVertOut) -> @location(0) vec4<f32> {
     let cam_pos = camera.inv_view[3].xyz;
-    let p_far_h = camera.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
+    let p_far_h = camera.inv_view_proj * vec4<f32>(in.ndc + camera.jitter.xy, 0.0, 1.0);
     let p_far   = p_far_h.xyz / p_far_h.w;
     let ray_dir = normalize(p_far - cam_pos);
 
@@ -66,8 +68,10 @@ fn fs_grid(in: GridVertOut) -> @location(0) vec4<f32> {
     let world = cam_pos + t * ray_dir;
     let dist  = t;
 
-    let a1   = grid_line(world.xz, 1.0);
-    let a10  = grid_line(world.xz, 10.0);
+    // The render origin isn't on the 10 m lines.
+    let xz   = world.xz + camera.origin.xz % 10.0;
+    let a1   = grid_line(xz, 1.0);
+    let a10  = grid_line(xz, 10.0);
     let fade = 1.0 - smoothstep(40.0, 100.0, dist);
     let alpha = max(a1 * 0.35, a10 * 0.75) * fade;
 
@@ -104,7 +108,7 @@ fn vs_bvh(
         select(node.aabb_min.y, node.aabb_max.y, (c & 2u) != 0u),
         select(node.aabb_min.z, node.aabb_max.z, (c & 4u) != 0u),
     );
-    return camera.view_proj * vec4<f32>(corner, 1.0);
+    return to_clip(corner);
 }
 
 @fragment
@@ -153,7 +157,7 @@ fn vs_probe(
     let world_pos = probe_pos + right * offset.x * size + up * offset.y * size;
 
     var out: ProbeVertOut;
-    out.pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    out.pos = to_clip(world_pos);
     // Cascades not in use: outside the clip volume.
     out.pos = select(out.pos, vec4f(0.0, 0.0, -1.0, 1.0), c >= probe_params.cascade_count);
     out.uv  = offset;
