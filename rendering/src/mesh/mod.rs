@@ -87,6 +87,9 @@ pub struct MaterialFactors {
     /// Vertex tangents hold the radiance (nits, linear RGB) each vertex emits, instead of `emissive`
     /// and its texture; such a mesh can't have a normal map (HLODs).
     pub vertex_emission: bool,
+    /// Depth (m) of `Mesh::displacement_texture`'s relief; without that texture, how far the
+    /// geometry itself was displaced, which GI rays may ignore.
+    pub displacement: f32,
 }
 
 /// Strands running `direction` radians from the tangent toward the bitangent (π/2: along the
@@ -146,6 +149,7 @@ impl Default for MaterialFactors {
             hair: None,
             wind: 0.0,
             vertex_emission: false,
+            displacement: 0.0,
         }
     }
 }
@@ -184,6 +188,9 @@ pub struct Mesh {
     /// RGB (sRGB), multiplying `MaterialFactors::diffuse_transmission` / `_color`.
     pub diffuse_transmission_texture: Option<Arc<TextureAsset>>,
     pub diffuse_transmission_color_texture: Option<Arc<TextureAsset>>,
+    /// Height in R (linear), 1 at the surface and 0 `MaterialFactors::displacement` under it, which
+    /// `gbuffer` traces per pixel. Not for blended meshes.
+    pub displacement_texture: Option<Arc<TextureAsset>>,
     pub material: MaterialFactors,
     pub alpha_mode: AlphaMode,
     /// Rendered without back-face culling, with normals flipped on back faces.
@@ -241,6 +248,7 @@ impl Default for Mesh {
             emissive_texture: None,
             diffuse_transmission_texture: None,
             diffuse_transmission_color_texture: None,
+            displacement_texture: None,
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
@@ -270,6 +278,7 @@ impl Mesh {
             emissive_texture: None,
             diffuse_transmission_texture: None,
             diffuse_transmission_color_texture: None,
+            displacement_texture: None,
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,

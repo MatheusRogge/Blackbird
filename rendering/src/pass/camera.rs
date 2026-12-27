@@ -35,7 +35,8 @@ struct CameraUniform {
     pub fog_color: [f32; 4],
     /// xyz: the render origin (`crate::origin`), which every world position above is relative to.
     pub origin: [f32; 4],
-    /// x: the weather's snow cover, y: its frost (`environment::snow_cover`); zw: unused.
+    /// x: the weather's snow cover, y: its frost (`environment::snow_cover`); zw: x and z of
+    /// the unit vector toward the first sky light, whose y is positive.
     pub weather: [f32; 4],
 }
 
@@ -208,6 +209,10 @@ impl Pass for CameraPass {
         uniform.time[0] = self.time;
         [uniform.time[2], uniform.time[3]] = crate::environment::sway(world);
         [uniform.weather[0], uniform.weather[1]] = crate::environment::snow_cover(world);
+        if let Some(sun) = crate::environment::sky_lights(world).first() {
+            let toward = -sun.direction.normalized();
+            [uniform.weather[2], uniform.weather[3]] = [toward.x, toward.z];
+        }
         let [wetness, rain] = crate::environment::wetness(world);
         uniform.fog[3] = wetness;
         uniform.fog_color[3] = rain;

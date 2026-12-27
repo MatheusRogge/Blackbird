@@ -25,6 +25,23 @@ const SHADING_HAIR: u32 = 6u;
 // Cuticle tilt (radians) that params.g = 1 stands for. Mirrors `gltf::hair::MAX_SHIFT`.
 const MAX_HAIR_SHIFT: f32 = 0.2;
 
+// The normal target's alpha, for pixels a height map moved off their mesh (`fs_relief`): how far (m,
+// under 1) back toward the camera the mesh is, plus how much of the sun the relief blocks there in
+// thirds, dithered by `noise`. 0 for every other pixel.
+const RELIEF_SHADES: f32 = 3.0;
+
+fn encode_relief(offset: f32, shade: f32, noise: f32) -> f32 {
+    return floor(shade * RELIEF_SHADES + noise * 0.999) + min(offset, 0.99);
+}
+
+fn relief_offset(alpha: f32) -> f32 {
+    return fract(alpha);
+}
+
+fn relief_sunlight(alpha: f32) -> f32 {
+    return 1.0 - floor(alpha) / RELIEF_SHADES;
+}
+
 fn encode_shading(id: u32) -> f32 {
     return f32(id) / 255.0;
 }

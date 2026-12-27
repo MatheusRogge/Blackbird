@@ -240,10 +240,12 @@ const REBASE_BYTES_PER_FRAME: usize = 64 << 20;
 
 /// `u32`s per instance slot in `gbuffer.wgsl`'s `material_slots`: the six `MaterialKey` textures'
 /// slots, then for a terrain tile its layer count (0 for other meshes), its splat map's slot, its
-/// layers' albedo, normal and metallic-roughness slots (4 each) and their tilings (`f32` bits).
+/// layers' albedo, normal and metallic-roughness slots (4 each) and their tilings (`f32` bits). Other
+/// meshes have their displacement texture's slot in the splat map's place.
 pub const MATERIAL_RECORD: usize = 24;
 const TERRAIN_LAYER_COUNT: usize = 6;
 const TERRAIN_SPLAT: usize = 7;
+const DISPLACEMENT: usize = 7;
 const TERRAIN_ALBEDO: usize = 8;
 const TERRAIN_NORMAL: usize = 12;
 const TERRAIN_METALLIC_ROUGHNESS: usize = 16;
@@ -379,6 +381,9 @@ impl BindlessTextures {
                     want(tex, kind, uv_lod);
                 }
             }
+            if let Some(tex) = &mesh.displacement_texture {
+                want(tex, TextureKind::Linear { alpha_cutoff: None }, uv_lod);
+            }
             for (tex, kind, tiling) in mesh.terrain.iter().flat_map(|t| terrain_textures(t)) {
                 want(tex, kind, uv_lod + tiling.log2());
             }
@@ -470,6 +475,7 @@ impl BindlessTextures {
             record[i] = self.slot(texture, if i == 1 { FLAT_NORMAL_SLOT } else { WHITE_SLOT });
         }
         record[TERRAIN_LAYER_COUNT] = 0;
+        record[DISPLACEMENT] = self.slot(&mesh.displacement_texture, WHITE_SLOT);
         if let Some(terrain) = &mesh.terrain {
             record[TERRAIN_SPLAT] = self.slot(&terrain.splat, WHITE_SLOT);
             for (i, layer) in terrain.layers.iter().take(MAX_TERRAIN_LAYERS).enumerate() {

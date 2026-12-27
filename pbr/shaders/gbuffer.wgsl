@@ -64,8 +64,9 @@ struct VertexOutput {
     @location(5) @interpolate(flat) base_color: vec4<f32>,
     @location(6) @interpolate(flat) emissive: vec4<f32>,
     @location(7) @interpolate(flat) diffuse_transmission: vec4<f32>,
-    // This frame's and last frame's clip position, for the velocity target.
-    @location(8) current_clip: vec4<f32>,
+    // Origin-relative world position; w: `Model::attenuation`'s relief depth.
+    @location(8) world: vec4<f32>,
+    // Last frame's clip position, for the velocity target.
     @location(9) previous_clip: vec4<f32>,
     @location(10) @interpolate(flat) wet: vec4<f32>,
     @location(11) @interpolate(flat) ripples: vec4<f32>,
@@ -105,7 +106,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32, @builtin(ver
         let base = (i32(vertex) + m.motion.x) * VERTEX_FLOATS;
         previous = vec3f(vertex_floats[base], vertex_floats[base + 1], vertex_floats[base + 2]);
     }
-    out.current_clip = out.clip_position;
+    out.world = vec4f(world, m.attenuation.w);
     var previous_world = (m.prev_model * vec4<f32>(previous, 1.0)).xyz;
     previous_world += wind_offset(m, height, previous_world, camera.time.y, camera.origin.xyz, camera.time.zw);
     out.previous_clip = camera.prev_view_proj * vec4<f32>(previous_world, 1.0);
@@ -334,6 +335,122 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> GBuff
     return write_gbuffer(surface, front_facing, albedo, normal_sample, metallic_roughness, emissive, diffuse_transmission);
 }
 
+struct ReliefOutput {
+    @location(0) albedo: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) material: vec4<f32>,
+    @location(3) emissive: vec4<f32>,
+    @location(4) params: vec4<f32>,
+    @location(5) velocity: vec2<f32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+// Most and fewest steps of a view ray through the relief, grazing and head-on, and of a sun ray out.
+const RELIEF_STEPS: vec2<f32> = vec2f(48.0, 12.0);
+const RELIEF_SHADOW_STEPS: u32 = 12u;
+const RELIEF_REFINEMENTS: u32 = 5u;
+// Rays closer to the surface than this (cosine) are taken as this steep, or they'd smear along it.
+const RELIEF_MIN_COS: f32 = 0.1;
+// Pixels the relief must be deep to show at all, and to show fully.
+const RELIEF_FADE: vec2<f32> = vec2f(0.75, 2.5);
+// How much higher than a sun ray (share of the relief's depth) the surface must be to block it all.
+const RELIEF_PENUMBRA: f32 = 0.12;
+
+// Surfaces with a height map (`Mesh::displacement_texture`): parallax occlusion mapping whose
+// pixels are where the relief is. Their depth, position and motion are the relief's, so objects,
+// AO, contact shadows, reflections, fog and TAA meet it rather than the flat mesh, and it shadows
+// itself from the sun. What only knows the flat mesh (shadow maps, traced rays) is looked up from
+// there: `lighting` gets the way back in the normal target's alpha (`relief_*` in wgsl/gbuffer.wgsl).
+// The mesh is the relief's highest point, so depth only grows: early-Z still works.
+@fragment
+@early_depth_test(less_equal)
+fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> ReliefOutput {
+    let bias = exp2(camera.depth_params.w);
+    let uv_x = dpdx(in.uv);
+    let uv_y = dpdy(in.uv);
+    let world_x = dpdx(in.world.xyz);
+    let world_y = dpdy(in.world.xyz);
+    let slots = material_slots[in.slot];
+    let V = normalize(camera.inv_view[3].xyz - in.world.xyz);
+    var N = normalize(in.world_normal);
+    N = select(-N, N, dot(N, V) >= 0.0);
+
+    // UV per metre along a world direction, from this pixel's derivatives (Schüler's cotangent
+    // frame): right for any mapping, mirrored and stretched ones included.
+    let across_x = cross(world_y, N);
+    let across_y = cross(N, world_x);
+    let det = dot(world_x, across_x);
+    let uv_per_m = mat3x2<f32>(
+        uv_x * across_x.x + uv_y * across_y.x,
+        uv_x * across_x.y + uv_y * across_y.y,
+        uv_x * across_x.z + uv_y * across_y.z,
+    ) * (1.0 / select(det, 1e-12, abs(det) < 1e-12));
+
+    let pixel = max(min(length(world_x), length(world_y)), 1e-6);
+    let scale = in.world.w * smoothstep(RELIEF_FADE.x, RELIEF_FADE.y, in.world.w / pixel);
+    let noise = interleaved_gradient_noise(in.clip_position.xy, camera.depth_params.z);
+    var surface = in;
+    var offset = 0.0;
+    var shade = 0.0;
+    if scale > 0.0 {
+        let cos_v = max(dot(N, V), RELIEF_MIN_COS);
+        // The way down to the relief's lowest point.
+        let path = scale / cos_v;
+        let uv_path = uv_per_m * (-V * path);
+        let steps = ceil(mix(RELIEF_STEPS.x, RELIEF_STEPS.y, cos_v));
+        var above = 0.0;
+        var below = 1.0;
+        for (var i = 0.0; i < steps; i += 1.0) {
+            let s = (i + noise) / steps;
+            if relief_height(slots[7], in.uv + uv_path * s, uv_x * bias, uv_y * bias) >= 1.0 - s {
+                below = s;
+                break;
+            }
+            above = s;
+        }
+        for (var i = 0u; i < RELIEF_REFINEMENTS; i++) {
+            let s = (above + below) * 0.5;
+            if relief_height(slots[7], in.uv + uv_path * s, uv_x * bias, uv_y * bias) >= 1.0 - s {
+                below = s;
+            } else {
+                above = s;
+            }
+        }
+        offset = below * path;
+        surface.uv = in.uv + uv_path * below;
+        surface.world = vec4f(in.world.xyz - V * offset, in.world.w);
+        surface.previous_clip = in.previous_clip - camera.prev_view_proj * vec4f(V * offset, 0.0);
+
+        let sun = vec3f(camera.weather.z, sqrt(max(1.0 - dot(camera.weather.zw, camera.weather.zw), 0.0)), camera.weather.w);
+        let cos_l = dot(N, sun);
+        if cos_l > 0.0 && below > 0.0 {
+            let uv_out = uv_per_m * (sun * (below * scale / max(cos_l, RELIEF_MIN_COS)));
+            for (var i = 0u; i < RELIEF_SHADOW_STEPS; i++) {
+                let s = (f32(i) + noise) / f32(RELIEF_SHADOW_STEPS);
+                let height = relief_height(slots[7], surface.uv + uv_out * s, uv_x * bias, uv_y * bias);
+                shade = max(shade, (height - (1.0 - below * (1.0 - s))) / RELIEF_PENUMBRA);
+            }
+        }
+    }
+
+    let albedo = textureSampleGrad(textures[slots[0]], tex_sampler, surface.uv, uv_x * bias, uv_y * bias) * in.base_color * vec4<f32>(in.color, 1.0);
+    let normal_sample = textureSampleGrad(textures[slots[1]], tex_sampler, surface.uv, uv_x * bias, uv_y * bias).rgb;
+    let metallic_roughness = textureSampleGrad(textures[slots[2]], tex_sampler, surface.uv, uv_x * bias, uv_y * bias);
+    let emissive = textureSampleGrad(textures[slots[3]], tex_sampler, surface.uv, uv_x * bias, uv_y * bias).rgb * in.emissive.rgb;
+    let diffuse_transmission = in.diffuse_transmission * vec4f(
+        textureSampleGrad(textures[slots[5]], tex_sampler, surface.uv, uv_x * bias, uv_y * bias).rgb,
+        textureSampleGrad(textures[slots[4]], tex_sampler, surface.uv, uv_x * bias, uv_y * bias).a,
+    );
+    let g = write_gbuffer(surface, front_facing, albedo, normal_sample, metallic_roughness, emissive, diffuse_transmission);
+    let clip = camera.view_proj * vec4f(surface.world.xyz, 1.0);
+    let normal = vec4f(g.normal.xyz, encode_relief(offset, saturate(shade), noise));
+    return ReliefOutput(g.albedo, normal, g.material, g.emissive, g.params, g.velocity, min(clip.z / clip.w, in.clip_position.z));
+}
+
+fn relief_height(slot: u32, uv: vec2<f32>, uv_x: vec2<f32>, uv_y: vec2<f32>) -> f32 {
+    return textureSampleGrad(textures[slot], tex_sampler, uv, uv_x, uv_y).r;
+}
+
 // Terrain tiles (`Mesh::terrain`), a pipeline of their own so `fs_main` doesn't carry the blend.
 // The tile's base color is its layers' average, for passes that don't blend them, so it's unused.
 @fragment
@@ -367,16 +484,14 @@ fn write_gbuffer(
     let tangent_normal = normalize(normal_sample * 2.0 - 1.0);
     var world_normal = normalize(T * tangent_normal.x + B * tangent_normal.y + N * tangent_normal.z);
 
-    let ndc = in.current_clip / in.current_clip.w;
-    let world_pos4 = camera.inv_view_proj * vec4f(ndc.xyz, 1.0);
     // The streaks and rings are laid out in absolute world space, so they hold still when the
     // render origin moves.
-    let world_pos = world_pos4.xyz / world_pos4.w + camera.origin.xyz;
+    let world_pos = in.world.xyz + camera.origin.xyz;
     let time = camera.time.x;
     let metallic = metallic_roughness.b * in.material.z;
     // Snow settles on what faces up (by the mesh's own normal, not its bumps) and frost rimes the
     // rest, both over any water film.
-    let exposure = weather_exposure(world_pos4.xyz / world_pos4.w, N);
+    let exposure = weather_exposure(in.world.xyz, N);
     let snow = camera.weather.x * exposure * smoothstep(0.55, 0.85, N.y);
     let frost = camera.weather.y * exposure * (1.0 - snow) * FROST_OPACITY;
     // The weather wets everything it reaches at least as much as it says, and rings every puddle
@@ -408,7 +523,7 @@ fn write_gbuffer(
     }
 
     out.albedo = vec4f(mix(albedo.rgb * mix(1.0, WET_DARKENING, wet), vec3f(SNOW_ALBEDO), snow + frost), albedo.a);
-    out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
+    out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 0.0);
     roughness = specular_aa_roughness(roughness, normal_variance);
     // One model per pixel; a material with several layers keeps the first of these.
     var shading = SHADING_STANDARD;
@@ -443,7 +558,8 @@ fn write_gbuffer(
     out.params = params;
     // Last frame's position, with last frame's jitter undone and this frame's applied, as `taa`'s
     // history needs. Behind last frame's camera: far off-screen, so the history is dropped.
-    let current = in.current_clip.xy / in.current_clip.w;
+    let current_clip = camera.view_proj * vec4f(in.world.xyz, 1.0);
+    let current = current_clip.xy / current_clip.w;
     let previous = in.previous_clip.xy / in.previous_clip.w - camera.jitter.zw + camera.jitter.xy;
     out.velocity = select(vec2f(2.0), (previous - current) * vec2f(0.5, -0.5), in.previous_clip.w > 0.0);
 

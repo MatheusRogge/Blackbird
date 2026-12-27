@@ -1044,7 +1044,8 @@ fn contact_shadow(geo_N: vec3<f32>, pos_ws: vec3<f32>, L_ws: vec3<f32>, max_leng
         return vec3f(1.0);
     }
     let dims = vec2f(cp.screen_w, cp.screen_h);
-    let start = pos_ws + geo_N * (CONTACT_BIAS * distance(pos_ws, camera.inv_view[3].xyz));
+    let surface = pos_ws - relief_lift;
+    let start = surface + geo_N * (CONTACT_BIAS * distance(surface, camera.inv_view[3].xyz));
     let h0 = camera.view_proj * vec4f(start, 1.0);
     var h1 = camera.view_proj * vec4f(start + L_ws * min(CONTACT_LENGTH, max_length), 1.0);
     // Clip the ray at the near plane (clip w is linear along it).
@@ -1124,6 +1125,20 @@ fn contact_depth(px: vec2<f32>, x_major: bool) -> vec2<f32> {
 fn contact_occlusion(in_front: f32, ray_w: f32) -> f32 {
     let bias = CONTACT_BIAS * ray_w;
     return saturate((in_front - bias) / bias) * f32(in_front < CONTACT_THICKNESS);
+}
+
+// From the pixel's surface back to the flat mesh its height map is on (`fs_relief` in gbuffer.wgsl),
+// where shadow maps and traced rays know the surface to be: under it they would find it in its own
+// shadow. Positions given to the lights have it added; `contact_shadow`, which marches the depth
+// buffer, takes it off again.
+var<private> relief_lift: vec3<f32> = vec3f(0.0);
+// Share of the sun the relief lets through.
+var<private> relief_sun: f32 = 1.0;
+
+fn read_relief(pixel: vec2<i32>, view_dir: vec3<f32>) {
+    let relief = textureLoad(t_normal, pixel, 0).a;
+    relief_lift = view_dir * relief_offset(relief);
+    relief_sun = relief_sunlight(relief);
 }
 
 fn gbuffer_pos_ws(pixel: vec2<i32>) -> vec4<f32> {
@@ -1371,7 +1386,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         } else if sky_shift == 0.0 {
             lit = min(lit, contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, contact_glass));
         }
-        let sky_radiance = sky.color * (sky.intensity * lit * select(1.0, cloud_transmittance(pos_ws), i == 0u));
+        let sky_radiance = sky.color * (sky.intensity * lit * select(1.0, cloud_transmittance(pos_ws) * relief_sun, i == 0u));
         color += light_brdf(surf_ws, L, 1.0, 0.0, lobes) * sky_radiance;
         if lobes == LOBES_SKIN {
             skin_specular_sum += last_specular * sky_radiance;
@@ -1652,7 +1667,8 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
         if SHADOW_MASK && (shadowed.mask_slots.x != SHADOW_SLOT_NONE || sky_mask_layer() == 0u) {
             upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
         }
-        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, LOBES_MODEL);
+        read_relief(frag_xy, view_dir);
+        color += direct_lighting(surf_vs, surf_ws, pos_vs + relief_lift * view_rot, pos_ws + relief_lift, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, LOBES_MODEL);
     }
 
     color += emissive;
@@ -1856,6 +1872,8 @@ fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
         let N = normalize(textureLoad(t_normal, pixel, 0).rgb * 2.0 - 1.0);
         let view_dir = normalize(camera.inv_view[3].xyz - pos_ws);
         let geo_N = geometric_normal(pixel, pos_ws, view_dir);
+        read_relief(pixel, view_dir);
+        let flat_ws = pos_ws + relief_lift;
         let frag = vec2f(pixel) + 0.5;
         for (var layer = 0u; layer < SHADOW_MASK_LAYERS; layer++) {
             let slot = shadowed.mask_slots[layer];
@@ -1869,13 +1887,13 @@ fn fs_shadow_mask(in: VertexOutput) -> ShadowMaskOutput {
                 continue;
             }
             let L = to_light / dist;
-            vis[layer] = local_visibility(slot, pos_ws, select(N, -N, dot(N, L) < 0.0), frag, geo_N, L, dist, true, false);
+            vis[layer] = local_visibility(slot, flat_ws, select(N, -N, dot(N, L) < 0.0), frag, geo_N, L, dist, true, false);
         }
         let sky_layer = sky_mask_layer();
         if sky_layer < SHADOW_MASK_LAYERS {
             let L = normalize((camera.inv_view * vec4f(-sky_lights[0].direction_vs, 0.0)).xyz);
             if L.y >= 0.0 {
-                vis[sky_layer] = contact_shadow(geo_N, pos_ws, L, CONTACT_LENGTH, true);
+                vis[sky_layer] = contact_shadow(geo_N, flat_ws, L, CONTACT_LENGTH, true);
             }
         }
     }
@@ -3137,7 +3155,8 @@ fn trace_pixel(px: vec2<i32>, rough: bool) -> vec4<f32> {
     if dot(R, geo_N) <= 0.0 {
         R = traced_direction(view_dir, N, weight.a);
     }
-    return trace_mirror(pos_ws, R, geo_N, linear_depth(at.w), weight.a);
+    read_relief(px, view_dir);
+    return trace_mirror(pos_ws + relief_lift, R, geo_N, linear_depth(at.w), weight.a);
 }
 
 // Exposed radiance arriving at `pos_ws` along `R` through the BVH (rgb) and the ray's length (a;

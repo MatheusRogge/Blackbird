@@ -74,6 +74,9 @@ HLOD parents, opt-in per scene (`GltfScene::with_hlods`; the player's scene sets
 ### `subsurface.rs`
 A material's `extras.blackbird_subsurface { radius (m), color (default skin's (1, 0.37, 0.3)), thickness (m, default 0: no light through from behind) }` (`EXTRAS_KEY`; no ratified glTF extension covers it) becomes `MaterialFactors::subsurface_radius` / `subsurface_color` / `subsurface_thickness` (radius capped at `rendering::pass::sss::MAX_RADIUS`), scattered by the `sss` pass. Invalid ones are logged and ignored.
 
+### `displacement.rs`
+A material's `extras.blackbird_displacement { texture (index into the glTF's `textures`, red = height), scale (m from white, the authored surface, down to black; at most 0.5), tessellation (optional: metres between vertices) }` (`EXTRAS_KEY`). Without `tessellation` the height map goes to `Mesh::displacement_texture` and is drawn as relief by `gbuffer` (parallax). With it, unskinned meshes are subdivided and moved at load (`tessellate`: conforming, at most `MAX_TRIANGLES` per primitive, vertices sharing a position move together so seams don't open): real geometry with real outlines and shadows, simplified by the usual LODs. Open edges move too, so a wall's foot can leave a gap over the floor: sink it in. Scan height maps need tangents with the right sign (`w` = +1 for unmirrored UVs), or their normal maps are lit upside down.
+
 ### `hair.rs`
 A material's `extras.blackbird_hair { direction (radians from the tangent toward the bitangent, default π/2: along the texture's V, as hair cards are laid out), shift (cuticle tilt in radians, default 0.035, clamped to `MAX_SHIFT` 0.2) }` (`EXTRAS_KEY`) becomes `MaterialFactors::hair` (`rendering::mesh::Hair`), shaded as strands (`SHADING_HAIR`). The color is the base color, the roughness the strands'. Cards should be `MASK` and double-sided. Invalid ones are logged and ignored.
 

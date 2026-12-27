@@ -38,6 +38,8 @@ pub struct GBufferPass {
     double_sided_pipeline: Option<wgpu::RenderPipeline>,
     /// `fs_terrain`, for `Mesh::terrain` tiles.
     terrain_pipeline: Option<wgpu::RenderPipeline>,
+    /// `fs_relief`, for `Mesh::displacement_texture`: culled, then double-sided.
+    relief_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     camera_bind_group_layout: Option<wgpu::BindGroupLayout>,
     instance_layout: Option<wgpu::BindGroupLayout>,
     culler: Option<OcclusionCuller>,
@@ -119,6 +121,7 @@ impl GBufferPass {
                 pipeline: None,
                 double_sided_pipeline: None,
                 terrain_pipeline: None,
+                relief_pipelines: None,
                 camera_bind_group_layout: None,
                 instance_layout: None,
                 culler: None,
@@ -434,6 +437,10 @@ impl Pass for GBufferPass {
             };
             self.pipeline = Some(create_pipeline("gbuffer_pipeline", "fs_main", Some(wgpu::Face::Back)));
             self.double_sided_pipeline = Some(create_pipeline("gbuffer_double_sided_pipeline", "fs_main", None));
+            self.relief_pipelines = Some([
+                create_pipeline("gbuffer_relief_pipeline", "fs_relief", Some(wgpu::Face::Back)),
+                create_pipeline("gbuffer_double_sided_relief_pipeline", "fs_relief", None),
+            ]);
             self.terrain_pipeline = Some(create_pipeline("gbuffer_terrain_pipeline", "fs_terrain", Some(wgpu::Face::Back)));
             self.camera_bind_group_layout = Some(camera_layout);
             self.instance_layout = Some(instance_layout);
@@ -474,10 +481,11 @@ impl Pass for GBufferPass {
             .filter(|h| !h.entity.is_blended())
             .collect();
 
-        let (Some(pipeline), Some(double_sided_pipeline), Some(terrain_pipeline), Some(materials), Some(culler), Some(instance_layout)) = (
+        let (Some(pipeline), Some(double_sided_pipeline), Some(terrain_pipeline), Some(relief_pipelines), Some(materials), Some(culler), Some(instance_layout)) = (
             &self.pipeline,
             &self.double_sided_pipeline,
             &self.terrain_pipeline,
+            &self.relief_pipelines,
             &mut self.materials,
             &mut self.culler,
             &self.instance_layout,
@@ -488,7 +496,7 @@ impl Pass for GBufferPass {
         let prepare = engine_core::profiling::scope("materials");
         materials.prepare(device, queue, meshes.iter().map(|h| (h.entity, ctx.geometry.uv_per_pixel(h.id))));
 
-        // Frustum-culled on the CPU, then bucketed by pipeline (terrain, double-sided) for the GPU's
+        // Frustum-culled on the CPU, then bucketed by pipeline (terrain, relief, double-sided) for the GPU's
         // occlusion culling (`occlusion`); meshes sharing both and geometry become one instanced
         // draw. Materials are bindless, so they don't split draws.
         drop(prepare);
@@ -501,7 +509,7 @@ impl Pass for GBufferPass {
                 let draw = ctx.geometry.get(handle.id)?;
                 let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
                 let bounds = draw.bounds.transformed(ctx.origin.matrix(handle.entity.transform));
-                in_view.then_some(((handle.entity.terrain.is_some(), handle.entity.double_sided), bounds, draw, handle.entity))
+                in_view.then_some(((handle.entity.terrain.is_some(), handle.entity.displacement_texture.is_some(), handle.entity.double_sided), bounds, draw, handle.entity))
             })
             .collect();
         visible.sort_by_cached_key(|(key, _, draw, _)| (*key, draw.geometry, draw.indices.start));
@@ -511,7 +519,7 @@ impl Pass for GBufferPass {
             slots[draw.instance as usize] = materials.slots(mesh);
         }
         queue.write_buffer(self.material_slots.fit(device, size_of_val(slots.as_slice()) as u64), 0, bytemuck::cast_slice(&slots));
-        let mut keys: Vec<(bool, bool)> = Vec::new();
+        let mut keys: Vec<(bool, bool, bool)> = Vec::new();
         let bucketed: Vec<_> = visible
             .iter()
             .map(|&(key, bounds, draw, _)| {
@@ -551,11 +559,12 @@ impl Pass for GBufferPass {
                 pass.set_bind_group(2, instance_bg, &[]);
                 pass.set_vertex_buffer(0, ctx.geometry.vertex_buffer().slice(..));
                 pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-                for (bucket, &(terrain, double_sided)) in keys.iter().enumerate() {
-                    pass.set_pipeline(match (terrain, double_sided) {
-                        (true, _) => terrain_pipeline,
-                        (false, true) => double_sided_pipeline,
-                        (false, false) => pipeline,
+                for (bucket, &(terrain, relief, double_sided)) in keys.iter().enumerate() {
+                    pass.set_pipeline(match (terrain, relief, double_sided) {
+                        (true, ..) => terrain_pipeline,
+                        (_, true, _) => &relief_pipelines[usize::from(double_sided)],
+                        (.., true) => double_sided_pipeline,
+                        _ => pipeline,
                     });
                     culler.draw(&mut pass, bucket);
                 }

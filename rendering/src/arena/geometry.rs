@@ -47,7 +47,7 @@ pub struct GpuModel {
     /// x: transmission factor, y: index of refraction, z: volume thickness (mesh-local),
     /// w: attenuation distance (0 = no absorption).
     pub transmission: [f32; 4],
-    /// rgb: volume attenuation color, w: unused.
+    /// rgb: volume attenuation color, w: depth (m) of the relief to trace (`Mesh::displacement_texture`).
     pub attenuation: [f32; 4],
     /// rgb: diffuse transmission color, w: diffuse transmission factor.
     pub diffuse_transmission: [f32; 4],
@@ -701,7 +701,7 @@ fn gpu_model(mesh: &Mesh, origin: RenderOrigin) -> GpuModel {
         base_color: m.base_color,
         emissive: [er, eg, eb, m.subsurface_thickness],
         transmission: [m.transmission, m.ior, m.thickness, distance],
-        attenuation: [ar, ag, ab, 0.0],
+        attenuation: [ar, ag, ab, if mesh.displacement_texture.is_some() { m.displacement } else { 0.0 }],
         diffuse_transmission: [dr, dg, db, m.diffuse_transmission],
         prev_model: transform.into(),
         motion: [0; 4],

@@ -4,6 +4,7 @@ pub mod lights;
 pub mod objects;
 pub mod streaming;
 pub mod particles;
+pub mod displacement;
 pub mod subsurface;
 pub mod terrain;
 pub mod weather;
@@ -347,7 +348,7 @@ fn build_mesh_primitives(
             Skin { weights: weights.into(), joint_matrices: Vec::new() }
         });
 
-        let indices: Vec<u32> = match reader.read_indices() {
+        let mut indices: Vec<u32> = match reader.read_indices() {
             Some(ReadIndices::U32(iter)) => iter.collect(),
             Some(ReadIndices::U16(iter)) => iter.map(|e| e as u32).collect(),
             Some(ReadIndices::U8(iter)) => iter.map(|e| e as u32).collect(),
@@ -385,6 +386,16 @@ fn build_mesh_primitives(
         let diffuse_transmission_texture = extension_texture("diffuseTransmissionTexture");
         let diffuse_transmission_color_texture = extension_texture("diffuseTransmissionColorTexture");
 
+        let displacement = displacement::read(&material);
+        let mut displacement_texture = displacement
+            .and_then(|d| document.textures().nth(d.texture))
+            .and_then(|t| textures.get(images, image_keys, t));
+        if let (Some(d), Some(spacing), None) = (displacement, displacement.and_then(|d| d.tessellation), &skin)
+            && let Some(texture) = displacement_texture.take()
+        {
+            displacement::tessellate(&mut vertices, &mut indices, &texture, d.scale, spacing);
+        }
+
         let volume = material.volume();
         let subsurface = subsurface::read(&material);
         let factors = MaterialFactors {
@@ -403,6 +414,7 @@ fn build_mesh_primitives(
             subsurface_color: subsurface.map_or([1.0; 3], |s| s.color),
             subsurface_thickness: subsurface.map_or(0.0, |s| s.thickness),
             hair: hair::read(&material),
+            displacement: displacement.map_or(0.0, |d| d.scale),
             ..layers(&material)
         };
 
@@ -421,6 +433,7 @@ fn build_mesh_primitives(
             let (lods, lod_indices) = lod::build_lods(&built.vertices, &built.indices);
             (built.lods, built.lod_indices) = (lods.into(), lod_indices.into());
         }
+        built.displacement_texture = displacement_texture;
         built.skin = skin;
         out.push((built, material.index()));
     }
@@ -638,6 +651,7 @@ fn resources(mesh: usize, primitives: &[(Mesh, Option<usize>)]) -> HashMap<Resou
             &m.emissive_texture,
             &m.diffuse_transmission_texture,
             &m.diffuse_transmission_color_texture,
+            &m.displacement_texture,
         ];
         for t in textures.into_iter().flatten() {
             // RGBA8 plus a third for the mips.

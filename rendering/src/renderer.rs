@@ -139,6 +139,7 @@ async fn request_device(
     let bindless_features = Features::TEXTURE_BINDING_ARRAY
         | Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
         | Features::PARTIALLY_BOUND_BINDING_ARRAY;
+    // `gbuffer`'s relief writes a depth no nearer than its mesh's and still wants early-Z.
     // `pass::mipmap` stores material textures as BC7 where it can.
     let optional_features = timing_features | Features::TEXTURE_COMPRESSION_BC;
     let (device, queue) = adapter
@@ -146,7 +147,7 @@ async fn request_device(
             label: None,
             trace: wgpu::Trace::Off,
             memory_hints: MemoryHints::MemoryUsage,
-            required_features: (adapter.features() & optional_features) | indirect_features | bindless_features,
+            required_features: (adapter.features() & optional_features) | indirect_features | bindless_features | Features::SHADER_EARLY_DEPTH_TEST,
             required_limits: adapter.limits(),
             ..Default::default()
         })

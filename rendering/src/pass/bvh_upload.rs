@@ -837,10 +837,17 @@ enum Space<'a> {
 /// 524k triangles).
 const TERRAIN_TRACE_ERROR: f32 = 0.25;
 
-/// The indices `mesh` is traced with: a terrain tile's coarsest LOD within `TERRAIN_TRACE_ERROR`,
-/// else the full mesh.
+/// The indices `mesh` is traced with: a terrain tile's coarsest LOD within `TERRAIN_TRACE_ERROR`, a
+/// tessellated mesh's within what it was displaced by, else the full mesh.
 fn traced_indices(mesh: &Mesh) -> &[u32] {
-    let lod = mesh.terrain.as_ref().and_then(|_| mesh.lods.iter().take_while(|l| l.error <= TERRAIN_TRACE_ERROR).last());
+    let error = if mesh.terrain.is_some() {
+        TERRAIN_TRACE_ERROR
+    } else if mesh.displacement_texture.is_none() {
+        mesh.material.displacement
+    } else {
+        0.0
+    };
+    let lod = (error > 0.0).then(|| mesh.lods.iter().take_while(|l| l.error <= error).last()).flatten();
     match lod {
         Some(lod) => mesh.lod_indices.get(lod.start as usize..(lod.start + lod.count) as usize).unwrap_or(&mesh.indices),
         None => &mesh.indices,

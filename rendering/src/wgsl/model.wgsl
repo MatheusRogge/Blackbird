@@ -9,7 +9,7 @@ struct Model {
     emissive: vec4<f32>,
     // x: transmission, y: IOR, z: volume thickness (mesh-local), w: attenuation distance (0 = none).
     transmission: vec4<f32>,
-    // rgb: volume attenuation color.
+    // rgb: volume attenuation color, w: depth (m) of the relief to trace (0 = none).
     attenuation: vec4<f32>,
     // rgb: diffuse transmission color, a: diffuse transmission factor.
     diffuse_transmission: vec4<f32>,
