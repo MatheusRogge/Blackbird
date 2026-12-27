@@ -34,6 +34,9 @@ const LOCK_FRAMES: f32 = 10.0;
 const LOCK_CONTRAST: vec2<f32> = vec2f(0.05, 0.15);
 // Pixels a frame of motion apart from the camera's that rule it out.
 const LOCK_MOTION: f32 = 0.25;
+// Pixels a frame of any motion over which it fades out: moving fast, what comes into view would show
+// the detail that was in front of it.
+const LOCK_SPEED: vec2<f32> = vec2f(0.5, 1.5);
 // History is clipped to the neighbourhood's mean ± this many standard deviations.
 const CLIP_SIGMAS: f32 = 1.0;
 // The same where the surface is still on screen: glints and thin edges smaller than a pixel come and
@@ -145,14 +148,11 @@ fn steady(px: vec2<i32>) -> bool {
 }
 
 // The history at `uv` clipped to `mean` ± `reach`, less so while locked, and its new lock (w).
-fn resolve_history(uv: vec2<f32>, dims: vec2<f32>, mean: vec3<f32>, reach: vec3<f32>, seen: f32, holds: bool) -> vec4<f32> {
+fn resolve_history(uv: vec2<f32>, dims: vec2<f32>, mean: vec3<f32>, reach: vec3<f32>, seen: f32, hold: f32) -> vec4<f32> {
     let raw = compress(sample_history(uv, dims));
     let last = textureLoad(t_history, vec2<i32>(uv * dims), 0).a;
     let clipped = clip_to_box(raw, mean - reach, mean + reach);
-    if !holds {
-        return vec4f(clipped, 0.0);
-    }
-    let lock = max(seen, last - 1.0 / LOCK_FRAMES);
+    let lock = min(max(seen, last - 1.0 / LOCK_FRAMES), hold);
     if lock <= 0.0 {
         return vec4f(clipped, 0.0);
     }
@@ -218,7 +218,8 @@ fn upscale(pos: vec2<f32>) -> vec4<f32> {
     let reach = blend.y * sigma;
     // Not for fast particles (`fs_particle`), whose streaks would linger.
     let seen = select(0.0, detail(low, high, luma(mean)), opaque >= 1.0);
-    let history = resolve_history(history_uv, out_dims, mean, reach, seen, steady(nearest));
+    let hold = select(0.0, 1.0 - smoothstep(LOCK_SPEED.x, LOCK_SPEED.y, length((history_uv - uv) * out_dims)), steady(nearest));
+    let history = resolve_history(history_uv, out_dims, mean, reach, seen, hold);
     return vec4f(max(expand(mix(history.rgb, compress(current), weight)), vec3f(0.0)), history.w);
 }
 
@@ -274,6 +275,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let reach = blend.y * sigma;
     // Not for fast particles (`fs_particle`), whose streaks would linger.
     let seen = select(0.0, detail(low, high, luma(mean)), opaque >= 1.0);
-    let history = resolve_history(history_uv, dims, mean, reach, seen, steady(px));
+    let hold = select(0.0, 1.0 - smoothstep(LOCK_SPEED.x, LOCK_SPEED.y, length((history_uv - uv) * dims)), steady(px));
+    let history = resolve_history(history_uv, dims, mean, reach, seen, hold);
     return vec4f(max(expand(mix(history.rgb, compress(current), weight)), vec3f(0.0)), history.w);
 }
