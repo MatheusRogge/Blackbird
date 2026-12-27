@@ -434,6 +434,7 @@ fn build_mesh_primitives(
             (built.lods, built.lod_indices) = (lods.into(), lod_indices.into());
         }
         built.displacement_texture = displacement_texture;
+        built.casts_shadow = casts_shadow(&material);
         built.skin = skin;
         out.push((built, material.index()));
     }
@@ -636,6 +637,12 @@ type BuiltMesh = (usize, Vec<(Mesh, Option<usize>)>);
 enum Resource {
     Mesh(usize),
     Texture(u64),
+}
+
+/// The material's `extras.blackbird_casts_shadow`, true without one.
+fn casts_shadow(material: &gltf::Material<'_>) -> bool {
+    let extras = material.extras().as_ref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok());
+    extras.and_then(|e| e.get("blackbird_casts_shadow")?.as_bool()).unwrap_or(true)
 }
 
 /// The resources of glTF mesh `mesh` built as `primitives`, each once, with their bytes on the GPU.
@@ -1335,6 +1342,15 @@ fn load_cameras(document: &gltf::Document, root: DMat4, world: &mut World) -> Ha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materials_cast_shadows_unless_told_not_to() {
+        let json = r#"{ "asset": { "version": "2.0" }, "materials": [
+            {}, { "extras": { "blackbird_casts_shadow": false } }, { "extras": { "blackbird_casts_shadow": "no" } }
+        ] }"#;
+        let document = ::gltf::Gltf::from_slice(json.as_bytes()).expect("valid glTF").document;
+        assert_eq!(document.materials().map(|m| casts_shadow(&m)).collect::<Vec<_>>(), [true, false, true]);
+    }
 
     #[test]
     fn loads_the_nodes_nearest_the_cell_first() {

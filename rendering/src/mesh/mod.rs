@@ -195,6 +195,9 @@ pub struct Mesh {
     pub alpha_mode: AlphaMode,
     /// Rendered without back-face culling, with normals flipped on back faces.
     pub double_sided: bool,
+    /// Off for small moving things near lamps (moths): one that moves has `shadow` redraw the
+    /// pages under it of every light it is near, every frame.
+    pub casts_shadow: bool,
     /// Local-to-world transform, read every frame, in f64 so it stays precise far from the world's
     /// origin. Vertices stay in local space. Identity for a skinned mesh, whose joint matrices place it.
     pub transform: DMat4,
@@ -252,6 +255,7 @@ impl Default for Mesh {
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
+            casts_shadow: true,
             transform: DMat4::identity(),
             skin: None,
             terrain: None,
@@ -282,6 +286,7 @@ impl Mesh {
             material: MaterialFactors::default(),
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
+            casts_shadow: true,
             transform: DMat4::identity(),
             skin: None,
             terrain: None,

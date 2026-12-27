@@ -1609,16 +1609,19 @@ impl Pass for ShadowPass {
         // Glass and other blended surfaces stay out of the depth maps; they tint the light that
         // passes them through the glass tint maps instead.
         let casters_scope = engine_core::profiling::scope("casters");
-        let (glass, meshes): (Vec<_>, Vec<_>) =
-            world.get_entity_handles::<Mesh>().into_iter().partition(|h| h.entity.is_blended());
+        let (casting, shadowless): (Vec<_>, Vec<_>) =
+            world.get_entity_handles::<Mesh>().into_iter().partition(|h| h.entity.casts_shadow);
+        let (glass, meshes): (Vec<_>, Vec<_>) = casting.into_iter().partition(|h| h.entity.is_blended());
         let opaque_casters: Vec<_> =
             meshes.iter().filter(|h| !h.entity.is_masked()).filter_map(|h| Caster::new(h, ctx.geometry, false)).collect();
         let mut masked_casters: Vec<_> =
             meshes.iter().filter(|h| h.entity.is_masked()).filter_map(|h| Caster::new(h, ctx.geometry, true)).collect();
         masked_casters.sort_unstable_by_key(|c| c.key);
         let glass_casters: Vec<_> = glass.iter().filter_map(|h| Caster::new(h, ctx.geometry, true)).collect();
+        // Meshes that cast nothing still receive the sun's shadows, so its splits reach them.
+        let receivers: Vec<_> = shadowless.iter().filter_map(|h| Caster::new(h, ctx.geometry, false)).collect();
         let mut scene = Aabb::empty();
-        for caster in opaque_casters.iter().chain(&masked_casters).chain(&glass_casters) {
+        for caster in opaque_casters.iter().chain(&masked_casters).chain(&glass_casters).chain(&receivers) {
             if !caster.bounds.is_empty() {
                 scene.extend(caster.bounds.min);
                 scene.extend(caster.bounds.max);
