@@ -54,6 +54,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
+use engine::logging::{LevelFilter, LogConfig};
 use engine::assets::{AssetManager, DirectorySource};
 use engine::gltf::objects::{self, ObjectKind, PLAYER_EYE_HEIGHT};
 use engine::gltf::{GLTFAsset, GltfScene, lights};
@@ -437,7 +438,7 @@ fn move_camera(world: &mut World, step: DVec3, turn: f32) {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    engine::logging::init(LogConfig { level: LevelFilter::Warn, ..LogConfig::default() })?;
     let mut options = parse_args()?;
     let mut world = World::default();
     let mut scenes = load_scene(&options, &mut world)?;

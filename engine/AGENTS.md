@@ -77,7 +77,7 @@ Winit translation: named keys map to `Key::*`. Everything else becomes `Key::Sca
 `CameraController::new(camera_key)`, `.tick(input, world, delta, ui_wants_pointer)`: first-person mouse look while the left button is held, and scroll zoom toward `target`. It consumes left-button, mouse-move and scroll events and re-queues the rest. Pair it with `PlayerController` for WASD.
 
 ### `logging.rs` (feature `logging`)
-`logging::init(LogConfig { level, file, history }) -> LogHistory` installs the global logger. `RUST_LOG` still overrides `level`. Each record goes to stderr, to the file if set (parent dirs are created) and to the last `history` lines, which `LogHistory::snapshot()` returns for in-game consoles.
+`logging::init(LogConfig { level, file, history }) -> LogHistory` installs the global logger. `RUST_LOG` still overrides `level`. The Vulkan loader's own messages (other programs' overlay layers) only show at debug level (`RUST_LOG=info,wgpu_hal=debug`); validation errors, from the same module, always do. Each record goes to stderr, to the file if set (parent dirs are created) and to the last `history` lines, which `LogHistory::snapshot()` returns for in-game consoles.
 
 ## Gotchas
 - Shutdown: `CloseRequested` sends `GameMsg::Shutdown` and exits the event loop. `run` then joins the game thread, which finishes its tick and drops the plugins, so a plugin's `Drop` can save on exit. The render thread isn't joined.

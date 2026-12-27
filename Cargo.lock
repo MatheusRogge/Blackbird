@@ -628,7 +628,6 @@ dependencies = [
  "egui",
  "engine",
  "engine_core",
- "env_logger",
  "gltf 1.4.1",
  "image",
  "log",
@@ -2487,7 +2486,6 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "engine",
- "env_logger",
  "image",
  "log",
  "pollster 1.0.1",

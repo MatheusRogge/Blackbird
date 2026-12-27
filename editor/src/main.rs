@@ -13,23 +13,17 @@ mod ui;
 
 use std::sync::{Arc, RwLock};
 
+use engine::logging::LogConfig;
 use engine::rendering::debug_flags::RenderDebugFlags;
 use engine::pbr::RenderGraphPBRBuilder;
 use engine::windowed::WindowedApplication;
-use log::LevelFilter;
 
 use plugin::EditorPlugin;
 use state::EditorState;
 use ui::EditorUiLayer;
 
 fn main() -> anyhow::Result<()> {
-    env_logger::builder()
-        .filter_level(LevelFilter::Info)
-        .format_source_path(true)
-        .format_level(true)
-        .format_timestamp_millis()
-        .parse_default_env()
-        .init();
+    engine::logging::init(LogConfig::default())?;
 
     let shared_state = EditorState::new();
     let close_guard = shared_state.lock().expect("editor state mutex poisoned").close_guard.clone();

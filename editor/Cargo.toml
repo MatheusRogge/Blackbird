@@ -10,10 +10,9 @@ workspace = true
 [dependencies]
 anyhow      = { workspace = true }
 log         = { workspace = true }
-env_logger  = { version = "0.11.10" }
 ultraviolet = { workspace = true }
 
-engine      = { path = "../engine/",    features = ["full", "debug"] }
+engine      = { path = "../engine/",    features = ["full", "debug", "logging"] }
 engine_core = { path = "../core/" }
 rendering   = { path = "../rendering/" }
 project     = { path = "../project/" }

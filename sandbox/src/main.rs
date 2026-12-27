@@ -3,6 +3,7 @@ use engine::{
     assets::AssetLoadHandle,
     gltf::{GLTFAsset, GltfScene},
     camera_controller::CameraController,
+    logging::LogConfig,
     pbr::RenderGraphPBRBuilder,
     player_controller::PlayerController,
     plugin::{EnginePluginError, Plugin},
@@ -12,7 +13,6 @@ use engine::{
     },
     windowed::WindowedApplication,
 };
-use log::LevelFilter;
 
 struct MyGame {
     scene: Option<GltfScene>,
@@ -106,13 +106,7 @@ impl Plugin for MyGame {
 }
 
 fn main() -> anyhow::Result<()> {
-    env_logger::builder()
-        .filter_level(LevelFilter::Info)
-        .format_source_path(true)
-        .format_level(true)
-        .format_timestamp_millis()
-        .parse_default_env()
-        .init();
+    engine::logging::init(LogConfig::default())?;
 
     let render_graph = RenderGraphPBRBuilder::new();
 

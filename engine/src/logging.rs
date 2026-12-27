@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fs::{self, File},
     io::{self, Write},
@@ -6,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use log::{Level, Log, Metadata, Record};
 use thiserror::Error;
 
 pub use log::LevelFilter;
@@ -86,6 +88,50 @@ impl Write for TeeWriter {
     }
 }
 
+/// Module through which wgpu logs what the Vulkan loader and the validation layers report.
+const VULKAN: &str = "wgpu_hal::vulkan::instance";
+
+thread_local! {
+    static LOADER_MESSAGE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Takes the Vulkan loader's own messages down to debug level: they are about other programs'
+/// overlays on the machine (missing files, old versions), not the engine. Validation errors, from
+/// the same module, still pass.
+struct QuietLoader(env_logger::Logger);
+
+impl QuietLoader {
+    fn hides(&self, record: &Record) -> bool {
+        if record.target() != VULKAN || self.0.enabled(&Metadata::builder().target(VULKAN).level(Level::Debug).build()) {
+            return false;
+        }
+        let text = record.args().to_string();
+        // A message's objects follow it as a record of their own.
+        if text.starts_with("\tobjects:") {
+            return LOADER_MESSAGE.get();
+        }
+        let loader = text.contains("[Loader Message (");
+        LOADER_MESSAGE.set(loader);
+        loader
+    }
+}
+
+impl Log for QuietLoader {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &Record) {
+        if self.0.matches(record) && !self.hides(record) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
 /// Installs the global logger: stderr, plus the optional file and in-memory history.
 /// `RUST_LOG` still overrides `config.level`.
 pub fn init(config: LogConfig) -> Result<LogHistory, LoggingError> {
@@ -103,13 +149,37 @@ pub fn init(config: LogConfig) -> Result<LogHistory, LoggingError> {
     };
 
     let history = LogHistory::new(config.history);
-    env_logger::builder()
+    let logger = env_logger::builder()
         .filter_level(config.level)
         .format_source_path(true)
         .format_level(true)
         .format_timestamp_millis()
         .parse_default_env()
         .target(env_logger::Target::Pipe(Box::new(TeeWriter { file, history: history.clone() })))
-        .try_init()?;
+        .build();
+    let level = logger.filter();
+    log::set_boxed_logger(Box::new(QuietLoader(logger)))?;
+    log::set_max_level(level);
     Ok(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_vulkan_loaders_messages_are_hidden_until_debug() {
+        let logger = |level| QuietLoader(env_logger::builder().filter_level(level).build());
+        let hides = |logger: &QuietLoader, target: &str, text: &str| {
+            logger.hides(&Record::builder().target(target).level(Level::Error).args(format_args!("{text}")).build())
+        };
+        let loader = "GENERAL [Loader Message (0x0)]\n\tloader_get_json: Failed to open JSON file";
+        let validation = "VALIDATION [VUID-vkCmdDraw-None-02721 (0x1)]\n\tout of bounds";
+        let objects = "\tobjects: (type: INSTANCE, hndl: 0x1, name: ?)";
+        let info = logger(LevelFilter::Info);
+        assert!(hides(&info, VULKAN, loader) && hides(&info, VULKAN, objects));
+        assert!(!hides(&info, VULKAN, validation) && !hides(&info, VULKAN, objects), "a validation error keeps its objects");
+        assert!(!hides(&info, "game", loader));
+        assert!(!hides(&logger(LevelFilter::Debug), VULKAN, loader));
+    }
 }
