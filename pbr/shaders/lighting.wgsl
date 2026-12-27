@@ -112,6 +112,9 @@ const VSM_POOL_SIDE: u32 = 32u;
 // The mip the last `light_shadow` call resolved to (-1 if it had no map), for the Shadow detail
 // debug view.
 var<private> vsm_resolved_mip: f32 = -1.0;
+// Moves `light_shadow`'s per-pixel noise. `fs_forward` moves it every frame `taa` can average:
+// glass has no blurred shadow mask to hide it, and a highlight shows it as dots.
+var<private> shadow_noise_offset: f32 = 0.0;
 
 // Pages of the mips before `mip`: Σ (64 >> m)² = 4096 · (1 − 4^−mip) / (3/4), exact in integers.
 fn vsm_mip_offset(mip: u32) -> u32 {
@@ -268,7 +271,7 @@ fn light_shadow(slot: u32, pos: vec3<f32>, N: vec3<f32>, pixel: vec2<f32>) -> ve
     let cap = vp * vec4f(p - (d / dist) * texel, 1.0);
     let max_dz_per_texel = abs(cap.z / cap.w - ndc.z);
 
-    let angle = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715)))) * 6.28318531;
+    let angle = fract(52.9829189 * fract(dot(pixel + shadow_noise_offset, vec2f(0.06711056, 0.00583715)))) * 6.28318531;
     let rot = mat2x2<f32>(cos(angle), sin(angle), -sin(angle), cos(angle));
     // Tangent of the field of view to texels of this face at `mip`.
     let to_texels = size / (2.0 * tan_half);
@@ -2173,6 +2176,7 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
 
     var color = emissive * coverage;
     if debug.disable_direct == 0u {
+        shadow_noise_offset = select(0.0, 5.588238 * (camera.depth_params.z % 64.0), any(camera.jitter.xy != vec2f(0.0)));
         color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, Ng, false, false, 0.0, LOBES_MODEL);
     }
     // Exposed, unlike `color`: screen-space hits are exposed.
