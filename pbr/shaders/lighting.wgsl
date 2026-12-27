@@ -1135,10 +1135,20 @@ var<private> relief_lift: vec3<f32> = vec3f(0.0);
 // Share of the sun the relief lets through.
 var<private> relief_sun: f32 = 1.0;
 
+// How open the relief is there (`fs_relief`'s params), 1 off relief. Set by `fs_main`.
+// shortcut: standard materials only; the others' params have no room for it.
+var<private> relief_open: f32 = 1.0;
+
 fn read_relief(pixel: vec2<i32>, view_dir: vec3<f32>) {
     let relief = textureLoad(t_normal, pixel, 0).a;
     relief_lift = view_dir * relief_offset(relief);
     relief_sun = relief_sunlight(relief);
+}
+
+// The share of a local light at cosine `n_dot_l` that gets into the relief's gaps: micro-shadowing
+// (Chan 2018), the occlusion taken as a cone open around the normal. The sun has `relief_sun`.
+fn relief_light(n_dot_l: f32) -> f32 {
+    return saturate(max(n_dot_l, 0.0) + 2.0 * relief_open * relief_open - 1.0);
 }
 
 fn gbuffer_pos_ws(pixel: vec2<i32>) -> vec4<f32> {
@@ -1227,7 +1237,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         }
 
         let falloff = range_attenuation(max(dist, light.source_radius), light.radius);
-        let radiance = light.color * (light.intensity * falloff);
+        let radiance = light.color * (light.intensity * falloff * relief_light(dot(N_vs, to_light) / dist));
         let lit = light_brdf(surf_vs, to_light, dist, light.source_radius, lobes) * radiance;
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
@@ -1261,7 +1271,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
             continue;
         }
         let falloff = range_attenuation(max(dist, light.source_radius), light.radius);
-        let radiance = light.color * (light.intensity * t * t * falloff);
+        let radiance = light.color * (light.intensity * t * t * falloff * relief_light(dot(N_vs, L)));
         let lit = light_brdf(surf_vs, to_light, dist, light.source_radius, lobes) * radiance;
         if max(lit.r, max(lit.g, lit.b)) * cp.exposure < FAINT_LIGHT_RADIANCE {
             continue;
@@ -1309,7 +1319,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         }
         let L = to_light * inverseSqrt(dist2);
         let area = 4.0 * half_r * half_u;
-        let radiance = light.color * (light.intensity * area_range_fade(dist2, light.range));
+        let radiance = light.color * (light.intensity * area_range_fade(dist2, light.range) * relief_light(dot(N_vs, L)));
         var lit = diffuse_term(surf_vs, L, lobes) * radiance * (area_facing(light, -L, normal) * area / (dist2 + area));
 
         let R = reflect(-surf_vs.V, N_vs);
@@ -1668,6 +1678,7 @@ fn fs_main(in: VertexOutput) -> LightingOutput {
             upsample_shadow_mask(frag_xy, pos_ws, N, depth_vs);
         }
         read_relief(frag_xy, view_dir);
+        relief_open = select(1.0, 1.0 - params.a, shading == SHADING_STANDARD);
         color += direct_lighting(surf_vs, surf_ws, pos_vs + relief_lift * view_rot, pos_ws + relief_lift, in.pos.xy, depth_vs, false, geometric_normal(frag_xy, pos_ws, view_dir), true, SHADOW_MASK, 0.0, LOBES_MODEL);
     }
 

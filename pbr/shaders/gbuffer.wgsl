@@ -358,13 +358,18 @@ const RELIEF_PRECISION: vec2<f32> = vec2f(0.15, 0.02);
 const RELIEF_MIN_COS: f32 = 0.1;
 // Pixels the relief must be deep to show at all, and to show fully.
 const RELIEF_FADE: vec2<f32> = vec2f(0.75, 2.5);
+// The surroundings a point's depth is judged against, in relief depths across, and how fast being
+// below their mean height closes it off.
+const RELIEF_CAVITY_SIZE: f32 = 4.0;
+const RELIEF_CAVITY: f32 = 4.0;
 // How much higher than a sun ray (share of the relief's depth) the surface must be to block it all.
 const RELIEF_PENUMBRA: f32 = 0.12;
 
 // Surfaces with a height map (`Mesh::displacement_texture`): parallax occlusion mapping whose
 // pixels are where the relief is. Their depth, position and motion are the relief's, so objects,
 // AO, contact shadows, reflections, fog and TAA meet it rather than the flat mesh, and it shadows
-// itself from the sun. What only knows the flat mesh (shadow maps, traced rays) is looked up from
+// itself from the sun, and from everything else by how deep it lies among its surroundings (the
+// material target's occlusion). What only knows the flat mesh (shadow maps, traced rays) is looked up from
 // there: `lighting` gets the way back in the normal target's alpha (`relief_*` in wgsl/gbuffer.wgsl).
 // The mesh is the relief's highest point, so depth only grows: early-Z still works.
 @fragment
@@ -397,6 +402,7 @@ fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> Rel
     var surface = in;
     var offset = 0.0;
     var shade = 0.0;
+    var open = 1.0;
     if scale > 0.0 {
         let cos_v = max(dot(N, V), RELIEF_MIN_COS);
         // The way down to the relief's lowest point.
@@ -432,6 +438,11 @@ fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> Rel
         surface.world = vec4f(in.world.xyz - V * offset, in.world.w);
         surface.previous_clip = in.previous_clip - camera.prev_view_proj * vec4f(V * offset, 0.0);
 
+        // A coarse mip is the mean height around the point.
+        let around = lod + log2(max(RELIEF_CAVITY_SIZE * scale / sqrt(length(world_x) * length(world_y)), 1.0));
+        let sunk = RELIEF_CAVITY * max(relief_height(slots[7], surface.uv, around) - (1.0 - below), 0.0);
+        open = 1.0 / (1.0 + sunk * sunk);
+
         let sun = vec3f(camera.weather.z, sqrt(max(1.0 - dot(camera.weather.zw, camera.weather.zw), 0.0)), camera.weather.w);
         let cos_l = dot(N, sun);
         if cos_l > 0.0 && below > 0.0 {
@@ -457,7 +468,10 @@ fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> Rel
     let g = write_gbuffer(surface, front_facing, albedo, normal_sample, metallic_roughness, emissive, diffuse_transmission);
     let clip = camera.view_proj * vec4f(surface.world.xyz, 1.0);
     let normal = vec4f(g.normal.xyz, encode_relief(offset, saturate(shade), noise));
-    return ReliefOutput(g.albedo, normal, g.material, g.emissive, g.params, g.velocity, min(clip.z / clip.w, in.clip_position.z));
+    let material = vec4f(g.material.rg, g.material.b * open, g.material.a);
+    // Apart from the occlusion, which `ao` multiplies: lamps shouldn't see the corners of the room.
+    let params = select(g.params, vec4f(0.0, 0.0, 0.0, 1.0 - open), decode_shading(g.material.a) == SHADING_STANDARD);
+    return ReliefOutput(g.albedo, normal, material, g.emissive, params, g.velocity, min(clip.z / clip.w, in.clip_position.z));
 }
 
 fn relief_height(slot: u32, uv: vec2<f32>, lod: f32) -> f32 {
