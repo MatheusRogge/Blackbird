@@ -345,10 +345,15 @@ struct ReliefOutput {
     @builtin(frag_depth) depth: f32,
 }
 
-// Most and fewest steps of a view ray through the relief, grazing and head-on, and of a sun ray out.
+// Most steps of a view ray through the relief, grazing and head-on, and of a sun ray out. Rays take
+// one per pixel the relief shifts them by, if that's fewer, but at least RELIEF_MIN_STEPS.
 const RELIEF_STEPS: vec2<f32> = vec2f(48.0, 12.0);
-const RELIEF_SHADOW_STEPS: u32 = 12u;
+const RELIEF_SHADOW_STEPS: f32 = 12.0;
+const RELIEF_MIN_STEPS: f32 = 4.0;
 const RELIEF_REFINEMENTS: u32 = 5u;
+// Pixels of shift, and share of the relief's depth, the hit is refined to: head-on it shifts by
+// nothing, but a rough depth shadows itself.
+const RELIEF_PRECISION: vec2<f32> = vec2f(0.15, 0.02);
 // Rays closer to the surface than this (cosine) are taken as this steep, or they'd smear along it.
 const RELIEF_MIN_COS: f32 = 0.1;
 // Pixels the relief must be deep to show at all, and to show fully.
@@ -397,20 +402,26 @@ fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> Rel
         // The way down to the relief's lowest point.
         let path = scale / cos_v;
         let uv_path = uv_per_m * (-V * path);
-        let steps = ceil(mix(RELIEF_STEPS.x, RELIEF_STEPS.y, cos_v));
+        let shift = scale * sqrt(1.0 - cos_v * cos_v) / pixel;
+        let steps = ceil(clamp(shift, RELIEF_MIN_STEPS, mix(RELIEF_STEPS.x, RELIEF_STEPS.y, cos_v)));
+        // One mip for the whole march, between the footprint's axes: anisotropic filtering read up
+        // to 16 times per step.
+        let size = vec2f(textureDimensions(textures[slots[7]]));
+        let lod = 0.5 * log2(max(length(uv_x * size) * length(uv_y * size), 1e-12)) + camera.depth_params.w;
         var above = 0.0;
         var below = 1.0;
         for (var i = 0.0; i < steps; i += 1.0) {
             let s = (i + noise) / steps;
-            if relief_height(slots[7], in.uv + uv_path * s, uv_x * bias, uv_y * bias) >= 1.0 - s {
+            if relief_height(slots[7], in.uv + uv_path * s, lod) >= 1.0 - s {
                 below = s;
                 break;
             }
             above = s;
         }
-        for (var i = 0u; i < RELIEF_REFINEMENTS; i++) {
+        let close_enough = min(RELIEF_PRECISION.x / max(shift, 1e-6), RELIEF_PRECISION.y);
+        for (var i = 0u; i < RELIEF_REFINEMENTS && below - above > close_enough; i++) {
             let s = (above + below) * 0.5;
-            if relief_height(slots[7], in.uv + uv_path * s, uv_x * bias, uv_y * bias) >= 1.0 - s {
+            if relief_height(slots[7], in.uv + uv_path * s, lod) >= 1.0 - s {
                 below = s;
             } else {
                 above = s;
@@ -424,10 +435,12 @@ fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> Rel
         let sun = vec3f(camera.weather.z, sqrt(max(1.0 - dot(camera.weather.zw, camera.weather.zw), 0.0)), camera.weather.w);
         let cos_l = dot(N, sun);
         if cos_l > 0.0 && below > 0.0 {
-            let uv_out = uv_per_m * (sun * (below * scale / max(cos_l, RELIEF_MIN_COS)));
-            for (var i = 0u; i < RELIEF_SHADOW_STEPS; i++) {
-                let s = (f32(i) + noise) / f32(RELIEF_SHADOW_STEPS);
-                let height = relief_height(slots[7], surface.uv + uv_out * s, uv_x * bias, uv_y * bias);
+            let way = below * scale / max(cos_l, RELIEF_MIN_COS);
+            let uv_out = uv_per_m * (sun * way);
+            let shadow_steps = ceil(clamp(way / pixel, RELIEF_MIN_STEPS, RELIEF_SHADOW_STEPS));
+            for (var i = 0.0; i < shadow_steps && shade < 1.0; i += 1.0) {
+                let s = (i + noise) / shadow_steps;
+                let height = relief_height(slots[7], surface.uv + uv_out * s, lod);
                 shade = max(shade, (height - (1.0 - below * (1.0 - s))) / RELIEF_PENUMBRA);
             }
         }
@@ -447,8 +460,8 @@ fn fs_relief(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> Rel
     return ReliefOutput(g.albedo, normal, g.material, g.emissive, g.params, g.velocity, min(clip.z / clip.w, in.clip_position.z));
 }
 
-fn relief_height(slot: u32, uv: vec2<f32>, uv_x: vec2<f32>, uv_y: vec2<f32>) -> f32 {
-    return textureSampleGrad(textures[slot], tex_sampler, uv, uv_x, uv_y).r;
+fn relief_height(slot: u32, uv: vec2<f32>, lod: f32) -> f32 {
+    return textureSampleLevel(textures[slot], tex_sampler, uv, lod).r;
 }
 
 // Terrain tiles (`Mesh::terrain`), a pipeline of their own so `fs_main` doesn't carry the blend.

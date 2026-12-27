@@ -49,6 +49,8 @@ pub struct QualityPreset {
     pub motion_blur: bool,
     /// Screen-space subsurface scattering for skin and wax.
     pub subsurface: bool,
+    /// Parallax relief on surfaces with a height map; drawn flat without.
+    pub relief: bool,
     /// Shadowed lights that get the mask's PCSS and contact shadows (0–4).
     pub shadow_mask_lights: u32,
     /// Local shadow pages rendered per frame beyond the pinned coarse ones (0–64).
@@ -123,6 +125,7 @@ impl QualityPreset {
             bloom: true,
             motion_blur: true,
             subsurface: true,
+            relief: detail,
             shadow_mask_lights,
             shadow_page_budget,
             ddgi_update_interval,

@@ -123,6 +123,8 @@ pub struct RenderDebugFlags {
     pub motion_blur: bool,
     /// Subsurface materials' diffuse light scatters under the surface (`sss`).
     pub subsurface: bool,
+    /// Surfaces with a height map get parallax relief (`gbuffer`'s `fs_relief`).
+    pub relief: bool,
     /// Camera motion smears too, not just moving objects.
     pub camera_motion_blur: bool,
     /// The weather's fog, if it has any.
@@ -218,6 +220,7 @@ impl Default for RenderDebugFlags {
             bloom_intensity: 0.04,
             motion_blur: true,
             subsurface: true,
+            relief: true,
             camera_motion_blur: false,
             fog: true,
             shutter_angle: 180.0,
@@ -321,6 +324,7 @@ impl RenderDebugFlags {
         self.bloom = p.bloom;
         self.motion_blur = p.motion_blur;
         self.subsurface = p.subsurface;
+        self.relief = p.relief;
         self.shadow_mask_lights = p.shadow_mask_lights as usize;
         self.shadow_page_budget = p.shadow_page_budget as usize;
         self.ddgi_update_interval = p.ddgi_update_interval;
@@ -370,6 +374,7 @@ mod tests {
             bloom: f.bloom,
             motion_blur: f.motion_blur,
             subsurface: f.subsurface,
+            relief: f.relief,
             shadow_mask_lights: f.shadow_mask_lights as u32,
             shadow_page_budget: f.shadow_page_budget as u32,
             ddgi_update_interval: f.ddgi_update_interval,

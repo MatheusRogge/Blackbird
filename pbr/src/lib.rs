@@ -124,6 +124,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &shadow_outputs,
             surface_config,
             ShaderAsset::from_raw(include_str!("../shaders/gbuffer.wgsl")),
+            Arc::clone(&debug_flags),
         );
         graph.add_pass(device, gbuffer_pass);
         graph.add_pass(

@@ -1,6 +1,9 @@
+use std::sync::{Arc, RwLock};
+
 use engine_core::world::World;
 
 use crate::{
+    debug_flags::RenderDebugFlags,
     graph::{NodeId, RenderGraph},
     mesh::{Mesh, Vertex},
     arena::{GeometryArena, GrowableBuffer, InstanceList},
@@ -31,6 +34,7 @@ pub struct GBufferOutputs {
 
 pub struct GBufferPass {
     node_id: Option<NodeId>,
+    debug_flags: Arc<RwLock<RenderDebugFlags>>,
 
     shader: ShaderAsset,
     pipeline: Option<wgpu::RenderPipeline>,
@@ -68,6 +72,7 @@ impl GBufferPass {
         shadow: &ShadowOutputs,
         _surface_config: &wgpu::SurfaceConfiguration,
         shader: ShaderAsset,
+        debug_flags: Arc<RwLock<RenderDebugFlags>>,
     ) -> (Self, GBufferOutputs) {
         let albedo_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -117,6 +122,7 @@ impl GBufferPass {
         (
             Self {
                 node_id: None,
+                debug_flags,
                 shader,
                 pipeline: None,
                 double_sided_pipeline: None,
@@ -503,13 +509,14 @@ impl Pass for GBufferPass {
         let cull = engine_core::profiling::scope("cull_sort");
         let (w, h) = ctx.surface_size;
         let view_proj = crate::camera::active(world).map(|c| c.view_proj_matrix(w as f32 / h as f32));
+        let relief = self.debug_flags.read().expect("debug_flags poisoned").relief;
         let mut visible: Vec<_> = meshes
             .iter()
             .filter_map(|handle| {
                 let draw = ctx.geometry.get(handle.id)?;
                 let in_view = view_proj.is_none_or(|vp| !draw.bounds.outside_clip(vp * crate::origin::mat4(handle.entity.transform)));
                 let bounds = draw.bounds.transformed(ctx.origin.matrix(handle.entity.transform));
-                in_view.then_some(((handle.entity.terrain.is_some(), handle.entity.displacement_texture.is_some(), handle.entity.double_sided), bounds, draw, handle.entity))
+                in_view.then_some(((handle.entity.terrain.is_some(), relief && handle.entity.displacement_texture.is_some(), handle.entity.double_sided), bounds, draw, handle.entity))
             })
             .collect();
         visible.sort_by_cached_key(|(key, _, draw, _)| (*key, draw.geometry, draw.indices.start));
