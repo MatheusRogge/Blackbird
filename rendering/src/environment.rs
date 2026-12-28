@@ -587,7 +587,7 @@ const FLASH_SLOT: f32 = 1.0;
 /// Mean seconds between flashes at full storminess.
 const FLASH_INTERVAL: f32 = 8.0;
 /// Seconds a stroke's light takes to fall to 1/e.
-const STROKE_DECAY: f32 = 0.04;
+const STROKE_DECAY: f32 = 0.025;
 const FLASH_RADIUS: f32 = 2500.0;
 /// Nits a flash's first stroke adds to the clouds at its centre.
 const FLASH_RADIANCE: f32 = 600.0;

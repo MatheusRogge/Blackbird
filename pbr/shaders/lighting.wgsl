@@ -470,7 +470,7 @@ const OPEN_SKY_SAMPLES: u32 = 8u;
 // under cloud isn't left black (a scene that fits the grid has nothing out there).
 fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
     var irradiance = vec3f(0.0);
-    let flashing = camera.origin.w > 0.0;
+    let flashing = camera.origin.w > 0.0 && !probe_shading;
     var opening = 0.0;
     var remaining = 1.0;
     for (var c = 0u; c < probe_params.cascade_count; c++) {
@@ -935,7 +935,11 @@ fn parallax_probe(cube: texture_cube<f32>, c: vec3<f32>, pos_ws: vec3<f32>, R: v
     }
     let v = pos_ws + R * t - c;
     dir = select(R, normalize(v), dot(v, v) > 1e-6);
-    return textureSampleLevel(cube, s_reflection, dir, lod).rgb;
+    let radiance = textureSampleLevel(cube, s_reflection, dir, lod).rgb;
+    if camera.origin.w > 0.0 && textureSampleLevel(cube, s_reflection, dir, 0.0).a > 0.5 * PROBE_SKY_DISTANCE {
+        return radiance + FLASH_COLOR * textureSampleLevel(t_sky, probe_sampler, panorama_uv(R), 0.0).a;
+    }
+    return radiance;
 }
 
 // Fades an area light out over the last quarter of its range.
@@ -1490,13 +1494,15 @@ fn cloud_transmittance(pos_ws: vec3<f32>) -> f32 {
     return mix(1.0, textureSampleLevel(t_cloud_shadow, probe_sampler, c.xy, 0.0).r, c.z);
 }
 
-// The sky's radiance along `ray_dir` (world, unit), clouds included, without the sun's disc.
+// The sky's radiance along `ray_dir` (world, unit), clouds included, without the sun's disc. The
+// reflection probe takes a dozen frames to replace a capture, so it is kept free of lightning
+// (`parallax_probe` adds it back).
 fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
     if cp.num_sky_lights == 0u {
         return vec3f(0.0);
     }
     let sky = textureSampleLevel(t_sky, probe_sampler, panorama_uv(ray_dir), 0.0);
-    return sky.rgb + FLASH_COLOR * sky.a;
+    return sky.rgb + select(FLASH_COLOR * sky.a, vec3f(0.0), probe_shading);
 }
 
 // The sun's disc: the first sky light's illuminance at the camera spread over its solid angle.
@@ -2417,6 +2423,7 @@ fn vs_probe_sky(@builtin(vertex_index) vi: u32) -> ProbeSkyVertex {
 
 @fragment
 fn fs_probe_sky(in: ProbeSkyVertex) -> @location(0) vec4<f32> {
+    probe_shading = true;
     let dir = normalize(probe_capture.forward.xyz + in.ndc.x * probe_capture.right.xyz + in.ndc.y * probe_capture.up.xyz);
     return vec4f(min(sky_color(dir), vec3f(PROBE_MAX_RADIANCE)), PROBE_SKY_DISTANCE);
 }

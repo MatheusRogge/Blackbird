@@ -37,6 +37,8 @@ const LOCK_MOTION: f32 = 0.25;
 // Pixels a frame of any motion over which it fades out: moving fast, what comes into view would show
 // the detail that was in front of it.
 const LOCK_SPEED: vec2<f32> = vec2f(0.5, 1.5);
+// This frame's share while lightning flashes: longer averages kept its light on wet roofs after it.
+const FLASH_WEIGHT: f32 = 0.3;
 // History is clipped to the neighbourhood's mean ± this many standard deviations.
 const CLIP_SIGMAS: f32 = 1.0;
 // The same where the surface is still on screen: glints and thin edges smaller than a pixel come and
@@ -113,10 +115,10 @@ fn upscaled_history_uv(uv: vec2<f32>, px: vec2<i32>) -> vec2<f32> {
 }
 
 // This frame's share (x) and the standard deviations to clip to (y) for history `moved` pixels away.
-// While lightning changes the light, the history is let go as when moving.
+// While lightning changes the light, the history is let go sooner still.
 fn blend_for(moved: vec2<f32>) -> vec2<f32> {
     if camera.origin.w > 0.0 {
-        return vec2f(CURRENT_WEIGHT, CLIP_SIGMAS);
+        return vec2f(FLASH_WEIGHT, CLIP_SIGMAS);
     }
     return mix(vec2f(STILL_WEIGHT, STILL_CLIP_SIGMAS), vec2f(CURRENT_WEIGHT, CLIP_SIGMAS), saturate(length(moved)));
 }

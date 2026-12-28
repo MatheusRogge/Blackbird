@@ -24,6 +24,8 @@
 
 // Share of the current frame in the result: about 10 frames of history.
 const CURRENT_WEIGHT: f32 = 0.1;
+// The same while lightning flashes, which outruns that.
+const FLASH_WEIGHT: f32 = 0.5;
 // Width of the clip box in standard deviations of the 3×3 neighbourhood.
 const CLIP_SIGMA: f32 = 1.25;
 
@@ -112,8 +114,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Weighted by 1 / (1 + luminance) (Karis): the traced reflections draw a new ray every frame,
     // and one that catches a bright light now and then shimmered; the neighbour clamp above can't
     // catch it, since the trace upsample spreads it over its neighbours too.
-    let w_current = CURRENT_WEIGHT / (1.0 + luminance(current_clamped.rgb));
-    let w_history = (1.0 - CURRENT_WEIGHT) / (1.0 + luminance(history.rgb));
+    let share = select(CURRENT_WEIGHT, FLASH_WEIGHT, camera.origin.w > 0.0);
+    let w_current = share / (1.0 + luminance(current_clamped.rgb));
+    let w_history = (1.0 - share) / (1.0 + luminance(history.rgb));
     return (current_clamped * w_current + history * w_history) / (w_current + w_history);
 }
 
