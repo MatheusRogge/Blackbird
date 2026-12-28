@@ -102,8 +102,10 @@ fn depth_gradient(px: vec2<i32>, d: f32) -> vec2<f32> {
     return vec2f(select(r, l, abs(l) < abs(r)), select(b, u, abs(u) < abs(b)));
 }
 
-// How far (m) a sky pixel's ray is taken to go through the fog.
+// How far (m) a sky pixel's ray is taken to go through the fog, above the horizon and below it, where
+// it must carry on the fog over whatever ends before the horizon (a sea's edge drew a hard line).
 const FOG_SKY_DISTANCE: f32 = 1000.0;
+const FOG_GROUND_DISTANCE: f32 = 32000.0;
 // lighting.wgsl's PARTICLE_PHASE_G, which lights the froxel fog nearer than FOG_VOLUME_DISTANCE.
 const FOG_PHASE_G: f32 = 0.4;
 
@@ -143,14 +145,10 @@ fn far_fog_light(ambient: vec3<f32>, eye: vec3<f32>, dir: vec3<f32>, dist: f32, 
     }
     let near = height_fog_depth(fog, eye.y, dir, FOG_VOLUME_DISTANCE);
     let scattered = 1.0 - exp(near - height_fog_depth(fog, eye.y, dir, dist));
-    // `height_fog_depth` inverted: the distance at which the optical depth reaches a given value.
-    let start = fog.x * exp(min(-fog.y * (eye.y - fog.z), 80.0));
-    let a = fog.y * dir.y;
     var lit = 0.0;
     for (var i = 0u; i < steps; i++) {
         let depth = near - log(1.0 - scattered * (f32(i) + noise) / f32(steps));
-        let t = select(-log(max(1.0 - depth * a / start, 1e-30)) / a, depth / start, abs(a) < 1e-7);
-        let pos = eye + dir * clamp(t, FOG_VOLUME_DISTANCE, dist);
+        let pos = eye + dir * clamp(height_fog_distance(fog, eye.y, dir, depth), FOG_VOLUME_DISTANCE, dist);
         var vis = far_sun(pos) * exp(-height_fog_depth(fog, pos.y, L, 1e4));
         let c = cloud_shadow_coord(cloud_shadow, pos);
         if c.z > 0.0 {
@@ -162,6 +160,18 @@ fn far_fog_light(ambient: vec3<f32>, eye: vec3<f32>, dir: vec3<f32>, dist: f32, 
     let denom = 1.0 + g * g - 2.0 * g * dot(L, dir);
     let phase = (1.0 - g * g) / (denom * sqrt(denom) * 4.0 * PI);
     return ambient + cloud_shadow.light.rgb * (phase * lit / f32(steps));
+}
+
+// `light`, the far fog's radiance, seen through the air before the distance that halves what the fog
+// scatters: a sea of fog fades toward the horizon like the land around it.
+fn fog_through_air(light: vec3<f32>, uv: vec2<f32>, eye_y: f32, dir: vec3<f32>, dist: f32) -> vec3<f32> {
+    if dist <= FOG_VOLUME_DISTANCE { return light; }
+    let near = height_fog_depth(camera.fog, eye_y, dir, FOG_VOLUME_DISTANCE);
+    let scattered = 1.0 - exp(near - height_fog_depth(camera.fog, eye_y, dir, dist));
+    let middle = height_fog_distance(camera.fog, eye_y, dir, near - log(1.0 - 0.5 * scattered));
+    let coord = aerial_coord(uv, clamp(middle, FOG_VOLUME_DISTANCE, dist));
+    let air = textureSampleLevel(t_aerial, s_linear, coord.xyz, 0.0);
+    return light * mix(1.0, air.a, coord.w) + air.rgb * coord.w;
 }
 
 @fragment
@@ -187,11 +197,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if camera.fog.x <= 0.0 {
         return color;
     }
-    let dist = select(length(to_point), FOG_SKY_DISTANCE, depth <= 0.0);
     let dir = normalize(to_point);
+    let sky_dist = mix(FOG_GROUND_DISTANCE, FOG_SKY_DISTANCE, smoothstep(-0.01, 0.0, dir.y));
+    let dist = select(length(to_point), sky_dist, depth <= 0.0);
     let noise = fract(interleaved_gradient_noise(in.pos.xy) + camera.depth_params.z * 0.618034);
     let light = far_fog_light(camera.fog_color.rgb + in.skylight, camera.inv_view[3].xyz, dir, dist, noise);
-    let fog = height_fog(t_fog, s_linear, camera.fog, light, camera.inv_view[3].y, in.pos.xy / dims, dir, dist);
+    let seen = fog_through_air(light, in.pos.xy / dims, camera.inv_view[3].y, dir, dist);
+    let fog = height_fog(t_fog, s_linear, camera.fog, seen, camera.inv_view[3].y, in.pos.xy / dims, dir, dist);
     return vec4f(color.rgb * fog.a + (fog.rgb + textureLoad(t_far_beams, px, 0).rgb) * cp.exposure, color.a);
 }
 

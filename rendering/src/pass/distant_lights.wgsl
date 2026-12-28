@@ -1,4 +1,5 @@
 #import camera
+#import sky
 
 // Far lights as small additive discs, depth-tested against the scene.
 
@@ -32,6 +33,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, sprite: Sprite) -> VertexOutput {
     out.pos = clip + vec4f(corner * radius_ndc.xy * clip.w, 0.0, 0.0);
     out.corner = corner;
     out.radiance = sprite.radiance;
+    if camera.fog.x > 0.0 {
+        let eye = camera.inv_view[3].xyz;
+        let to_light = sprite.position - eye;
+        let dist = length(to_light);
+        out.radiance *= exp(-height_fog_depth(camera.fog, eye.y, to_light / dist, dist));
+    }
     return out;
 }
 

@@ -10,7 +10,7 @@
 //!   --stats              print per-pass CPU/GPU timings after every frame
 //!   --stats-json PATH    write median / mean / max of every timing over the last frames as JSON
 //!   --stats-frames N     frames --stats-json summarizes (default 60)
-//!   --eye x,y,z          camera position (default: the scene's main camera)
+//!   --eye x,y,z          camera position (default: the scene's main camera); animations then leave the camera alone
 //!   --target x,y,z       point the camera looks at
 //!   --exposure E         linear exposure override (the compensation with --auto-exposure)
 //!   --auto-exposure      adapt the exposure to the frame (`Camera::auto_exposure`); a camera
@@ -441,6 +441,18 @@ fn move_camera(world: &mut World, step: DVec3, turn: f32) {
     camera.target = camera.eye + forward;
 }
 
+/// Advances the scenes' animations by a frame, the camera's own left out if `keep_camera`.
+fn animate(scenes: &mut [GltfScene], world: &mut World, keep_camera: bool) {
+    let key = engine::rendering::camera::active_key(world).filter(|_| keep_camera);
+    let placed = key.and_then(|key| world.get_entity::<Camera>(key)).map(|c| (c.eye, c.target));
+    for scene in scenes {
+        scene.animate(world, CAPTURE_FRAME_TIME);
+    }
+    if let (Some(placed), Some(camera)) = (placed, key.and_then(|key| world.get_entity_mut::<Camera>(key))) {
+        (camera.eye, camera.target) = placed;
+    }
+}
+
 fn main() -> Result<()> {
     engine::logging::init(LogConfig { level: LevelFilter::Warn, ..LogConfig::default() })?;
     let mut options = parse_args()?;
@@ -465,9 +477,7 @@ fn main() -> Result<()> {
     for _ in 0..(options.start / CAPTURE_FRAME_TIME).round() as u32 {
         world.tick_all(CAPTURE_FRAME_TIME);
         if options.animate {
-            for scene in &mut scenes {
-                scene.animate(&mut world, CAPTURE_FRAME_TIME);
-            }
+            animate(&mut scenes, &mut world, options.eye.is_some());
         }
     }
     if options.hlods {
@@ -494,9 +504,7 @@ fn main() -> Result<()> {
         }
         if options.animate {
             let _s = profiling::scope("animate");
-            for scene in &mut scenes {
-                scene.animate(&mut world, CAPTURE_FRAME_TIME);
-            }
+            animate(&mut scenes, &mut world, options.eye.is_some());
         }
         if options.hlods {
             stream(&mut scenes[0], &mut world, height);

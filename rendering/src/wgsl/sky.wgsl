@@ -49,15 +49,15 @@ struct CloudShadow {
 
 // The cloud shadow map's coordinate above `pos` (world, origin-relative), where the sun's path to
 // it crosses the cloud base, and how much of the map's transmittance applies there (z): fading out
-// toward the map's edges and up through the layer, 0 without a map.
+// up through the layer, 0 without a map. Past the map its edge carries on: clear there, the fog on
+// an overcast horizon glowed.
 // shortcut: a point inside the layer takes the whole layer's shadow, scaled by its depth in it;
 // march from the point itself if mountain tops in cloud look wrong.
 fn cloud_shadow_coord(s: CloudShadow, pos: vec3<f32>) -> vec3<f32> {
     if s.center.z <= 0.0 { return vec3f(0.0); }
     let q = pos.xz + s.sun.xz * ((s.sun.w - pos.y) / s.sun.y);
-    let uv = (q - s.center.xy) / (2.0 * s.center.z) + 0.5;
-    let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-    return vec3f(uv, saturate(edge * 10.0) * saturate((s.center.w - pos.y) / (s.center.w - s.sun.w)));
+    let uv = saturate((q - s.center.xy) / (2.0 * s.center.z) + 0.5);
+    return vec3f(uv, saturate((s.center.w - pos.y) / (s.center.w - s.sun.w)));
 }
 
 // The fog volume spans this far (m), its slices spaced like the aerial perspective's.
@@ -80,6 +80,13 @@ fn height_fog_depth(fog: vec4<f32>, eye_y: f32, dir: vec3<f32>, dist: f32) -> f3
     let k = max(fog.y * dir.y * dist, -80.0);
     let shape = select((1.0 - exp(-k)) / k, 1.0, abs(k) < 1e-4);
     return min(start * dist * shape, 1e30);
+}
+
+// `height_fog_depth` inverted: the distance at which the optical depth reaches `depth`.
+fn height_fog_distance(fog: vec4<f32>, eye_y: f32, dir: vec3<f32>, depth: f32) -> f32 {
+    let start = fog.x * exp(min(-fog.y * (eye_y - fog.z), 80.0));
+    let a = fog.y * dir.y;
+    return select(-log(max(1.0 - depth * a / start, 1e-30)) / a, depth / start, abs(a) < 1e-7);
 }
 
 // The height fog between the camera and what lies `dist` m along `dir`, seen at screen `uv`: rgb
