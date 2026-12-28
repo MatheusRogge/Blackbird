@@ -86,3 +86,12 @@ fn range_attenuation(dist: f32, range: f32) -> f32 {
     let window = clamp(1.0 - r * r * r * r, 0.0, 1.0);
     return window * window / max(dist * dist, 1e-4);
 }
+
+// The sky light's shadow cascades (rendering::pass::shadow), from view space.
+struct ShadowParams {
+    view_to_shadow: array<mat4x4<f32>, 4>,
+    cascade_splits: vec4<f32>,
+    bias: f32,
+    inv_shadow_map_size: f32,
+    _pad: vec2<f32>,
+}

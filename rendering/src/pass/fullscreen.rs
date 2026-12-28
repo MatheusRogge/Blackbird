@@ -11,6 +11,7 @@ use crate::{
 pub enum FullscreenInput {
     Color(ResourceId),
     Depth(ResourceId),
+    DepthArray(ResourceId),
     /// A 3D texture.
     Volume(ResourceId),
 }
@@ -18,7 +19,7 @@ pub enum FullscreenInput {
 impl FullscreenInput {
     fn id(self) -> ResourceId {
         match self {
-            Self::Color(id) | Self::Depth(id) | Self::Volume(id) => id,
+            Self::Color(id) | Self::Depth(id) | Self::DepthArray(id) | Self::Volume(id) => id,
         }
     }
 }
@@ -72,6 +73,7 @@ impl FullscreenPass {
         let textures = self.inputs.iter().map(|input| match input {
             FullscreenInput::Color(_) => (wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
             FullscreenInput::Depth(_) => (wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
+            FullscreenInput::DepthArray(_) => (wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2Array),
             FullscreenInput::Volume(_) => (wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D3),
         });
         let entries: Vec<wgpu::BindGroupLayoutEntry> = textures

@@ -964,14 +964,6 @@ fn area_facing(light: GpuAreaLight, dir: vec3<f32>, normal: vec3<f32>) -> f32 {
 @group(1) @binding(7) var<uniform>         light_counts:  LightCounts;
 
 // Shadow
-struct ShadowParams {
-    view_to_shadow: array<mat4x4<f32>, 4>,
-    cascade_splits: vec4<f32>,
-    bias: f32,
-    inv_shadow_map_size: f32,
-    _pad: vec2<f32>,
-}
-
 @group(2) @binding(0) var<uniform> sp:       ShadowParams;
 @group(2) @binding(1) var          t_shadow: texture_depth_2d_array;
 @group(2) @binding(2) var          s_shadow: sampler_comparison;

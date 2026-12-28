@@ -290,8 +290,15 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Color(light_buffers.cloud_shadow_id),
                 FullscreenInput::Color(far_beams_id),
                 FullscreenInput::Color(light_buffers.sky_panorama_id),
+                FullscreenInput::DepthArray(shadow_outputs.shadow_map_id),
             ],
-            vec![lighting_outputs.debug_flags_id, camera_buffer_id, cluster_outputs.cluster_params_id, light_buffers.cloud_shadow_params_id],
+            vec![
+                lighting_outputs.debug_flags_id,
+                camera_buffer_id,
+                cluster_outputs.cluster_params_id,
+                light_buffers.cloud_shadow_params_id,
+                shadow_outputs.shadow_params_id,
+            ],
             wgpu::TextureFormat::Rgba16Float,
             ShaderAsset::from_raw(include_str!("../shaders/composite.wgsl")),
         );
