@@ -56,8 +56,13 @@ fn fitting(sizes: &[(u32, u32)]) -> Vec<bool> {
 /// drawn surface: at 2 cm up close they began under the traced one, and wet cobbles turned dark.
 const TRACE_ERRORS: [(f32, f32); 4] = [(0.0, 0.004), (128.0, 0.1), (384.0, 0.3), (1024.0, 1.0)];
 
-fn trace_error(distance: f32) -> f32 {
-    TRACE_ERRORS.iter().take_while(|(from, _)| *from <= distance).last().map_or(TRACE_ERRORS[0].1, |t| t.1)
+/// The error allowed at `distance`, at `percent` (`RenderDebugFlags::trace_simplification`) of
+/// `TRACE_ERRORS`. Never past the nearest level's up close, which has no room to grow; the others
+/// reach their rays' offset past 200 %.
+fn trace_error(distance: f32, percent: u32) -> f32 {
+    let scale = percent.min(200) as f32 / 100.0;
+    let level = TRACE_ERRORS.iter().rposition(|(from, _)| *from <= distance).unwrap_or(0);
+    TRACE_ERRORS[level].1 * if level == 0 { scale.min(1.0) } else { scale }
 }
 
 /// The gap (m) between two cells' squares, taken along the axis they lie farther apart on.
@@ -69,8 +74,8 @@ fn cell_gap(a: Cell, b: Cell) -> f32 {
 /// Whether a cell built with `error` should be rebuilt at `gap` from the camera's: as soon as it is
 /// due finer, but only a whole cell after it is due coarser, so a camera pacing over a cell's edge
 /// doesn't rebuild the far ones each time.
-fn outdated(error: f32, gap: f32) -> bool {
-    trace_error(gap) < error || trace_error(gap - CELL_SIZE as f32) > error
+fn outdated(error: f32, gap: f32, percent: u32) -> bool {
+    trace_error(gap, percent) < error || trace_error(gap - CELL_SIZE as f32, percent) > error
 }
 
 /// The horizontal distance squared from `point` to `bounds`.
@@ -212,10 +217,12 @@ struct Instance {
 }
 
 /// Snapshots of a cell's still meshes (with their packed emissive) for the `bvh_build` thread,
-/// numbered to match the build that answers it, simplified for a camera in the cell `eye`.
+/// numbered to match the build that answers it, simplified for a camera in the cell `eye`
+/// (`trace_error`'s `percent`).
 struct StaticRequest {
     cell: Cell,
     eye: Cell,
+    percent: u32,
     serial: u64,
     meshes: Vec<(EntityKey, Mesh, u32)>,
 }
@@ -247,8 +254,9 @@ pub struct BvhUploadPass {
     frame: u64,
     /// Static BLASes by cell; a cell without still meshes has none.
     static_blases: HashMap<Cell, StaticBlas>,
-    /// The camera's cell the last requests were made from, and the error each cell was asked for with.
-    eye: Option<Cell>,
+    /// The camera's cell and the `trace_simplification` last requested for, and the error each cell
+    /// was asked for with.
+    eye: Option<(Cell, u32)>,
     errors: HashMap<Cell, f32>,
     /// Cells whose still meshes changed since the last requests to the builder.
     dirty: HashSet<Cell>,
@@ -320,8 +328,8 @@ impl BvhUploadPass {
                 frame: 0,
                 static_blases: HashMap::new(),
                 eye: None,
-            errors: HashMap::new(),
-            dirty: HashSet::new(),
+                errors: HashMap::new(),
+                dirty: HashSet::new(),
                 awaiting: HashMap::new(),
                 next_serial: 0,
                 built_once: false,
@@ -442,9 +450,11 @@ impl Pass for BvhUploadPass {
         }
 
         let eye = cell_of(crate::camera::active(world).map_or(DVec3::zero(), |c| c.eye));
-        if self.eye != Some(eye) {
-            self.eye = Some(eye);
-            self.dirty.extend(self.errors.iter().filter(|&(&cell, &error)| outdated(error, cell_gap(cell, eye))).map(|(&cell, _)| cell));
+        let percent = self.debug_flags.read().expect("debug_flags poisoned").trace_simplification;
+        if self.eye != Some((eye, percent)) {
+            let retuned = self.eye.is_some_and(|(_, last)| last != percent);
+            self.eye = Some((eye, percent));
+            self.dirty.extend(self.errors.iter().filter(|&(&cell, &error)| retuned || outdated(error, cell_gap(cell, eye), percent)).map(|(&cell, _)| cell));
         }
         if !self.dirty.is_empty() {
             let mut snapshots: HashMap<Cell, Vec<(EntityKey, Mesh, u32)>> = self.dirty.drain().map(|c| (c, Vec::new())).collect();
@@ -458,10 +468,10 @@ impl Pass for BvhUploadPass {
                 if meshes.is_empty() {
                     self.errors.remove(&cell);
                 } else {
-                    self.errors.insert(cell, trace_error(cell_gap(cell, eye)));
+                    self.errors.insert(cell, trace_error(cell_gap(cell, eye), percent));
                 }
                 self.next_serial += 1;
-                if self.requests.send(StaticRequest { cell, eye, serial: self.next_serial, meshes }).is_err() {
+                if self.requests.send(StaticRequest { cell, eye, percent, serial: self.next_serial, meshes }).is_err() {
                     log::error!("bvh_upload: the bvh_build thread is gone");
                     break;
                 }
@@ -827,7 +837,7 @@ fn spawn_builder() -> (Sender<StaticRequest>, Receiver<StaticBuild>) {
     (request_tx, build_rx)
 }
 
-fn build_static(StaticRequest { cell, eye, serial, meshes }: StaticRequest, means: &mut TextureMeans) -> StaticBuild {
+fn build_static(StaticRequest { cell, eye, percent, serial, meshes }: StaticRequest, means: &mut TextureMeans) -> StaticBuild {
     let start = Instant::now();
     let origin = cell_origin(cell);
     // The camera's cell, relative to this one.
@@ -840,7 +850,7 @@ fn build_static(StaticRequest { cell, eye, serial, meshes }: StaticRequest, mean
     let mut members = Vec::with_capacity(meshes.len());
     for (key, mesh, emissive) in meshes {
         let first = triangles.len();
-        let indices = traced_indices(&mesh, emissive, origin, &near);
+        let indices = traced_indices(&mesh, emissive, origin, &near, percent);
         triangles.extend(mesh_triangles(&mesh, &indices, means, emissive, Space::World(origin)).0);
         owner.resize(triangles.len(), members.len());
         members.push((key, StaticMember { transform: mesh.transform, geometry: geometry_of(&mesh), emissive, triangles: Vec::with_capacity(triangles.len() - first) }));
@@ -876,8 +886,8 @@ enum Space<'a> {
 /// shrink what is merged from many small pieces: they keep every open edge, normal and UV, which
 /// rays don't see. Corners are welded where position and colour agree, and pieces smaller than the
 /// error go. Lights keep their shape, cut-outs their UVs, and terrain tiles their matching borders.
-fn traced_indices<'a>(mesh: &'a Mesh, emissive: u32, origin: DVec3, near: &Aabb) -> Cow<'a, [u32]> {
-    if mesh.alpha_cutoff().is_some() || emissive != 0 || mesh.material.vertex_emission || mesh.vertices.is_empty() {
+fn traced_indices<'a>(mesh: &'a Mesh, emissive: u32, origin: DVec3, near: &Aabb, percent: u32) -> Cow<'a, [u32]> {
+    if percent == 0 || mesh.alpha_cutoff().is_some() || emissive != 0 || mesh.material.vertex_emission || mesh.vertices.is_empty() {
         return mesh.indices[..].into();
     }
     let bounds = Aabb::from_points(
@@ -886,7 +896,7 @@ fn traced_indices<'a>(mesh: &'a Mesh, emissive: u32, origin: DVec3, near: &Aabb)
     let gap = |min: f32, max: f32, near_min: f32, near_max: f32| (near_min - max).max(min - near_max).max(0.0);
     let distance = gap(bounds.min.x, bounds.max.x, near.min.x, near.max.x).max(gap(bounds.min.z, bounds.max.z, near.min.z, near.max.z));
     let scale = mesh.transform.cols[..3].iter().map(|c| c.xyz().mag()).fold(0.0, f64::max) as f32;
-    let error = trace_error(distance) / scale.max(1e-9);
+    let error = trace_error(distance, percent) / scale.max(1e-9);
 
     let vertices: &[Vertex] = &mesh.vertices;
     let adapter = VertexDataAdapter::new(bytemuck::cast_slice(vertices), size_of::<Vertex>(), std::mem::offset_of!(Vertex, position))
@@ -1016,8 +1026,9 @@ mod tests {
     fn cells_are_refined_at_once_and_coarsened_a_cell_later() {
         let gap = |cells| cell_gap((0, 0), (cells, -1));
         assert_eq!((gap(0), gap(1), gap(2)), (0.0, 0.0, 128.0));
-        let near = trace_error(gap(1));
-        let far = trace_error(gap(2));
+        let near = trace_error(gap(1), 100);
+        let far = trace_error(gap(2), 100);
+        let outdated = |error, gap| outdated(error, gap, 100);
         assert!(near < far);
         assert!(outdated(far, gap(1)), "approaching refines");
         assert!(!outdated(near, gap(2)) && outdated(near, gap(3)), "leaving waits a cell");
@@ -1040,14 +1051,26 @@ mod tests {
         let vertices: Vec<Vertex> = (0..1024).flat_map(quad).collect();
         let indices: Vec<u32> = (0..1024).flat_map(|i| [0, 1, 2, 0, 2, 3].map(|c| 4 * i + c)).collect();
         let mesh = Mesh::new(vertices, indices, None, None);
-        let count = |emissive, x: f32| {
+        let count_at = |percent, emissive, x: f32| {
             let near = Aabb { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 128.0, 0.0, 128.0) };
-            traced_indices(&mesh, emissive, DVec3::zero(), &near).len()
+            traced_indices(&mesh, emissive, DVec3::zero(), &near, percent).len()
         };
+        let count = |emissive, x| count_at(100, emissive, x);
         assert!(count(0, 0.0) < mesh.indices.len() / 2);
         assert!(count(0, 200.0) < count(0, 0.0));
         assert_eq!(count(0, 5000.0), 0, "smaller than the error");
         assert_eq!(count(1, 5000.0), mesh.indices.len());
+        assert_eq!(count_at(0, 0, 5000.0), mesh.indices.len(), "off");
+        assert!(count_at(25, 0, 0.0) > count(0, 0.0));
+    }
+
+    #[test]
+    fn traced_meshes_stay_within_their_rays_offset() {
+        for percent in [25, 100, 200, 1000] {
+            for (distance, _) in TRACE_ERRORS {
+                assert!(trace_error(distance, percent) < 0.005 + 0.002 * distance);
+            }
+        }
     }
 
     #[test]

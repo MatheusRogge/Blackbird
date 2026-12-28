@@ -103,7 +103,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState, world: &World, debug_flags: 
                 }
             });
             ui.add_enabled_ui(state.project.is_some(), |ui| {
-                ui.menu_button("Project", |ui| draw_project_menu(ui, state));
+                ui.menu_button("Project", |ui| draw_project_menu(ui, state, debug_flags));
             });
             ui.add_enabled_ui(state.project.is_some(), |ui| {
                 ui.menu_button("Build", |ui| super::build::draw_menu(ui, state));
@@ -152,7 +152,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState, world: &World, debug_flags: 
     });
 }
 
-fn draw_project_menu(ui: &mut Ui, state: &mut EditorState) {
+fn draw_project_menu(ui: &mut Ui, state: &mut EditorState, debug_flags: &RwLock<RenderDebugFlags>) {
     let scenes = state.project_scenes.clone();
     let Some(project) = state.project.as_mut() else { return };
     ui.menu_button("Default Scene", |ui| {
@@ -162,6 +162,10 @@ fn draw_project_menu(ui: &mut Ui, state: &mut EditorState) {
             ui.radio_value(&mut project.default_scene, Some(scene), label);
         }
     });
+    if ui.button("Render Settings…").clicked() {
+        debug_flags.write().expect("debug_flags poisoned").show_render_settings = true;
+        ui.close();
+    }
 }
 
 fn draw_view_menu(ui: &mut Ui, state: &mut EditorState, debug_flags: &RwLock<RenderDebugFlags>) {

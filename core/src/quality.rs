@@ -85,6 +85,9 @@ pub struct QualityPreset {
     /// Steps through the height fog past its froxel volume, for the sun and for each spot light's beam
     /// (0: lit by its colour alone).
     pub far_fog_steps: u32,
+    /// How far still meshes are simplified for ray tracing, in percent of the built-in amount (0–200);
+    /// 0 traces them in full.
+    pub trace_simplification: u32,
 }
 
 impl QualityPreset {
@@ -141,6 +144,7 @@ impl QualityPreset {
             cloud_checker,
             cloud_shadow_interval,
             far_fog_steps,
+            trace_simplification: 100,
         }
     }
 }

@@ -168,6 +168,8 @@ pub struct RenderDebugFlags {
     pub show_probes:     bool,
     pub show_grid:       bool,
     pub show_texture_aliasing: bool,
+    /// Whether `DebugLayer`'s Render settings window is open, for hosts to open it from their own UI.
+    pub show_render_settings: bool,
 
     pub ddgi_hysteresis:    f32,
     pub ddgi_normal_bias:   f32,
@@ -195,6 +197,8 @@ pub struct RenderDebugFlags {
     pub cloud_shadow_interval: u32,
     /// Sunlit steps `composite` takes through the height fog past its froxel volume (0: unlit).
     pub far_fog_steps: u32,
+    /// Percent of `bvh_upload`'s built-in simplification of still meshes (0–200; 0: traced in full).
+    pub trace_simplification: u32,
 }
 
 impl Default for RenderDebugFlags {
@@ -245,6 +249,7 @@ impl Default for RenderDebugFlags {
             show_probes:     false,
             show_grid:       false,
             show_texture_aliasing: false,
+            show_render_settings: false,
 
             ddgi_hysteresis:    0.97,
             ddgi_normal_bias:   0.2,
@@ -260,6 +265,7 @@ impl Default for RenderDebugFlags {
             cloud_checker: 2,
             cloud_shadow_interval: 4,
             far_fog_steps: 12,
+            trace_simplification: 100,
         }
     }
 }
@@ -338,6 +344,7 @@ impl RenderDebugFlags {
         self.cloud_checker = p.cloud_checker;
         self.cloud_shadow_interval = p.cloud_shadow_interval;
         self.far_fog_steps = p.far_fog_steps;
+        self.trace_simplification = p.trace_simplification;
     }
 
     pub fn to_gpu(&self) -> DebugFlagsGpu {
@@ -388,6 +395,7 @@ mod tests {
             cloud_checker: f.cloud_checker,
             cloud_shadow_interval: f.cloud_shadow_interval,
             far_fog_steps: f.far_fog_steps,
+            trace_simplification: f.trace_simplification,
             // Not a render flag: the player reads it from the preset.
             ..*f.presets.get(f.quality)
         }

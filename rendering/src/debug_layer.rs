@@ -1,5 +1,6 @@
 //! Rendering dev tools: an overlay (F1) with two tabs, per-pass CPU and GPU times and memory
-//! stats, and a "Render settings" window it opens, with the render settings by category (quality,
+//! stats, and a "Render settings" window it opens (or its host, with
+//! `RenderDebugFlags::show_render_settings`), with the render settings by category (quality,
 //! lighting, shadows, reflections, global illumination, post-processing, debug). `gi_controls` is
 //! shared with hosts that put the GI settings in their own UI. The overlay sits in the top-right of
 //! the host's scene viewport (`ui::SCENE_VIEWPORT_ID`), read a frame late since this layer runs
@@ -76,6 +77,8 @@ impl Category {
                 gi_controls(ui, flags);
                 ui.add(egui::Slider::new(&mut flags.skin_refit_triangles, 0..=100_000).step_by(1000.0).text("Skinned BVH triangles / frame"))
                     .on_hover_text("Triangles of animated characters re-posed per frame for GI and traced reflections. 0 keeps their first pose.");
+                ui.add(egui::Slider::new(&mut flags.trace_simplification, 0..=200).step_by(25.0).suffix(" %").text("Ray tracing simplification"))
+                    .on_hover_text("How much still meshes are simplified for GI and traced reflections, more with distance. Higher fits larger scenes; 0 traces them in full.");
             }
             Self::PostProcessing => post_processing_settings(ui, flags),
             Self::Color => color_settings(ui, flags),
@@ -89,13 +92,12 @@ pub struct DebugLayer {
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
     visible: bool,
     tab: Tab,
-    settings_open: bool,
     category: Category,
 }
 
 impl DebugLayer {
     pub fn new(stats: Arc<RwLock<FrameStats>>, debug_flags: Arc<RwLock<RenderDebugFlags>>) -> Self {
-        Self { stats, debug_flags, visible: false, tab: Tab::Timings, settings_open: false, category: Category::Quality }
+        Self { stats, debug_flags, visible: false, tab: Tab::Timings, category: Category::Quality }
     }
 }
 
@@ -123,27 +125,27 @@ impl UiLayer for DebugLayer {
                             ui.horizontal(|ui| {
                                 ui.selectable_value(&mut self.tab, Tab::Timings, "Timings");
                                 ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
+                                ui.separator();
+                                let mut flags = self.debug_flags.write().expect("debug_flags RwLock poisoned");
+                                ui.toggle_value(&mut flags.show_render_settings, "Render settings…");
                             });
                             ui.separator();
                             ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                            match self.tab {
+                            // The minimum too: the area offers no more than its last size, so it couldn't grow.
+                            let height = (viewport.bottom() - 20.0 - ui.cursor().top()).max(64.0);
+                            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| match self.tab {
                                 Tab::Timings => frame_timings(ui, &stats),
                                 Tab::Memory => {
                                     memory(ui, &stats);
                                     let mut flags = self.debug_flags.write().expect("debug_flags RwLock poisoned");
                                     ui.checkbox(&mut flags.show_texture_aliasing, "Texture aliasing timeline");
                                 }
-                            }
-                            ui.add_space(4.0);
-                            ui.style_mut().override_text_style = None;
-                            if ui.selectable_label(self.settings_open, "Render settings…").clicked() {
-                                self.settings_open.toggle();
-                            }
+                            });
                         });
                 });
         }
 
-        if self.settings_open {
+        if self.debug_flags.read().expect("debug_flags RwLock poisoned").show_render_settings {
             let viewport = ctx
                 .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(ui::SCENE_VIEWPORT_ID)))
                 .unwrap_or_else(|| ctx.content_rect());
@@ -166,7 +168,9 @@ impl UiLayer for DebugLayer {
                         self.category.show(ui, &mut flags);
                     });
                 });
-            self.settings_open = open;
+            if !open {
+                self.debug_flags.write().expect("debug_flags RwLock poisoned").show_render_settings = false;
+            }
         }
 
         let mut open = self.debug_flags.read().expect("debug_flags RwLock poisoned").show_texture_aliasing;
@@ -563,4 +567,33 @@ fn aliasing_timeline(ui: &mut egui::Ui, report: &AliasingReport) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiler::PassStats;
+
+    #[test]
+    fn overlay_grows_with_its_passes_but_stays_on_screen() {
+        let stats = Arc::new(RwLock::new(FrameStats::default()));
+        let mut layer = DebugLayer::new(Arc::clone(&stats), Arc::default());
+        layer.visible = true;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut height = |passes| {
+            stats.write().unwrap().passes = vec![PassStats { name: "pass", last_ms: 1.0, avg_ms: 1.0, gpu_ms: Some(1.0), draws: None, scopes: Vec::new() }; passes];
+            for _ in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(input, |ui| layer.ui(ui.ctx(), &World::default())).textures_delta.clear();
+            }
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::unique("frame_timings"))).unwrap();
+            assert!(screen.contains_rect(rect), "{rect:?}");
+            rect.height()
+        };
+        let few = height(3);
+        assert!(height(10) > few + 50.0);
+        assert!(height(200) > 650.0);
+        assert!((height(3) - few).abs() < 1.0);
+    }
 }
