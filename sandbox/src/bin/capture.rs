@@ -39,6 +39,7 @@
 //!   --shadowed-lights N  local lights that cast shadows, up to 32 (default 32)
 //!   --shadow-distance M  metres the sun's sharp cascades reach (default 400)
 //!   --water-detail N     how fine the sea is (0-3, default 3)
+//!   --half-water-reflections
 //!   --trace-simplification P  percent still meshes are simplified by for ray tracing (0-200, default 100; 0: in full)
 //!   --point x,y,z,I[,r]  add a white point light of I candela (range 10), source radius r (default 0)
 //!   --reloads N          unload and reload the scene N times first, like an editor hot reload
@@ -256,6 +257,7 @@ fn parse_args() -> Result<Options> {
             "--shadow-distance" => flags.shadow_distance = value()?.parse()?,
             "--trace-simplification" => flags.trace_simplification = value()?.parse()?,
             "--water-detail" => flags.water_detail = value()?.parse()?,
+            "--half-water-reflections" => flags.half_water_reflections = true,
             "--view" => {
                 flags.view = match value()?.as_str() {
                     "lit" => GBufferView::Lit,

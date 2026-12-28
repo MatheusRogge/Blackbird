@@ -210,6 +210,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             camera_buffer_id,
             &reflection_outputs,
             lighting.clone(),
+            Arc::clone(&debug_flags),
         );
         graph.add_pass(device, water_pass);
         // What is in view, the sea included, for the passes that don't need the opaque scene alone.

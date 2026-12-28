@@ -3429,6 +3429,8 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 @group(0) @binding(49) var t_ocean_displacement_before: texture_2d_array<f32>;
 @group(0) @binding(50) var t_ocean_slope: texture_2d_array<f32>;
 @group(0) @binding(51) var s_ocean: sampler;
+// `fs_water_reflections`' output, one texel while that pass is off.
+@group(0) @binding(52) var t_water_reflections: texture_2d<f32>;
 
 // What deep water sends back of the light that enters it: little, and hardly any red.
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
@@ -3546,30 +3548,102 @@ struct WaterOutput {
     @location(1) velocity: vec2<f32>,
 }
 
+struct WaterSurface {
+    N: vec3<f32>,
+    alpha: f32,
+    below: bool,
+}
+
+fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, view_dir: vec3<f32>) -> WaterSurface {
+    // The slopes, and the spread of those a pixel averages over, which roughens it instead.
+    let dx = dpdx(still);
+    let dy = dpdy(still);
+    var waves = vec4f(0.0);
+    for (var c = 0u; c < ocean.cascades; c++) {
+        let scale = 1.0 / ocean.lengths[c];
+        let s = textureSampleGrad(t_ocean_slope, s_ocean, still * scale + ocean.origin_uv[c].xy, c, dx * scale, dy * scale);
+        waves += vec4f(s.xy, max(s.zw - s.xy * s.xy, vec2f(0.0)));
+    }
+    let shelter = ocean_shelter(ocean, still);
+    let slope = waves.xy * shelter;
+    let spread = (waves.z + waves.w + ocean.unresolved) * shelter * shelter;
+    let below = view_dir.y < 0.0 && camera.inv_view[3].y < pos_ws.y;
+    var N = normalize(vec3f(-slope.x, 1.0, -slope.y));
+    N = select(N, -N, below);
+    // A slope that faces away is hidden behind the one in front of it, which looks along the view.
+    N = normalize(N + view_dir * max(0.02 - dot(N, view_dir), 0.0));
+    return WaterSurface(N, clamp(sqrt(spread), WATER_MIN_ALPHA, 1.0), below);
+}
+
+fn water_mirror(N: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+    let R = reflect(-view_dir, N);
+    return normalize(vec3f(R.x, max(R.y, 0.0), R.z));
+}
+
+// What the water mirrors along `R` besides the sky: exposed, premultiplied by its share in a.
+fn water_hit(pos_ws: vec3<f32>, R: vec3<f32>, frag: vec2<f32>, depth_vs: f32, roughness: f32, reflectance: f32) -> vec4<f32> {
+    let worth = smoothstep(WATER_REFLECT_FROM.x, WATER_REFLECT_FROM.y, reflectance);
+    if worth <= 0.0 { return vec4f(0.0); }
+    // Either costs about 3 ms at 1080p, so one of them: the traced ray finds what is off
+    // screen too, and takes the screen's colour for what is on it.
+    if debug.disable_traced_reflections == 0u && bvh_info.enabled != 0u && depth_vs < WATER_TRACE_DISTANCE {
+        let traced = trace_mirror(pos_ws, R, vec3f(0.0, 1.0, 0.0), depth_vs, roughness);
+        return vec4f(traced.rgb, 1.0) * select(0.0, worth, traced.a > 0.0);
+    }
+    if debug.disable_ssr == 0u && roughness < SSR_MAX_ROUGHNESS {
+        let hit = glass_ssr(pos_ws, R, frag, roughness, WATER_SSR_STEPS);
+        return vec4f(hit.rgb, 1.0) * (hit.a * worth);
+    }
+    return vec4f(0.0);
+}
+
+// `water_hit` at half resolution, ahead of `fs_water`; a = -1 where the scene hides the water.
+@fragment
+fn fs_water_reflections(in: WaterVertex) -> @location(0) vec4<f32> {
+    let to_eye = camera.inv_view[3].xyz - in.world_pos;
+    let view_dir = normalize(to_eye);
+    let surface = water_surface(in.world_pos, in.still, view_dir);
+    let size = vec2<i32>(textureDimensions(t_depth));
+    let corner = vec2<i32>(in.pos.xy) * 2;
+    var farthest = 1.0;
+    for (var i = 0; i < 4; i++) {
+        farthest = min(farthest, textureLoad(t_depth, min(corner + vec2<i32>(i & 1, i >> 1u), size - 1), 0));
+    }
+    // Not `discard`, which would trace the crests hidden behind others too.
+    if farthest > in.pos.z { return vec4f(0.0, 0.0, 0.0, -1.0); }
+    if surface.below || debug.disable_reflections != 0u { return vec4f(0.0); }
+    let roughness = sqrt(surface.alpha);
+    let reflectance = env_brdf_approx(vec3f(WATER_F0), roughness, max(dot(surface.N, view_dir), 1e-4)).g;
+    return water_hit(in.world_pos, water_mirror(surface.N, view_dir), in.pos.xy, dot(to_eye, camera.inv_view[2].xyz), roughness, reflectance);
+}
+
+// `fs_water_reflections` at a full-resolution pixel: bilinear over the texels that saw the water.
+fn upsample_water_hit(pixel: vec2<f32>) -> vec4<f32> {
+    let p = pixel * 0.5 - 0.5;
+    let base = vec2<i32>(floor(p));
+    let f = fract(p);
+    let last = vec2<i32>(textureDimensions(t_water_reflections)) - 1;
+    var sum = vec4f(0.0);
+    var total = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let s = textureLoad(t_water_reflections, clamp(base + o, vec2<i32>(0), last), 0);
+        let w = mix(1.0 - f.x, f.x, f32(o.x)) * mix(1.0 - f.y, f.y, f32(o.y)) * f32(s.a >= 0.0);
+        sum += s * w;
+        total += w;
+    }
+    return sum / max(total, 1e-4);
+}
+
 @fragment
 fn fs_water(in: WaterVertex) -> WaterOutput {
     let cam_pos = camera.inv_view[3].xyz;
     let pos_ws = in.world_pos;
     let view_dir = normalize(cam_pos - pos_ws);
-
-    // The slopes, and the spread of those a pixel averages over, which roughens it instead.
-    let dx = dpdx(in.still);
-    let dy = dpdy(in.still);
-    var waves = vec4f(0.0);
-    for (var c = 0u; c < ocean.cascades; c++) {
-        let scale = 1.0 / ocean.lengths[c];
-        let s = textureSampleGrad(t_ocean_slope, s_ocean, in.still * scale + ocean.origin_uv[c].xy, c, dx * scale, dy * scale);
-        waves += vec4f(s.xy, max(s.zw - s.xy * s.xy, vec2f(0.0)));
-    }
-    let shelter = ocean_shelter(ocean, in.still);
-    let slope = waves.xy * shelter;
-    let spread = (waves.z + waves.w + ocean.unresolved) * shelter * shelter;
-    let below = view_dir.y < 0.0 && cam_pos.y < pos_ws.y;
-    var N = normalize(vec3f(-slope.x, 1.0, -slope.y));
-    N = select(N, -N, below);
-    // A slope that faces away is hidden behind the one in front of it, which looks along the view.
-    N = normalize(N + view_dir * max(0.02 - dot(N, view_dir), 0.0));
-    let alpha = clamp(sqrt(spread), WATER_MIN_ALPHA, 1.0);
+    let wave = water_surface(pos_ws, in.still, view_dir);
+    let N = wave.N;
+    let alpha = wave.alpha;
+    let below = wave.below;
     let roughness = sqrt(alpha);
 
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
@@ -3631,21 +3705,14 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         if below {
             reflected = deep * cp.exposure;
         } else if debug.disable_reflections == 0u {
-            var R = reflect(-view_dir, N);
-            R = normalize(vec3f(R.x, max(R.y, 0.0), R.z));
-            reflected = sky_color(R) * cp.exposure;
-            // Either costs about 3 ms at 1080p, so one of them: the traced ray finds what is off
-            // screen too, and takes the screen's colour for what is on it.
-            let worth = smoothstep(WATER_REFLECT_FROM.x, WATER_REFLECT_FROM.y, reflectance.g);
-            if worth > 0.0 {
-                if debug.disable_traced_reflections == 0u && bvh_info.enabled != 0u && -pos_vs.z < WATER_TRACE_DISTANCE {
-                    let traced = trace_mirror(pos_ws, R, vec3f(0.0, 1.0, 0.0), -pos_vs.z, roughness);
-                    if traced.a > 0.0 { reflected = mix(reflected, traced.rgb, worth); }
-                } else if debug.disable_ssr == 0u && roughness < SSR_MAX_ROUGHNESS {
-                    let hit = glass_ssr(pos_ws, R, in.pos.xy, roughness, WATER_SSR_STEPS);
-                    reflected = mix(reflected, hit.rgb, hit.a * worth);
-                }
+            let R = water_mirror(N, view_dir);
+            var hit: vec4<f32>;
+            if textureDimensions(t_water_reflections).x > 1u {
+                hit = upsample_water_hit(in.pos.xy);
+            } else {
+                hit = water_hit(pos_ws, R, in.pos.xy, -pos_vs.z, roughness, reflectance.g);
             }
+            reflected = sky_color(R) * cp.exposure * (1.0 - hit.a) + hit.rgb;
         }
     }
 

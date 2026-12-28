@@ -313,6 +313,8 @@ fn quality_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
         .on_hover_text("Renders at this share of the output resolution; TAA rebuilds the rest (TAAU).");
     ui.add(egui::Slider::new(&mut flags.water_detail, 0..=3).text("Water detail"))
         .on_hover_text("How fine the sea's waves are, and how finely its surface follows them.");
+    ui.checkbox(&mut flags.half_water_reflections, "Half-resolution water reflections")
+        .on_hover_text("Traces what the sea mirrors of the scene at half resolution: cheaper and slightly softer.");
 }
 
 fn lighting_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {

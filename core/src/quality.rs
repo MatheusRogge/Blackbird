@@ -90,6 +90,8 @@ pub struct QualityPreset {
     pub trace_simplification: u32,
     /// The sea's waves (0–3): how fine they are and how finely its surface follows them.
     pub water_detail: u32,
+    /// What the sea mirrors of the scene traced at half resolution; the sky in it stays sharp.
+    pub half_water_reflections: bool,
 }
 
 impl QualityPreset {
@@ -148,6 +150,7 @@ impl QualityPreset {
             far_fog_steps,
             trace_simplification: 100,
             water_detail: tier as u32,
+            half_water_reflections: matches!(tier, QualityTier::Low | QualityTier::Medium),
         }
     }
 }
