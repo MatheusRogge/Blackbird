@@ -9,6 +9,9 @@ const OCEAN_TILE_RANGE: f32 = 4.0;
 // point where a finer tile can meet it, (range / 2 + √2) sides, and done before a coarser one does.
 const OCEAN_MORPH_START: f32 = 0.86;
 const OCEAN_MORPH_LENGTH: f32 = 0.13;
+// Metres of the Earth's radius, as rendering::ocean::EARTH_RADIUS: the sea sinks away with it, or
+// from a height it would reach past the sky's own horizon.
+const OCEAN_EARTH_RADIUS: f32 = 6.36e6;
 
 // Mirrors rendering::pass::ocean_sim::OceanParams.
 struct OceanParams {

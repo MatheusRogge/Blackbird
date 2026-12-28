@@ -19,6 +19,8 @@ pub(crate) const TILE_QUADS: u32 = 32;
 const TILE_RANGE: f32 = 4.0;
 /// Metres to which the surface is drawn, at least: past the horizon from anywhere near the sea.
 const VIEW_DISTANCE: f32 = 128_000.0;
+/// Metres: `OCEAN_EARTH_RADIUS` in the WGSL, which lowers the sea by the distance² over twice this.
+const EARTH_RADIUS: f64 = 6.36e6;
 /// Most tiles drawn; the rest of a frame's (there are at most a few hundred) would be left out.
 pub(crate) const MAX_TILES: usize = 2048;
 
@@ -176,7 +178,9 @@ struct View<'a> {
 impl View<'_> {
     fn add(&self, corner: [f64; 2], side: f64, out: &mut Vec<[f32; 4]>) {
         let min = self.origin.point(DVec3::new(corner[0], f64::from(self.sea_level), corner[1]));
-        let bounds = Aabb { min: min - Vec3::broadcast(self.reach), max: min + Vec3::new(side as f32, 0.0, side as f32) + Vec3::broadcast(self.reach) };
+        let farthest = self.distance(corner, side) + side * std::f64::consts::SQRT_2;
+        let sunk = Vec3::new(0.0, (farthest * farthest / (2.0 * EARTH_RADIUS)) as f32, 0.0);
+        let bounds = Aabb { min: min - Vec3::broadcast(self.reach) - sunk, max: min + Vec3::new(side as f32, 0.0, side as f32) + Vec3::broadcast(self.reach) };
         if self.frustum.excludes(&bounds) {
             return;
         }

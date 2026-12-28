@@ -198,6 +198,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (water_pass, water_outputs) = WaterPass::new(
             &mut graph,
             &ocean_outputs,
+            &bvh_outputs,
             &gbuffer_outputs,
             &ao_outputs,
             &lighting_outputs,

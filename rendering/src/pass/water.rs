@@ -10,6 +10,7 @@ use crate::{
     graph::{NodeId, RenderGraph},
     ocean::TILE_QUADS,
     pass::ao::AoOutputs,
+    pass::bvh_upload::BvhOutputs,
     pass::cluster_assignment::ClusterOutputs,
     pass::gbuffer::{GBufferOutputs, VELOCITY_FORMAT},
     pass::light_upload::LightBuffers,
@@ -46,6 +47,8 @@ struct Scene {
     view: wgpu::TextureView,
 }
 
+type BindGroupKey = (u64, [[usize; 2]; 4]);
+
 pub struct WaterPass {
     node_id: Option<NodeId>,
     shader: ShaderAsset,
@@ -53,8 +56,9 @@ pub struct WaterPass {
     frame: Arc<Mutex<Option<OceanFrame>>>,
     pipeline: Option<Pipeline>,
     scene: Option<Scene>,
-    /// Per `OceanFrame::generation`, as the displacement textures swap every frame.
-    scene_bgs: Vec<(u64, wgpu::BindGroup)>,
+    /// Per `OceanFrame::generation`, as the displacement textures swap every frame, and the BVH
+    /// buffers' addresses, as those grow.
+    scene_bgs: Vec<(BindGroupKey, wgpu::BindGroup)>,
 
     lit_id: ResourceId,
     normal_id: ResourceId,
@@ -67,6 +71,8 @@ pub struct WaterPass {
     sss_uniform_id: ResourceId,
     params_id: ResourceId,
     tiles_id: ResourceId,
+    /// Nodes, triangles, info, instances.
+    bvh_ids: [ResourceId; 4],
     depth_id: ResourceId,
     velocity_id: ResourceId,
 }
@@ -78,6 +84,7 @@ impl WaterPass {
     pub fn new(
         graph: &mut RenderGraph,
         ocean: &OceanOutputs,
+        bvh: &BvhOutputs,
         gbuffer: &GBufferOutputs,
         ao: &AoOutputs,
         lighting: &LightingOutputs,
@@ -116,6 +123,7 @@ impl WaterPass {
             sss_uniform_id,
             params_id: ocean.params_id,
             tiles_id: ocean.tiles_id,
+            bvh_ids: [bvh.nodes_id, bvh.tris_id, bvh.info_id, bvh.instances_id],
             depth_id,
             velocity_id,
         };
@@ -142,6 +150,10 @@ impl WaterPass {
                 entry(18, fragment, color),
                 entry(20, fragment, color),
                 entry(21, fragment, color),
+                entry(22, fragment, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+                entry(23, fragment, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+                entry(24, fragment, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(26, fragment, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
                 entry(46, wgpu::ShaderStages::VERTEX_FRAGMENT, buffer(wgpu::BufferBindingType::Uniform)),
                 entry(47, wgpu::ShaderStages::VERTEX, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
                 entry(48, wgpu::ShaderStages::VERTEX, waves),
@@ -232,6 +244,7 @@ impl PassDesc for WaterPass {
             self.params_id,
             self.tiles_id,
         ];
+        reads.extend(self.bvh_ids);
         reads.extend(self.bindings.reads());
         reads
     }
@@ -287,6 +300,7 @@ impl Pass for WaterPass {
         else {
             return;
         };
+        let [Some(bvh_nodes), Some(bvh_tris), Some(bvh_info), Some(bvh_instances)] = self.bvh_ids.map(|id| ctx.buffers.get(&id)) else { return };
 
         if self.pipeline.is_none() {
             self.pipeline = Some(self.create_pipeline(device, queue));
@@ -310,7 +324,9 @@ impl Pass for WaterPass {
         let Some(scene) = &self.scene else { return };
         encoder.copy_texture_to_texture(lit_texture.as_image_copy(), scene.texture.as_image_copy(), extent);
 
-        if !self.scene_bgs.iter().any(|(generation, _)| *generation == frame.generation) {
+        let bvh = [bvh_nodes, bvh_tris, bvh_info, bvh_instances].map(|b| [std::ptr::from_ref(b.buffer) as usize, b.offset as usize]);
+        let key = (frame.generation, bvh);
+        if !self.scene_bgs.iter().any(|(k, _)| *k == key) {
             // The two a running sea alternates between, and the one before each: older ones are gone.
             if self.scene_bgs.len() >= 4 {
                 self.scene_bgs.clear();
@@ -325,6 +341,10 @@ impl Pass for WaterPass {
                 (18, view(glass)),
                 (20, view(&scene.view)),
                 (21, view(specular_weight)),
+                (22, bvh_nodes.binding()),
+                (23, bvh_tris.binding()),
+                (24, bvh_info.binding()),
+                (26, bvh_instances.binding()),
                 (46, params.binding()),
                 (47, tiles.binding()),
                 (48, view(&frame.views[0])),
@@ -335,9 +355,9 @@ impl Pass for WaterPass {
             .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource });
             let bind_group =
                 device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("water_scene_bg"), layout: &pipeline.scene_layout, entries: &entries });
-            self.scene_bgs.push((frame.generation, bind_group));
+            self.scene_bgs.push((key, bind_group));
         }
-        let Some((_, scene_bg)) = self.scene_bgs.iter().find(|(generation, _)| *generation == frame.generation) else { return };
+        let Some((_, scene_bg)) = self.scene_bgs.iter().find(|(k, _)| *k == key) else { return };
         let Some(lighting_bgs) = self.bindings.bind_groups(device, ctx) else { return };
 
         let keep = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store };

@@ -2060,7 +2060,7 @@ fn linear_depth(d: f32) -> f32 {
 
 // Marches the reflection ray `R` from `pos_ws` against the G-buffer depth. Returns the opaque
 // scene where it lands (exposed) and the confidence in a.
-fn glass_ssr(pos_ws: vec3<f32>, R: vec3<f32>, frag: vec2<f32>, roughness: f32) -> vec4<f32> {
+fn glass_ssr(pos_ws: vec3<f32>, R: vec3<f32>, frag: vec2<f32>, roughness: f32, max_steps: u32) -> vec4<f32> {
     let dims = vec2f(textureDimensions(t_depth));
     let cam_pos = camera.inv_view[3].xyz;
     let to_view = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
@@ -2081,7 +2081,7 @@ fn glass_ssr(pos_ws: vec3<f32>, R: vec3<f32>, frag: vec2<f32>, roughness: f32) -
     let k1 = 1.0 / h1.w;
     let p0 = clip_to_pixel(h0, dims);
     let delta = clip_to_pixel(h1, dims) - p0;
-    let steps = u32(clamp(length(delta) / GLASS_SSR_STEP_PIXELS, 1.0, f32(GLASS_SSR_MAX_STEPS)));
+    let steps = u32(clamp(length(delta) / GLASS_SSR_STEP_PIXELS, 1.0, f32(max_steps)));
     let jitter = fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
 
     var lo = 0.0;
@@ -2242,7 +2242,7 @@ fn fs_forward(in: ForwardVertex, @builtin(front_facing) front_facing: bool) -> @
             let R = reflect(-view_dir, N);
             var hit = vec4f(0.0);
             if debug.disable_ssr == 0u && roughness < SSR_MAX_ROUGHNESS {
-                hit = glass_ssr(pos_ws, R, in.pos.xy, roughness);
+                hit = glass_ssr(pos_ws, R, in.pos.xy, roughness, GLASS_SSR_MAX_STEPS);
             }
             // Where SSR misses, the BVH is traced at any roughness: glass is often far from the
             // camera-centred probe, whose parallax correction then lands on whatever it saw that
@@ -3430,6 +3430,19 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 // What deep water sends back of the light that enters it: little, and hardly any red.
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
 const WATER_F0: f32 = 0.02;
+const WATER_IOR: f32 = 1.333;
+// Per metre: what the water itself takes out of the light, red first, and what the matter floating
+// in it scatters away, which also hides the seabed.
+const WATER_ABSORPTION: vec3<f32> = vec3f(0.35, 0.07, 0.03);
+const WATER_SCATTERING: f32 = 0.12;
+// The share of the sun's light a thin crest passes on toward the eye.
+const WATER_CREST: vec3<f32> = vec3f(0.01, 0.11, 0.09);
+// The reflectance over which reflections of the scene, not only the sky, fade in: looking down into
+// the water they are too faint to pay for.
+const WATER_REFLECT_FROM: vec2<f32> = vec2f(0.025, 0.045);
+// Metres from the camera within which they are traced through the BVH.
+const WATER_TRACE_DISTANCE: f32 = 250.0;
+const WATER_SSR_STEPS: u32 = 14u;
 // The smoothest water gets: calm water still trembles.
 const WATER_MIN_ALPHA: f32 = 0.006;
 // Water past the far plane stays in front of the sky (depth 0) at this depth.
@@ -3466,7 +3479,8 @@ fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u
     still -= fract(grid * 0.5) * 2.0 * tile.z * morph;
 
     let log_cell = log2(tile.z) + morph;
-    let rest = vec3f(still.x, ocean.sea_level, still.y);
+    let from_eye = still - camera.inv_view[3].xz;
+    let rest = vec3f(still.x, ocean.sea_level - dot(from_eye, from_eye) / (2.0 * OCEAN_EARTH_RADIUS), still.y);
     let world = rest + ocean_displacement(t_ocean_displacement, still, log_cell);
     var out: WaterVertex;
     out.pos = camera.view_proj * vec4f(world, 1.0);
@@ -3475,6 +3489,53 @@ fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u
     out.still = still;
     out.previous_clip = camera.prev_view_proj * vec4f(rest + ocean_displacement(t_ocean_displacement_before, still, log_cell), 1.0);
     return out;
+}
+
+struct Underwater {
+    // Where the refracted view ray lands on the screen.
+    uv: vec2<f32>,
+    // Metres of water to what is there, and how far below the surface it lies.
+    path: f32,
+    depth: f32,
+}
+
+// Metres of water in front of the sky, where nothing is behind the surface.
+const WATER_BOTTOMLESS: f32 = 1.0e4;
+// Metres the bent ray is followed: past this little is seen through the water.
+const WATER_REFRACTION_REACH: f32 = 20.0;
+
+// Metres from the surface at `pos_ws` to what the screen shows at `uv`, and how far below it that is.
+fn water_to(pos_ws: vec3<f32>, uv: vec2<f32>, d: f32) -> vec2<f32> {
+    let h = camera.inv_view_proj * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), d, 1.0);
+    let to = h.xyz / h.w - pos_ws;
+    return vec2f(length(to), -to.y);
+}
+
+// What is seen through the surface at `frag` along `ray`, the view ray bent there. Straight on near
+// the screen's edge and where the bent ray lands on something on this side of the water.
+fn see_through(frag: vec4<f32>, pos_ws: vec3<f32>, ray: vec3<f32>) -> Underwater {
+    let screen = vec2f(textureDimensions(t_depth));
+    let straight = frag.xy / screen;
+    let d = textureLoad(t_depth, vec2<i32>(frag.xy), 0);
+    var seen = Underwater(straight, WATER_BOTTOMLESS, WATER_BOTTOMLESS);
+    var reach = WATER_REFRACTION_REACH;
+    if d > 0.0 {
+        let to = water_to(pos_ws, straight, d);
+        // As deep as straight on: the bent ray goes down more steeply.
+        let bent_path = abs(to.y) / max(abs(ray.y), 0.05);
+        seen = Underwater(straight, bent_path, max(to.y, 0.0));
+        reach = min(reach, bent_path);
+    }
+    let exit = camera.view_proj * vec4f(pos_ws + ray * reach, 1.0);
+    if exit.w <= 0.0 { return seen; }
+    let bent = exit.xy / exit.w * vec2f(0.5, -0.5) + 0.5;
+    let edge = min(min(bent.x, bent.y), min(1.0 - bent.x, 1.0 - bent.y));
+    let uv = mix(straight, bent, smoothstep(0.0, 0.05, edge));
+    let bent_d = textureLoad(t_depth, clamp(vec2<i32>(uv * screen), vec2<i32>(0), vec2<i32>(screen) - 1), 0);
+    if bent_d <= 0.0 { return Underwater(uv, WATER_BOTTOMLESS, WATER_BOTTOMLESS); }
+    let there = water_to(pos_ws, uv, bent_d);
+    if there.y * ray.y > 0.0 { return seen; }
+    return Underwater(uv, there.x, max(there.y, 0.0));
 }
 
 struct WaterOutput {
@@ -3511,35 +3572,92 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
     let pos_vs = (pos_ws - cam_pos) * rot;
     let f0 = vec3f(WATER_F0);
-    let surf_vs = standard_surface(normalize(N * rot), normalize(-pos_vs), WATER_ALBEDO, f0, alpha, vec3f(0.0));
-    let surf_ws = standard_surface(N, view_dir, WATER_ALBEDO, f0, alpha, vec3f(0.0));
     let n_dot_v = max(dot(N, view_dir), 1e-4);
-    let reflectance = select(env_brdf_approx(f0, roughness, n_dot_v), vec3f(0.0), debug.disable_specular != 0u);
+
+    var behind: Underwater;
+    // What the water between the surface and the seabed lets through, and its share of the look of
+    // water too deep to see through.
+    var passed = vec3f(0.0);
+    var body = vec3f(1.0);
+    var reflectance = env_brdf_approx(f0, roughness, n_dot_v);
+    let ray = refract(-view_dir, N, select(1.0 / WATER_IOR, WATER_IOR, below));
+    if below {
+        // From below, all of the light past the critical angle is the water's own.
+        let inside = any(ray != vec3f(0.0));
+        behind = see_through(in.pos, pos_ws, select(-view_dir, ray, inside));
+        reflectance = vec3f(1.0);
+        if inside {
+            reflectance = vec3f(WATER_F0 + (1.0 - WATER_F0) * pow(saturate(1.0 + dot(ray, N)), 5.0));
+            passed = 1.0 - reflectance;
+        }
+    } else {
+        behind = see_through(in.pos, pos_ws, ray);
+        let clear = exp(-(WATER_ABSORPTION + WATER_SCATTERING) * behind.path);
+        body = 1.0 - clear;
+        // The seabed was lit as if in air: its light came down through the water as well.
+        passed = clear * exp(-WATER_ABSORPTION * behind.depth) * (1.0 - reflectance);
+    }
+    if debug.disable_specular != 0u { reflectance = vec3f(0.0); }
+
+    let albedo = WATER_ALBEDO * body;
+    let surf_vs = standard_surface(normalize(N * rot), normalize(-pos_vs), albedo, f0, alpha, vec3f(0.0));
+    let surf_ws = standard_surface(N, view_dir, albedo, f0, alpha, vec3f(0.0));
 
     var color = vec3f(0.0);
     if debug.disable_direct == 0u {
         shadow_noise_offset = select(0.0, 5.588238 * (camera.depth_params.z % 64.0), any(camera.jitter.xy != vec2f(0.0)));
         // No contact shadows (no geometric normal): waves would shade themselves.
         color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, vec3f(0.0), false, false, 0.0, LOBES_MODEL);
+        // A low sun behind a wave glows through its crest.
+        if cp.num_sky_lights > 0u && !below {
+            let sun = sky_lights[0];
+            let L = normalize((camera.inv_view * vec4f(-sun.direction_vs, 0.0)).xyz);
+            let against = 0.5 - 0.5 * dot(L, N);
+            let crest = saturate((pos_ws.y - ocean.sea_level) * 0.5) * pow(saturate(-dot(L, view_dir)), 4.0) * against * against;
+            if L.y > 0.0 && crest > 1e-4 {
+                color += WATER_CREST * body * sun.color * (sun.intensity * crest * cloud_transmittance(pos_ws)) * particle_sky_shadow(pos_vs, -pos_vs.z);
+            }
+        }
     }
     // Exposed, unlike `color`: screen-space hits are exposed.
     var reflected = vec3f(0.0);
     if debug.disable_indirect == 0u {
         // Overhead sky alone: probes around it cost 2 ms at 1080p and hardly show in water this dark.
-        color += WATER_ALBEDO * sky_color(vec3f(0.0, 1.0, 0.0)) * probe_params.indirect_intensity;
-        if debug.disable_reflections == 0u {
+        let deep = WATER_ALBEDO * sky_color(vec3f(0.0, 1.0, 0.0)) * probe_params.indirect_intensity;
+        color += deep * body;
+        if below {
+            reflected = deep * cp.exposure;
+        } else if debug.disable_reflections == 0u {
             var R = reflect(-view_dir, N);
             R = normalize(vec3f(R.x, max(R.y, 0.0), R.z));
             reflected = sky_color(R) * cp.exposure;
-            if debug.disable_ssr == 0u && roughness < SSR_MAX_ROUGHNESS {
-                let hit = glass_ssr(pos_ws, R, in.pos.xy, roughness);
-                reflected = mix(reflected, hit.rgb, hit.a);
+            // Either costs about 3 ms at 1080p, so one of them: the traced ray finds what is off
+            // screen too, and takes the screen's colour for what is on it.
+            let worth = smoothstep(WATER_REFLECT_FROM.x, WATER_REFLECT_FROM.y, reflectance.g);
+            if worth > 0.0 {
+                if debug.disable_traced_reflections == 0u && bvh_info.enabled != 0u && -pos_vs.z < WATER_TRACE_DISTANCE {
+                    let traced = trace_mirror(pos_ws, R, vec3f(0.0, 1.0, 0.0), -pos_vs.z, roughness);
+                    if traced.a > 0.0 { reflected = mix(reflected, traced.rgb, worth); }
+                } else if debug.disable_ssr == 0u && roughness < SSR_MAX_ROUGHNESS {
+                    let hit = glass_ssr(pos_ws, R, in.pos.xy, roughness, WATER_SSR_STEPS);
+                    reflected = mix(reflected, hit.rgb, hit.a * worth);
+                }
             }
         }
     }
 
+    var surface = color * cp.exposure + reflectance * reflected;
+    if any(passed > vec3f(0.002)) {
+        surface += textureSampleLevel(t_scene_lit, s_linear, behind.uv, 0.0).rgb * passed;
+    }
+    // The last centimetres run out over the shore instead of ending in a line.
+    let shore = select(smoothstep(0.0, 0.1, behind.path), 1.0, below);
+    if shore < 1.0 {
+        surface = mix(textureLoad(t_scene_lit, vec2<i32>(in.pos.xy), 0).rgb, surface, shore);
+    }
+
     var out: WaterOutput;
-    out.lit = vec4f(color * cp.exposure + reflectance * reflected, 1.0);
+    out.lit = vec4f(surface, 1.0);
     // As gbuffer.wgsl's.
     let current_clip = camera.view_proj * vec4f(pos_ws, 1.0);
     let current = current_clip.xy / current_clip.w;
