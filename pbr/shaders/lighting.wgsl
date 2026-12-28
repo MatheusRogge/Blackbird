@@ -480,7 +480,7 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
         let biased_pos = pos_ws + (N_ws * probe_params.normal_bias + view_dir * probe_params.view_bias) * scale;
         let grid_pos = (biased_pos - grid.grid_origin) / grid.probe_spacing;
         let last = c + 1u == probe_params.cascade_count;
-        let inset = grid_inset(grid_pos, probe_params.grid_dim);
+        let inset = grid_inset(grid_pos, grid);
         let w = select(saturate(inset / CASCADE_BLEND_CELLS), saturate(1.0 + inset / SKY_BLEND_CELLS), last);
         if w <= 0.0 { continue; }
         irradiance += remaining * w * sample_cascade(c, grid_pos, biased_pos, pos_ws, N_ws, dir);

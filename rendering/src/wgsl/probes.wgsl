@@ -5,6 +5,12 @@ struct ProbeCascade {
     probe_spacing:    f32,
     cell_origin:      vec3<i32>,
     max_ray_distance: f32,
+    // The box, in cells from `grid_origin`, that the grid lights (rendering::pass::probe_atlas's
+    // `Placement::lit`).
+    lit_min:          vec3<f32>,
+    _pad0:            f32,
+    lit_max:          vec3<f32>,
+    _pad1:            f32,
 }
 
 struct ProbeGridParams {
@@ -82,10 +88,10 @@ fn probe_weight(pos_ws: vec3<f32>, N_ws: vec3<f32>, probe_ws: vec3<f32>, vis: ve
     return w;
 }
 
-// How far `p` (in cells of a grid of `dim`) is inside it, in cells: negative outside.
-fn grid_inset(p: vec3<f32>, dim: vec3<u32>) -> f32 {
-    let far = vec3f(dim - vec3<u32>(1u)) - p;
-    return min(min(min(p.x, p.y), p.z), min(min(far.x, far.y), far.z));
+// How far `p` (in cells of `grid`) is inside the box it lights, in cells: negative outside.
+fn grid_inset(p: vec3<f32>, grid: ProbeCascade) -> f32 {
+    let inside = min(p - grid.lit_min, grid.lit_max - p);
+    return min(min(inside.x, inside.y), inside.z);
 }
 
 fn octahedral_encode(n: vec3<f32>) -> vec2<f32> {

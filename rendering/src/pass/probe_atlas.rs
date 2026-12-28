@@ -64,6 +64,11 @@ pub struct ProbeCascade {
     /// world cell modulo `grid_dim`, so a probe keeps its slot while the grid slides past it.
     pub cell_origin: [i32; 3],           // offset 16
     pub max_ray_distance: f32,           // offset 28
+    /// `Placement::lit`.
+    pub lit_min: [f32; 3],               // offset 32
+    pub _pad0: f32,
+    pub lit_max: [f32; 3],               // offset 48
+    pub _pad1: f32,
 }
 
 #[repr(C)]
@@ -82,10 +87,10 @@ pub struct ProbeGridParams {
     pub bounce: f32,                     // offset 44
     pub cascade_count: u32,              // offset 48
     pub _pad: [u32; 3],                  // offset 52
-    pub cascades: [ProbeCascade; PROBE_CASCADES as usize], // offset 64, 32 each
+    pub cascades: [ProbeCascade; PROBE_CASCADES as usize], // offset 64, 64 each
 }
 
-const _: () = assert!(size_of::<ProbeGridParams>() == 64 + 32 * PROBE_CASCADES as usize);
+const _: () = assert!(size_of::<ProbeGridParams>() == 64 + 64 * PROBE_CASCADES as usize);
 
 pub struct ProbeAtlasOutputs {
     /// Ping-pong pair; index 0 is current on startup.
@@ -256,13 +261,13 @@ impl Pass for ProbeAtlasPass {
         let mut cascade_count = 0;
         for (c, cascade) in cascades.iter_mut().enumerate() {
             let spacing = probe_spacing * CASCADE_RATIO.powi(c as i32);
-            let (cell_origin, covers_scene) = place_grid(eye, &scene, anchor, spacing, dim);
+            let Placement { cell: cell_origin, lit: [lit_min, lit_max], covers_scene } = place_grid(eye, &scene, anchor, spacing, dim);
             // Origin-relative for the GPU; `cell_origin` stays in world cells, which pick atlas slots.
             let grid_origin = std::array::from_fn(|i| {
                 (f64::from(anchor[i]) + f64::from(cell_origin[i]) * f64::from(spacing) - ctx.origin.offset[i]) as f32
             });
             let max_ray_distance = dim[0].max(dim[1]).max(dim[2]) as f32 * spacing;
-            *cascade = ProbeCascade { grid_origin, probe_spacing: spacing, cell_origin, max_ray_distance };
+            *cascade = ProbeCascade { grid_origin, probe_spacing: spacing, cell_origin, max_ray_distance, lit_min, _pad0: 0.0, lit_max, _pad1: 0.0 };
             cascade_count += 1;
             // Every point a coarser cascade would light is already in this one.
             if covers_scene {
@@ -295,30 +300,45 @@ impl Pass for ProbeAtlasPass {
     }
 }
 
-/// The cell (of `spacing` from `anchor`) a grid of `dim` probes starts at, and whether it covers
-/// all of `scene`. Probes sit at world-aligned multiples of the spacing. The grid centres on the
+struct Placement {
+    /// The cell (of the spacing, from the anchor) the grid starts at.
+    cell: [i32; 3],
+    /// The corners, in cells from `cell`, of the box the grid lights before the next, coarser one
+    /// takes over. It moves smoothly with the eye: faded at the edges of the probes themselves, which
+    /// move in whole cells, everything there popped from one grid's light to the other's.
+    lit: [[f32; 3]; 2],
+    covers_scene: bool,
+}
+
+/// Places a grid of `dim` probes `spacing` apart. Probes sit at world-aligned multiples of the spacing. The grid centres on the
 /// eye, kept inside the scene's bounds: a scene that fits gets one fixed grid covering all of it, a
 /// larger one a grid that slides only as far as its edges. Following the camera alone left far
 /// parts of a fitting scene outside the grid, without indirect light, until the camera walked
 /// towards them.
-fn place_grid(eye: Vec3, scene: &Aabb, anchor: [f32; 3], spacing: f32, dim: [u32; 3]) -> ([i32; 3], bool) {
-    let mut covers = !scene.is_empty();
+fn place_grid(eye: Vec3, scene: &Aabb, anchor: [f32; 3], spacing: f32, dim: [u32; 3]) -> Placement {
+    let mut covers_scene = !scene.is_empty();
+    let mut lit = [[0.0; 3], dim.map(|d| d as f32 - 1.0)];
     let cell = std::array::from_fn(|i| {
         let steps = dim[i] as i32 - 1;
-        let centred = ((eye[i] - anchor[i]) / spacing - steps as f32 * 0.5).floor() as i32;
+        let centred = (eye[i] - anchor[i]) / spacing - steps as f32 * 0.5;
         if scene.is_empty() {
-            return centred;
+            return centred.round() as i32;
         }
-        let first = ((scene.min[i] - anchor[i]) / spacing).floor() as i32;
-        let last = ((scene.max[i] - anchor[i]) / spacing).ceil() as i32 - steps;
+        let first = ((scene.min[i] - anchor[i]) / spacing).floor();
+        let last = ((scene.max[i] - anchor[i]) / spacing).ceil() - steps as f32;
         if last <= first {
-            (first + last).div_euclid(2)
-        } else {
-            covers = false;
-            centred.clamp(first, last)
+            return (first as i32 + last as i32).div_euclid(2);
         }
+        covers_scene = false;
+        let start = centred.clamp(first, last);
+        let cell = start.round();
+        // Rounding moves the probes up to half a cell, so the box keeps that far inside them, but
+        // reaches the scene's edges where the grid stops at them.
+        lit[0][i] = start - cell + (start - first).min(0.5);
+        lit[1][i] = start - cell + steps as f32 - (last - start).min(0.5);
+        cell as i32
     });
-    (cell, covers)
+    Placement { cell, lit, covers_scene }
 }
 
 #[cfg(test)]
@@ -330,15 +350,35 @@ mod tests {
         let mut scene = Aabb::empty();
         scene.extend(Vec3::new(-20.0, 0.0, -20.0));
         scene.extend(Vec3::new(20.0, 10.0, 20.0));
-        let (_, covers) = place_grid(Vec3::zero(), &scene, [0.0; 3], 5.0, PROBE_GRID_DIM);
-        assert!(covers, "40 × 10 × 40 m fits a 55 × 25 × 55 m grid");
+        let fitting = place_grid(Vec3::zero(), &scene, [0.0; 3], 5.0, PROBE_GRID_DIM);
+        assert_eq!(fitting.lit, [[0.0; 3], [11.0, 5.0, 11.0]]);
+        assert!(fitting.covers_scene, "40 × 10 × 40 m fits a 55 × 25 × 55 m grid");
 
         scene.extend(Vec3::new(300.0, 10.0, 20.0));
-        let (cell, covers) = place_grid(Vec3::new(290.0, 2.0, 0.0), &scene, [0.0; 3], 5.0, PROBE_GRID_DIM);
-        assert!(!covers);
+        let Placement { cell, covers_scene, .. } = place_grid(Vec3::new(290.0, 2.0, 0.0), &scene, [0.0; 3], 5.0, PROBE_GRID_DIM);
+        assert!(!covers_scene);
         // Slid to the scene's far edge in x: its last probe at 300 m.
         assert_eq!(cell[0] + PROBE_GRID_DIM[0] as i32 - 1, 60);
-        assert!(!place_grid(Vec3::new(290.0, 2.0, 0.0), &scene, [0.0; 3], 20.0, PROBE_GRID_DIM).1);
-        assert!(place_grid(Vec3::new(290.0, 2.0, 0.0), &scene, [0.0; 3], 40.0, PROBE_GRID_DIM).1);
+        assert!(!place_grid(Vec3::new(290.0, 2.0, 0.0), &scene, [0.0; 3], 20.0, PROBE_GRID_DIM).covers_scene);
+        assert!(place_grid(Vec3::new(290.0, 2.0, 0.0), &scene, [0.0; 3], 40.0, PROBE_GRID_DIM).covers_scene);
+    }
+
+    #[test]
+    fn the_lit_box_moves_smoothly_and_stays_among_the_probes() {
+        let mut scene = Aabb::empty();
+        scene.extend(Vec3::new(-203.0, -100.0, -200.0));
+        scene.extend(Vec3::new(207.0, 100.0, 200.0));
+        let edges = |x: f32| {
+            let p = place_grid(Vec3::new(x, 0.0, 0.0), &scene, [0.0; 3], 5.0, PROBE_GRID_DIM);
+            assert!(p.lit[0][0] >= 0.0 && p.lit[1][0] <= 11.0, "{:?}", p.lit);
+            [0, 1].map(|side| p.cell[0] as f32 + p.lit[side][0])
+        };
+        let mut last = edges(-210.0);
+        for step in 1..=4200 {
+            let now = edges(-210.0 + step as f32 * 0.1);
+            assert!((0..2).all(|side| (now[side] - last[side] - 0.02).abs() < 0.021), "{last:?} to {now:?}");
+            last = now;
+        }
+        assert_eq!((edges(-210.0)[0], edges(210.0)[1]), (-41.0, 42.0), "reaches the scene's edges");
     }
 }
