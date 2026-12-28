@@ -87,7 +87,6 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (light_upload_pass, light_buffers) =
             LightUploadPass::new(&mut graph, Arc::clone(&debug_flags), Arc::clone(&shadow_casters), Arc::clone(&emissive_lights), Arc::clone(&exposure));
         graph.add_pass(device, light_upload_pass);
-        graph.add_pass(device, SkyPass::new(&light_buffers, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/sky.wgsl"))));
 
         let (bvh_pass, bvh_outputs) = BvhUploadPass::new(&mut graph, emissive_lights);
         graph.add_pass(device, bvh_pass);
@@ -116,6 +115,10 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (shadow_pass, shadow_outputs) =
             ShadowPass::new(&mut graph, ShaderAsset::from_raw(include_str!("../shaders/shadow.wgsl")), light_buffers.shadowed_buffer_id, shadow_casters, Arc::clone(&page_requests));
         graph.add_pass(device, shadow_pass);
+        graph.add_pass(
+            device,
+            SkyPass::new(&light_buffers, &shadow_outputs, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/sky.wgsl")), Arc::clone(&debug_flags)),
+        );
 
         let (gbuffer_pass, gbuffer_outputs) = GBufferPass::new(
             &mut graph,

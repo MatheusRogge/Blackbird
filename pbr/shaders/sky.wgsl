@@ -1,6 +1,8 @@
 #import camera
+#import lights
 #import math
 #import sky
+#import sun_shadow
 
 // Hillaire 2020, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique":
 // transmittance and multiple-scattering tables built once, then each frame the sky's radiance by
@@ -31,7 +33,8 @@ const MULTISCATTER_STEPS: u32 = 20u;
 // Directions per multiple-scattering texel: an 8 × 8 grid over the sphere.
 const MULTISCATTER_DIRS: u32 = 8u;
 const SKY_VIEW_STEPS: u32 = 30u;
-const AERIAL_STEPS: u32 = 12u;
+// Per slice.
+const AERIAL_STEPS: u32 = 4u;
 
 // Mirrors rendering::pass::sky::SkyParams.
 // The airglow's colour at luminance 1: green-tinted (the 558 nm oxygen line) but seen as blue-grey
@@ -45,7 +48,8 @@ struct SkyParams {
     // airglow (nits), added evenly to the sky view.
     illuminance: vec4<f32>,
     // x: the aerosols' share of clean air's (rendering::environment::aerosols); y: the share of the
-    // sky the clouds leave open, so sunlight reaches the air below them.
+    // sky the clouds leave open, so sunlight reaches the air below them; z: 1 where the scene
+    // shades the air, else 0.
     aerosols: vec4<f32>,
 }
 
@@ -56,6 +60,8 @@ struct SkyParams {
 @group(0) @binding(4) var s_lut: sampler;
 @group(0) @binding(5) var out_2d: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var out_3d: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(7) var t_shadow: texture_depth_2d_array;
+@group(0) @binding(8) var<uniform> sp: ShadowParams;
 
 struct Medium {
     rayleigh: vec3<f32>,
@@ -119,18 +125,12 @@ fn viewer() -> vec3<f32> {
     return vec3f(0.0, BOTTOM_RADIUS + max(camera.inv_view[3].y * 0.001, 0.001), 0.0);
 }
 
-struct March {
-    // Light scattered toward the start, for unit illuminance above the atmosphere.
-    radiance: vec3<f32>,
-    transmittance: vec3<f32>,
-}
-
-// In-scattering along `dir` from `origin` up to `max_t`, the ground or the top of the
-// atmosphere, single scattering plus the multiple-scattering table.
-fn march(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, sun: vec3<f32>, steps: u32) -> March {
+// In-scattering along `dir` from `origin` up to the ground or the top of the atmosphere, for unit
+// illuminance above it: single scattering plus the multiple-scattering table.
+fn march(origin: vec3<f32>, dir: vec3<f32>, sun: vec3<f32>, steps: u32) -> vec3<f32> {
     let to_ground = ray_sphere(origin, dir, BOTTOM_RADIUS);
     let to_top = ray_sphere(origin, dir, TOP_RADIUS);
-    let t_max = min(select(to_top, to_ground, to_ground > 0.0), max_t);
+    let t_max = select(to_top, to_ground, to_ground > 0.0);
     let c = dot(dir, sun);
     let phase_r = rayleigh_phase(c);
     let phase_m = mie_phase(c);
@@ -152,7 +152,7 @@ fn march(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, sun: vec3<f32>, steps: u
         radiance += transmittance * (source - source * step_transmittance) / max(m.extinction, vec3f(1e-7));
         transmittance *= step_transmittance;
     }
-    return March(radiance, transmittance);
+    return radiance;
 }
 
 @compute @workgroup_size(8, 8)
@@ -234,24 +234,54 @@ fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
     let dir = vec3f(cos(elevation) * cos(azimuth), sin(elevation), cos(elevation) * sin(azimuth));
     // The sun turned about the vertical onto azimuth 0.
     let sun = vec3f(length(params.sun.xz), params.sun.y, 0.0);
-    let m = march(viewer(), dir, 1e9, sun, SKY_VIEW_STEPS);
-    textureStore(out_2d, id.xy, vec4f(m.radiance * params.illuminance.rgb + params.illuminance.w * AIRGLOW_COLOR, 1.0));
+    let radiance = march(viewer(), dir, sun, SKY_VIEW_STEPS);
+    textureStore(out_2d, id.xy, vec4f(radiance * params.illuminance.rgb + params.illuminance.w * AIRGLOW_COLOR, 1.0));
 }
 
 // Per screen cell and distance slice: rgb the light the air scatters toward the camera (lux-scaled),
-// a the mean transmittance.
-@compute @workgroup_size(4, 4, 4)
+// a the mean transmittance. One march per cell fills all its slices. The scene shades the air from
+// the sun: its glow (`mie_phase`) otherwise shone through the mountain it rises behind.
+@compute @workgroup_size(8, 8)
 fn cs_aerial_perspective(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(out_3d);
-    if any(id >= size) { return; }
+    if any(id.xy >= size.xy) { return; }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size.xy);
     let far = camera.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1e-7, 1.0);
-    let dir = normalize(far.xyz / far.w - camera.inv_view[3].xyz);
-    let f = (f32(id.z) + 1.0) / f32(size.z);
-    let m = march(viewer(), dir, AERIAL_DISTANCE * f * f, params.sun.xyz, AERIAL_STEPS);
-    // Under cloud the air near the ground is lit by the deck's diffuse grey light, not the sun and
-    // the blue sky: without this a covered scene's distance turns into a bright blue veil.
-    let lit = m.radiance * params.illuminance.rgb;
-    let overcast = vec3f(dot(lit, vec3f(0.2126, 0.7152, 0.0722)) * OVERCAST_AIR);
-    textureStore(out_3d, id, vec4f(mix(overcast, lit, params.aerosols.y), dot(m.transmittance, vec3f(1.0 / 3.0))));
+    let eye = camera.inv_view[3].xyz;
+    let dir = normalize(far.xyz / far.w - eye);
+    let sun = params.sun.xyz;
+    let origin = viewer();
+    let to_ground = ray_sphere(origin, dir, BOTTOM_RADIUS);
+    let t_max = select(ray_sphere(origin, dir, TOP_RADIUS), to_ground, to_ground > 0.0);
+    let c = dot(dir, sun);
+    let phase_r = rayleigh_phase(c);
+    let phase_m = mie_phase(c);
+
+    // Shaded by the scene, and not (for an overcast sky's light, which comes from all over).
+    var shaded = vec3f(0.0);
+    var open = vec3f(0.0);
+    var transmittance = vec3f(1.0);
+    var t = 0.0;
+    for (var slice = 0u; slice < size.z; slice++) {
+        let f = (f32(slice) + 1.0) / f32(size.z);
+        let dt = max(min(AERIAL_DISTANCE * f * f, t_max) - t, 0.0) / f32(AERIAL_STEPS);
+        for (var i = 0u; i < AERIAL_STEPS; i++) {
+            let middle = t + 0.5 * dt;
+            let p = origin + dir * middle;
+            t += dt;
+            let m = medium(length(p) - BOTTOM_RADIUS);
+            let step_transmittance = exp(-m.extinction * dt);
+            let weight = transmittance * (1.0 - step_transmittance) / max(m.extinction, vec3f(1e-7));
+            let direct = weight * (m.rayleigh * phase_r + m.mie * phase_m) * sun_transmittance(p, sun);
+            let indirect = weight * (m.rayleigh + m.mie) * multiscatter(p, sun);
+            open += direct + indirect;
+            shaded += direct * select(1.0, far_sun(eye + dir * (middle * 1000.0)), params.aerosols.z != 0.0) + indirect;
+            transmittance *= step_transmittance;
+        }
+        // Under cloud the air near the ground is lit by the deck's diffuse grey light, not the sun and
+        // the blue sky: without this a covered scene's distance turns into a bright blue veil.
+        let overcast = vec3f(dot(open * params.illuminance.rgb, vec3f(0.2126, 0.7152, 0.0722)) * OVERCAST_AIR);
+        let lit = mix(overcast, shaded * params.illuminance.rgb, params.aerosols.y);
+        textureStore(out_3d, vec3u(id.xy, slice), vec4f(lit, dot(transmittance, vec3f(1.0 / 3.0))));
+    }
 }

@@ -5,12 +5,15 @@
 //! first `SkyLight`, scaled as `rendering::atmosphere` describes. The tables are rebuilt when the
 //! weather's aerosols (`environment::aerosols`) change.
 
+use std::sync::{Arc, RwLock};
+
 use engine_core::world::World;
 
 use crate::{
     atmosphere,
     graph::{NodeId, RenderGraph},
-    pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers},
+    debug_flags::RenderDebugFlags,
+    pass::{Pass, PassContext, PassDesc, light_upload::LightBuffers, shadow::ShadowOutputs},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
 };
@@ -32,7 +35,8 @@ struct SkyParams {
     /// (nits, `environment::airglow`).
     illuminance: [f32; 4],
     /// x: the aerosols' share of clean air's (`environment::aerosols`); y: the share of the sky the
-    /// clouds leave open (1 − coverage), which lights the aerial perspective's air.
+    /// clouds leave open (1 − coverage), which lights the aerial perspective's air;
+    /// z: 1 where the scene shades that air.
     aerosols: [f32; 4],
 }
 
@@ -74,17 +78,29 @@ pub struct SkyPass {
     camera_buffer_id: ResourceId,
     sky_view_id: ResourceId,
     aerial_id: ResourceId,
+    shadow_map_id: ResourceId,
+    shadow_params_id: ResourceId,
+    debug_flags: Arc<RwLock<RenderDebugFlags>>,
     shader: ShaderAsset,
     gpu: Option<Gpu>,
 }
 
 impl SkyPass {
-    pub fn new(light_buffers: &LightBuffers, camera_buffer_id: ResourceId, shader: ShaderAsset) -> Self {
+    pub fn new(
+        light_buffers: &LightBuffers,
+        shadow: &ShadowOutputs,
+        camera_buffer_id: ResourceId,
+        shader: ShaderAsset,
+        debug_flags: Arc<RwLock<RenderDebugFlags>>,
+    ) -> Self {
         Self {
             node_id: None,
             camera_buffer_id,
             sky_view_id: light_buffers.sky_view_id,
             aerial_id: light_buffers.aerial_perspective_id,
+            shadow_map_id: shadow.shadow_map_id,
+            shadow_params_id: shadow.shadow_params_id,
+            debug_flags,
             shader,
             gpu: None,
         }
@@ -142,9 +158,9 @@ impl SkyPass {
 }
 
 /// `SkyParams` for the first sky light, or none (a black sky), through the weather's aerosols.
-fn sky_params(world: &World) -> SkyParams {
+fn sky_params(world: &World, shadows: bool) -> SkyParams {
     let open = 1.0 - crate::environment::clouds(world).map_or(0.0, |c| c.coverage.clamp(0.0, 1.0));
-    let aerosols = [crate::environment::aerosols(world), open, 0.0, 0.0];
+    let aerosols = [crate::environment::aerosols(world), open, f32::from(shadows), 0.0];
     let Some(light) = crate::environment::sky_lights(world).first().copied() else {
         return SkyParams { sun: [0.0, 1.0, 0.0, 0.0], illuminance: [0.0; 4], aerosols };
     };
@@ -167,7 +183,7 @@ impl PassDesc for SkyPass {
     }
 
     fn reads(&self) -> Vec<ResourceId> {
-        vec![self.camera_buffer_id]
+        vec![self.camera_buffer_id, self.shadow_map_id, self.shadow_params_id]
     }
 
     fn writes(&self) -> Vec<ResourceId> {
@@ -192,12 +208,16 @@ impl Pass for SkyPass {
             self.gpu = Some(self.create_gpu(device));
         }
         let gpu = self.gpu.as_mut().expect("sky gpu");
-        let (Some(camera), Some(&sky_view), Some(&aerial)) =
-            (ctx.buffers.get(&self.camera_buffer_id), ctx.views.get(&self.sky_view_id), ctx.views.get(&self.aerial_id))
-        else {
+        let (Some(camera), Some(shadow_params), Some(&sky_view), Some(&aerial), Some(&shadow_map)) = (
+            ctx.buffers.get(&self.camera_buffer_id),
+            ctx.buffers.get(&self.shadow_params_id),
+            ctx.views.get(&self.sky_view_id),
+            ctx.views.get(&self.aerial_id),
+            ctx.views.get(&self.shadow_map_id),
+        ) else {
             return;
         };
-        let params = sky_params(world);
+        let params = sky_params(world, self.debug_flags.read().expect("debug_flags poisoned").shadows);
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
         let view = wgpu::BindingResource::TextureView;
@@ -222,7 +242,6 @@ impl Pass for SkyPass {
             gpu.built_aerosols = Some(params.aerosols[0]);
         }
         if gpu.frame_groups.is_none() {
-
             let inputs = |out: u32, target| {
                 [
                     (0, camera.binding()),
@@ -233,10 +252,12 @@ impl Pass for SkyPass {
                     (out, view(target)),
                 ]
             };
-            gpu.frame_groups = Some([group(&gpu.sky_view, &inputs(5, sky_view)), group(&gpu.aerial, &inputs(6, aerial))]);
+            let shadow = [(7, view(shadow_map)), (8, shadow_params.binding())];
+            let aerial_inputs = [&inputs(6, aerial)[..], &shadow].concat();
+            gpu.frame_groups = Some([group(&gpu.sky_view, &inputs(5, sky_view)), group(&gpu.aerial, &aerial_inputs)]);
         }
         let Some([sky_view_group, aerial_group]) = &gpu.frame_groups else { return };
         dispatch(encoder, &gpu.sky_view, sky_view_group, [SKY_VIEW_SIZE.0, SKY_VIEW_SIZE.1, 1], [8, 8, 1]);
-        dispatch(encoder, &gpu.aerial, aerial_group, [AERIAL_SIZE; 3], [4, 4, 4]);
+        dispatch(encoder, &gpu.aerial, aerial_group, [AERIAL_SIZE, AERIAL_SIZE, 1], [8, 8, 1]);
     }
 }

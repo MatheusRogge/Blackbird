@@ -21,6 +21,9 @@ fn shaders_validate() {
     wgsl_files(&root.join("../rendering/src"), &mut files);
     assert!(files.len() > 20, "found only {} shaders", files.len());
 
+    // Uses its importers' bindings, so it is checked with them.
+    files.retain(|f| !f.ends_with("sun_shadow.wgsl"));
+
     let mut failures = Vec::new();
     for path in &files {
         let source = fs::read_to_string(path).expect("read shader");
