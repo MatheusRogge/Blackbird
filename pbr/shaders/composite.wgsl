@@ -7,7 +7,7 @@
 // Adds reflections to the lit image: SSR where it hit, blurred by roughness, else the probe
 // fallback; then the air between the camera and each surface (aerial perspective), the clouds in
 // front of the sky or a surface, and the scene's height fog over it all, sky included
-// (rendering::pass::fog_volume), sunlit past the froxel volume (`far_fog_light`).
+// (rendering::pass::fog_volume), lit by the sun and sky past the froxel volume (`far_fog_light`).
 
 @group(0) @binding(0) var t_lit:               texture_2d<f32>;
 // rgb: reflection weight (0 = nothing to reflect), a: roughness. Written by lighting.wgsl.
@@ -32,13 +32,15 @@
 @group(0) @binding(9) var t_cloud_shadow:      texture_2d<f32>;
 // Spot lights' shafts in the fog past the froxel volume (rendering::pass::far_beams), unexposed.
 @group(0) @binding(10) var t_far_beams:       texture_2d<f32>;
+// The sky's radiance by direction, clouds and ground included (rendering::pass::clouds).
+@group(0) @binding(11) var t_sky:             texture_2d<f32>;
 
-@group(0) @binding(11) var<uniform> debug: DebugFlags;
-@group(0) @binding(12) var<uniform> camera: CameraUniform;
+@group(0) @binding(12) var<uniform> debug: DebugFlags;
+@group(0) @binding(13) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(13) var<uniform> cp: ClusterParams;
-@group(0) @binding(14) var<uniform> cloud_shadow: CloudShadow;
-@group(0) @binding(15) var s_linear:           sampler;
+@group(0) @binding(14) var<uniform> cp: ClusterParams;
+@group(0) @binding(15) var<uniform> cloud_shadow: CloudShadow;
+@group(0) @binding(16) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -56,12 +58,28 @@ const ROUGHNESS_TOLERANCE: f32 = 0.1;
 
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
+    // The sky's mean radiance over the sphere: what the far fog scatters of it.
+    @location(0) @interpolate(flat) skylight: vec3<f32>,
+}
+
+const SKYLIGHT_SAMPLES: u32 = 64u;
+
+fn mean_sky() -> vec3<f32> {
+    var sum = vec4f(0.0);
+    for (var i = 0u; i < SKYLIGHT_SAMPLES; i++) {
+        let y = 1.0 - (2.0 * f32(i) + 1.0) / f32(SKYLIGHT_SAMPLES);
+        let r = sqrt(1.0 - y * y);
+        let phi = f32(i) * GOLDEN_ANGLE;
+        sum += textureSampleLevel(t_sky, s_linear, panorama_uv(vec3f(r * cos(phi), y, r * sin(phi))), 0.0);
+    }
+    return (sum.rgb + FLASH_COLOR * sum.a) / f32(SKYLIGHT_SAMPLES);
 }
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
     let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
-    return VertexOutput(vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0));
+    let lit = camera.fog.x > 0.0 && debug.disable_indirect == 0u;
+    return VertexOutput(vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0), select(vec3f(0.0), mean_sky(), lit));
 }
 
 fn load_depth(p: vec2<i32>) -> f32 {
@@ -84,16 +102,17 @@ const FOG_SKY_DISTANCE: f32 = 1000.0;
 const FOG_PHASE_G: f32 = 0.4;
 
 // The mean radiance the height fog scatters toward the camera between the froxel volume's end and
-// `dist` along `dir` from `eye`: its colour plus the first sky light, phase-weighted as the froxels
-// are and shadowed by the clouds and the fog on its way. Sampled at `far_fog_steps` points spaced
+// `dist` along `dir` from `eye`: `ambient` (its colour and the sky's light, which alone reaches down
+// into thick fog) plus the first sky light, phase-weighted as the froxels are and shadowed by the
+// clouds and the fog on its way. Sampled at `far_fog_steps` points spaced
 // so each stands for as much of the fog's scattering (`noise` jitters them), so their plain mean
 // is the answer.
-fn far_fog_light(eye: vec3<f32>, dir: vec3<f32>, dist: f32, noise: f32) -> vec3<f32> {
+fn far_fog_light(ambient: vec3<f32>, eye: vec3<f32>, dir: vec3<f32>, dist: f32, noise: f32) -> vec3<f32> {
     let fog = camera.fog;
     let L = cloud_shadow.sun.xyz;
     let steps = debug.far_fog_steps;
     if steps == 0u || dist <= FOG_VOLUME_DISTANCE || L.y <= 0.0 || debug.disable_direct != 0u {
-        return camera.fog_color.rgb;
+        return ambient;
     }
     let near = height_fog_depth(fog, eye.y, dir, FOG_VOLUME_DISTANCE);
     let scattered = 1.0 - exp(near - height_fog_depth(fog, eye.y, dir, dist));
@@ -115,7 +134,7 @@ fn far_fog_light(eye: vec3<f32>, dir: vec3<f32>, dist: f32, noise: f32) -> vec3<
     let g = FOG_PHASE_G;
     let denom = 1.0 + g * g - 2.0 * g * dot(L, dir);
     let phase = (1.0 - g * g) / (denom * sqrt(denom) * 4.0 * PI);
-    return camera.fog_color.rgb + cloud_shadow.light.rgb * (phase * lit / f32(steps));
+    return ambient + cloud_shadow.light.rgb * (phase * lit / f32(steps));
 }
 
 @fragment
@@ -144,7 +163,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dist = select(length(to_point), FOG_SKY_DISTANCE, depth <= 0.0);
     let dir = normalize(to_point);
     let noise = fract(interleaved_gradient_noise(in.pos.xy) + camera.depth_params.z * 0.618034);
-    let light = far_fog_light(camera.inv_view[3].xyz, dir, dist, noise);
+    let light = far_fog_light(camera.fog_color.rgb + in.skylight, camera.inv_view[3].xyz, dir, dist, noise);
     let fog = height_fog(t_fog, s_linear, camera.fog, light, camera.inv_view[3].y, in.pos.xy / dims, dir, dist);
     return vec4f(color.rgb * fog.a + (fog.rgb + textureLoad(t_far_beams, px, 0).rgb) * cp.exposure, color.a);
 }

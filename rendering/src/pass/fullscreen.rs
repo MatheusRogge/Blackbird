@@ -85,7 +85,7 @@ impl FullscreenPass {
             .enumerate()
             .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
                 binding: binding as u32,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty,
                 count: None,
             })

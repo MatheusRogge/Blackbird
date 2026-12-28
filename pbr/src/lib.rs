@@ -289,6 +289,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Color(clouds_id),
                 FullscreenInput::Color(light_buffers.cloud_shadow_id),
                 FullscreenInput::Color(far_beams_id),
+                FullscreenInput::Color(light_buffers.sky_panorama_id),
             ],
             vec![lighting_outputs.debug_flags_id, camera_buffer_id, cluster_outputs.cluster_params_id, light_buffers.cloud_shadow_params_id],
             wgpu::TextureFormat::Rgba16Float,

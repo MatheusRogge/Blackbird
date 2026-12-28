@@ -337,13 +337,15 @@ impl Weather {
     }
 
     /// The hue the haze gives sunlight travelling along `direction` (unit): its transmittance up to
-    /// the cloud base, at luminance 1, since the passes dim the light by the fog themselves. A hazy
+    /// the cloud base from `fog_height`, at luminance 1, since the passes dim the light by the fog
+    /// themselves. The whole sky takes this hue, so the layer below that height, however thick,
+    /// stays out of it: it turned the sky over a valley's fog orange. A hazy
     /// sun is warmer, the more so the lower it stands. The droplets of fog and mist are grey: tinting
     /// by them too turned moonlit fog brown.
     fn haze(&self, direction: Vec3) -> Vec3 {
         let (density, falloff) = (self.haze_density(), self.fog_falloff);
         let column = if falloff > 1e-6 {
-            density * (falloff * self.fog_height).min(20.0).exp() * (1.0 - (-falloff * HAZE_TOP).exp()) / falloff
+            density * (1.0 - (-falloff * HAZE_TOP).exp()) / falloff
         } else {
             density * HAZE_TOP
         };
@@ -931,6 +933,8 @@ mod tests {
         let haze = tint(&mut world, -0.1);
         world.get_entity_mut::<Weather>(key).unwrap().current = WeatherState { wind: 0.0, ..humid };
         assert_eq!(tint(&mut world, -0.1), haze, "still air's thick fog is grey");
+        world.get_entity_mut::<Weather>(key).unwrap().fog_height = 1000.0;
+        assert_eq!(tint(&mut world, -0.1), haze, "a raised fog layer doesn't tint the sky over it");
     }
 
     #[test]
