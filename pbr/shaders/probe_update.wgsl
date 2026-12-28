@@ -1,4 +1,7 @@
 #import probes
+#import lights
+#import sky
+#import math
 
 // Sharpness of the lobe each visibility texel averages hit distances over. RTXGI uses 50; with
 // 128 rays per probe that showed the texel pattern as blotches on walls near probes.
@@ -13,6 +16,76 @@ const VISIBILITY_EXPONENT: f32 = 16.0;
 @group(0) @binding(6) var vis_next: texture_storage_2d<rgba16float, write>;
 
 @group(0) @binding(7) var<uniform> frame: ProbeTraceFrame;
+@group(0) @binding(8) var t_sky: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> sky_lights: array<GpuSkyLight>;
+@group(0) @binding(10) var<uniform> light_counts: LightCounts;
+@group(0) @binding(11) var<storage, read_write> daylight: Daylight;
+
+// The coarsest cascade updates every 128 frames and keeps most of what it held, so noon's light, a
+// thousand times dusk's, stayed on the ground for many minutes after sunset. The probes follow the
+// sky's own light instead: all fade with it at once, and each one's next update counts for more.
+struct Daylight {
+    // What the open sky and its sun or moon give the ground now.
+    level:     f32,
+    // The level the atlas was last faded to, following slowly while the light holds steady.
+    reference: f32,
+    // This frame's factor on everything the atlas holds.
+    fade:      f32,
+}
+
+// Changes of the light within this share are left to the probes' own updates, or passing clouds
+// would keep fading them.
+const DAYLIGHT_STEADY: f32 = 0.1;
+// Stops of change since a probe's last update that make it start over.
+const DAYLIGHT_RESTART: f32 = 1.0;
+
+@compute @workgroup_size(1)
+fn update_daylight() {
+    let samples = vec2<u32>(16u, 8u);
+    let size = vec2<f32>(textureDimensions(t_sky));
+    var sky = 0.0;
+    var weights = 0.0;
+    for (var y = 0u; y < samples.y; y++) {
+        for (var x = 0u; x < samples.x; x++) {
+            // The upper half of the panorama: the sky without the ground.
+            let uv = (vec2f(f32(x), f32(y)) + 0.5) / vec2<f32>(samples) * vec2f(1.0, 0.5);
+            let up = panorama_dir(uv).y;
+            let w = up * sqrt(1.0 - up * up);
+            sky += luminance(textureLoad(t_sky, vec2<i32>(uv * size), 0).rgb) * w;
+            weights += w;
+        }
+    }
+    var level = PI * sky / weights;
+    for (var i = 0u; i < light_counts.num_sky; i++) {
+        let up = -(frame.inv_view * vec4f(sky_lights[i].direction_vs, 0.0)).y;
+        // A low sun still lights walls and slopes.
+        if up > 0.0 { level += luminance(sky_lights[i].color) * sky_lights[i].intensity * max(up, 0.2); }
+    }
+    daylight.level = max(level, 1e-6);
+    daylight.fade = 1.0;
+    let change = daylight.level / max(daylight.reference, 1e-6);
+    if abs(change - 1.0) > DAYLIGHT_STEADY {
+        // Only down: brighter days would light up what lamps alone reach.
+        if daylight.reference > 0.0 { daylight.fade = min(change, 1.0); }
+        daylight.reference = daylight.level;
+    } else {
+        daylight.reference = mix(daylight.reference, daylight.level, 0.02);
+    }
+}
+
+// The probes this frame's slice skips carry over.
+@compute @workgroup_size(8, 8, 1)
+fn fade_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = vec2<i32>(gid.xy);
+    let held = textureLoad(irr_prev, px, 0);
+    textureStore(irr_next, px, vec4f(held.rgb * daylight.fade, held.a));
+}
+
+// How far the daylight has moved since the probe in `slot` last updated, in stops.
+fn daylight_change(slot: u32) -> f32 {
+    let then = textureLoad(vis_prev, visibility_atlas_coord(slot, 3u, 0u), 0).a;
+    return max(abs(log2(daylight.level) - then) - log2(1.0 + DAYLIGHT_STEADY), 0.0);
+}
 
 fn octahedral_decode(uv: vec2<f32>) -> vec3<f32> {
     var f = uv * 2.0 - vec2f(1.0);
@@ -155,10 +228,6 @@ fn relocate(base: u32, offset: vec3<f32>, spacing: f32) -> vec3<f32> {
 const FIREFLY_GAIN: f32 = 2.0;
 const FIREFLY_SHARE: f32 = 0.05;
 
-fn luma(c: vec3<f32>) -> f32 {
-    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tx          = gid.x;
@@ -168,8 +237,9 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     if probe_index == NO_PROBE                      { return; }
     let cell = probe_cell(probe_index);
     let slot = probe_slot(probe_index, cell);
-    let fresh = slot_is_fresh(slot, probe_tag(cell));
-    let hysteresis = select(probe_params.hysteresis, 0.0, fresh);
+    let change = daylight_change(slot);
+    let fresh = slot_is_fresh(slot, probe_tag(cell)) || change > DAYLIGHT_RESTART;
+    let hysteresis = select(probe_params.hysteresis * exp2(-change), 0.0, fresh);
     if tx          >= probe_params.irradiance_texel_size { return; }
     if ty          >= probe_params.irradiance_texel_size { return; }
 
@@ -188,7 +258,7 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
         if !is_finite(radiance) { continue; }
         let w = max(0.0, dot(dir, ray_dir));
         irradiance += radiance * w;
-        if luma(radiance) * w > luma(brightest) { brightest = radiance * w; }
+        if luminance(radiance) * w > luminance(brightest) { brightest = radiance * w; }
         weight_sum += w;
     }
     // A probe without a history has none to hold a lone bright ray against: leave that ray out.
@@ -196,10 +266,10 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     irradiance /= max(weight_sum, 1e-5);
 
     let coord = irradiance_atlas_coord(slot, tx, ty);
-    let prev  = textureLoad(irr_prev, coord, 0).rgb;
+    let prev  = textureLoad(irr_prev, coord, 0).rgb * daylight.fade;
     if !fresh {
-        let bright = luma(irradiance);
-        irradiance *= min(1.0, max(FIREFLY_GAIN * luma(prev) / max(bright, 1e-6), FIREFLY_SHARE));
+        let bright = luminance(irradiance);
+        irradiance *= min(1.0, max(FIREFLY_GAIN * luminance(prev) / max(bright, 1e-6), FIREFLY_SHARE));
     }
     let out   = vec4f(mix(irradiance, prev, hysteresis), 1.0);
     textureStore(irr_next, coord, out);
@@ -230,12 +300,14 @@ fn update_visibility(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir    = octahedral_decode(uv);
     let base   = probe_index * probe_params.rays_per_probe;
 
-    // Texels (0..2, 0) also carry the probe's offset in alpha.
+    // Texels (0..2, 0) also carry the probe's offset in alpha, (3, 0) the daylight it updated in.
     var alpha = 0.0;
     if ty == 0u && tx < 3u {
         let prev_offset = select(probe_offset(slot), vec3f(0.0), fresh);
         let spacing = probe_params.cascades[probe_index / probe_params.probe_count].probe_spacing;
         alpha = relocate(base, prev_offset, spacing)[tx];
+    } else if ty == 0u && tx == 3u {
+        alpha = log2(daylight.level);
     }
 
     var mean_d  = 0.0;

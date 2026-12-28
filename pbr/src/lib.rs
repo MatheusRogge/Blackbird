@@ -110,6 +110,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &mut graph,
             &probe_atlas_outputs,
             &probe_trace_outputs,
+            &light_buffers,
             ShaderAsset::from_raw(include_str!("../shaders/probe_update.wgsl")),
         );
         graph.add_pass(device, probe_update_pass);
