@@ -18,5 +18,5 @@ fn far_sun(pos: vec3<f32>) -> f32 {
     let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
     if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) { return 1.0; }
     let texel = vec2<i32>(uv * vec2f(textureDimensions(t_shadow)));
-    return select(0.0, 1.0, textureLoad(t_shadow, texel, i32(cascade), 0) >= min(ndc.z - sp.bias, 1.0));
+    return select(0.0, 1.0, textureLoad(t_shadow, texel, i32(cascade), 0) >= min(ndc.z - cascade_texel(sp.view_to_shadow[cascade], sp.inv_shadow_map_size).y, 1.0));
 }

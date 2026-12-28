@@ -92,7 +92,13 @@ struct ShadowParams {
     // By `cascade_splits`, then the horizon cascade (all 0 in a scene within the shadow distance).
     view_to_shadow: array<mat4x4<f32>, 5>,
     cascade_splits: vec4<f32>,
-    bias: f32,
     inv_shadow_map_size: f32,
-    _pad: vec2<f32>,
+}
+
+// A texel of a sun cascade's map in metres (x), and the depth in the map of going that far toward
+// the sun (y): the shadow bias, so it follows the map's resolution and not how much depth it spans.
+fn cascade_texel(view_to_shadow: mat4x4<f32>, inv_size: f32) -> vec2<f32> {
+    let rows = transpose(view_to_shadow);
+    let texel = 2.0 * inv_size / length(rows[0].xyz);
+    return vec2f(texel, texel * length(rows[2].xyz));
 }

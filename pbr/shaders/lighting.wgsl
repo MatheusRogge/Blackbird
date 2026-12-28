@@ -1426,10 +1426,13 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
             }
         }
         let sky_shift = select(0.0, through, dot(N, L) < 0.0);
-        let shadow_clip = sp.view_to_shadow[cascade] * vec4<f32>(pos_vs - N_vs * sky_shift, 1.0);
+        // Offset along the normal by the reach of `sky_shadow_pcf`, as `light_shadow` is.
+        let texel = cascade_texel(sp.view_to_shadow[cascade], sp.inv_shadow_map_size);
+        let offset_N = select(N_vs, -N_vs, dot(N, L) < 0.0);
+        let shadow_clip = sp.view_to_shadow[cascade] * vec4<f32>(pos_vs - N_vs * sky_shift + offset_N * (1.5 * texel.x), 1.0);
         let shadow_ndc  = shadow_clip.xyz / shadow_clip.w;
         let shadow_uv   = shadow_ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-        let ref_depth   = shadow_ndc.z - sp.bias;
+        let ref_depth   = shadow_ndc.z - texel.y;
 
         var lit = vec3f(1.0);
         if debug.disable_shadows == 0u && !covered {
@@ -2511,7 +2514,7 @@ fn particle_sky_shadow(pos_vs: vec3<f32>, depth_vs: f32) -> vec3<f32> {
     let clip = sp.view_to_shadow[cascade] * vec4f(pos_vs, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-    let ref_depth = ndc.z - sp.bias;
+    let ref_depth = ndc.z - cascade_texel(sp.view_to_shadow[cascade], sp.inv_shadow_map_size).y;
     if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ref_depth < 0.0 || ref_depth > 1.0 {
         return vec3f(1.0);
     }

@@ -158,9 +158,8 @@ pub struct LocalShadowParams {
 pub struct ShadowParams {
     pub view_to_shadow: [[[f32; 4]; 4]; NUM_CASCADES],
     pub cascade_splits: [f32; NUM_SPLITS],
-    pub bias: f32,
     pub inv_shadow_map_size: f32,
-    pub _pad: [f32; 2],
+    pub _pad: [f32; 3],
 }
 
 pub struct ShadowOutputs {
@@ -1640,7 +1639,7 @@ impl Pass for ShadowPass {
         }
 
         // Cascades only need to reach the farthest scene point, and their depth
-        // range only needs to span the scene, so precision and bias follow the
+        // range only needs to span the scene, so precision follows the
         // scene's scale rather than the camera's far plane.
         let view = camera.view_matrix_at(ctx.origin.offset);
         let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
@@ -1657,7 +1656,7 @@ impl Pass for ShadowPass {
 
         // A scene reaching past the shadow distance splits the first cascades over that distance
         // only, each spanning the depth of the casters under it rather than the whole scene's
-        // (the bias is a share of it), and the last is a coarse map around the camera, redrawn
+        // (for precision), and the last is a coarse map around the camera, redrawn
         // as the camera moves a step, the sun turns or every FAR_REFRESH_FRAMES.
         let shadow_distance = self.debug_flags.read().expect("debug_flags poisoned").shadow_distance as f32;
         let bounded = shadow_far > shadow_distance.max(camera.near * 2.0);
@@ -1883,9 +1882,8 @@ impl Pass for ShadowPass {
         let params = ShadowParams {
             view_to_shadow: view_to_shadow_raw,
             cascade_splits: splits,
-            bias: 0.002,
             inv_shadow_map_size: 1.0 / SHADOW_MAP_SIZE as f32,
-            _pad: [0.0; 2],
+            _pad: [0.0; 3],
         };
         params_buf.write(queue, bytemuck::bytes_of(&params));
     }
