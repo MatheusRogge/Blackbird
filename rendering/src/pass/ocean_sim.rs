@@ -1,0 +1,354 @@
+//! The sea's waves (`ocean::Ocean`, `pbr/shaders/ocean_sim.wgsl`): each frame a spectrum built from
+//! the wind goes through an inverse FFT per cascade into displacement and slope textures, which
+//! `pass::water` draws the tiles picked here with. Does nothing without a sea in view.
+
+use std::sync::{Arc, Mutex, RwLock};
+
+use bytemuck::{Pod, Zeroable};
+use engine_core::world::World;
+
+use crate::{
+    bounds::Frustum,
+    debug_flags::{GBufferView, RenderDebugFlags},
+    graph::{NodeId, RenderGraph},
+    ocean::{self, CASCADE_LENGTHS, MAX_CALM_AREAS, MAX_TILES, Spectrum, WaterDetail},
+    pass::{Pass, PassContext, PassDesc},
+    resource::{ResourceDescriptor, ResourceId},
+    shader::ShaderAsset,
+};
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Texels of FFT lines one workgroup of `cs_fft` does. Mirrors `LINE` in the shader.
+const LINE: u32 = 256;
+/// Far plane (m) for picking tiles: the sea is drawn past the camera's own.
+const TILE_FAR: f32 = 1.0e6;
+/// How far waves reach from the still surface, in significant heights: crests rarely pass 1.
+const REACH: f32 = 1.5;
+
+/// Mirrors `OceanParams` in `wgsl/ocean.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OceanParams {
+    lengths: [f32; 4],
+    band_low: [f32; 4],
+    band_high: [f32; 4],
+    origin_uv: [[f32; 4]; 4],
+    wind: [f32; 4],
+    swell: f32,
+    choppiness: f32,
+    sea_level: f32,
+    unresolved: f32,
+    time: f32,
+    size: u32,
+    cascades: u32,
+    calm_count: u32,
+    calm: [[f32; 4]; MAX_CALM_AREAS],
+}
+
+/// What `water` draws this frame.
+#[derive(Clone)]
+pub(crate) struct OceanFrame {
+    /// Bumped when the views change.
+    pub generation: u64,
+    pub tiles: u32,
+    /// The displacement this frame and the last, then the slopes, a layer per cascade.
+    pub views: [wgpu::TextureView; 3],
+}
+
+pub struct OceanOutputs {
+    pub params_id: ResourceId,
+    pub tiles_id: ResourceId,
+    /// `None` when there is no sea to draw.
+    pub(crate) frame: Arc<Mutex<Option<OceanFrame>>>,
+}
+
+struct Pipelines {
+    spectrum: wgpu::ComputePipeline,
+    animate: wgpu::ComputePipeline,
+    fft: [wgpu::ComputePipeline; 2],
+    assemble: wgpu::ComputePipeline,
+    downsample: wgpu::ComputePipeline,
+}
+
+/// A full view of one of the pass's textures and one of each mip.
+struct Waves {
+    view: wgpu::TextureView,
+    mips: Vec<wgpu::TextureView>,
+}
+
+struct Targets {
+    size: u32,
+    cascades: u32,
+    /// Displacement: this frame's and last frame's, swapped by `current`.
+    displacement: [Waves; 2],
+    slope: Waves,
+    spectrum_group: wgpu::BindGroup,
+    animate_group: wgpu::BindGroup,
+    fft_groups: [wgpu::BindGroup; 2],
+    /// Per `displacement` slot: the assembly's, then each further mip's.
+    texture_groups: [Vec<wgpu::BindGroup>; 2],
+}
+
+pub struct OceanSimPass {
+    node_id: Option<NodeId>,
+    shader: ShaderAsset,
+    debug_flags: Arc<RwLock<RenderDebugFlags>>,
+    params_id: ResourceId,
+    tiles_id: ResourceId,
+    frame: Arc<Mutex<Option<OceanFrame>>>,
+    pipelines: Option<Pipelines>,
+    targets: Option<Targets>,
+    /// What the GPU's spectrum was built from.
+    built: Option<Spectrum>,
+    current: usize,
+    generation: u64,
+    /// Whether the last frame simulated, so that its displacement gives this one's motion.
+    continuous: bool,
+    /// `CameraUniform::time.x`, kept in step (`camera::advance_time`).
+    time: f32,
+}
+
+impl OceanSimPass {
+    pub fn new(graph: &mut RenderGraph, shader: ShaderAsset, debug_flags: Arc<RwLock<RenderDebugFlags>>) -> (Self, OceanOutputs) {
+        let params_id = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
+            size: size_of::<OceanParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let tiles_id = graph.alloc_resource_id(ResourceDescriptor::UploadBuffer {
+            size: (MAX_TILES * size_of::<[f32; 4]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let frame = Arc::new(Mutex::new(None));
+        let pass = Self {
+            node_id: None,
+            shader,
+            debug_flags,
+            params_id,
+            tiles_id,
+            frame: Arc::clone(&frame),
+            pipelines: None,
+            targets: None,
+            built: None,
+            current: 0,
+            generation: 0,
+            continuous: false,
+            time: 0.0,
+        };
+        (pass, OceanOutputs { params_id, tiles_id, frame })
+    }
+
+    fn create_pipelines(&self, device: &wgpu::Device) -> Pipelines {
+        let module = self.shader.compile(device).expect("ocean_sim shader compilation failed");
+        let pipeline = |entry, constants: &[(&str, f64)]| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants, zero_initialize_workgroup_memory: false },
+                cache: None,
+            })
+        };
+        Pipelines {
+            spectrum: pipeline("cs_spectrum", &[]),
+            animate: pipeline("cs_animate", &[]),
+            fft: [0.0, 1.0].map(|axis| pipeline("cs_fft", &[("AXIS", axis)])),
+            assemble: pipeline("cs_assemble", &[]),
+            downsample: pipeline("cs_downsample", &[]),
+        }
+    }
+}
+
+fn waves(device: &wgpu::Device, label: &str, size: u32, cascades: u32) -> Waves {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: cascades },
+        mip_level_count: size.ilog2() + 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = |base_mip_level, mip_level_count| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_mip_level,
+            mip_level_count,
+            ..Default::default()
+        })
+    };
+    Waves { view: view(0, None), mips: (0..=size.ilog2()).map(|level| view(level, Some(1))).collect() }
+}
+
+fn create_targets(device: &wgpu::Device, pipelines: &Pipelines, params: wgpu::BindingResource<'_>, size: u32, cascades: u32) -> Targets {
+    let cells = u64::from(size * size * cascades);
+    let storage = |label, stride| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: cells * stride,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    };
+    let spectrum = storage("ocean_spectrum", 16);
+    let signals = storage("ocean_signals", 32);
+    let displacement = [0, 1].map(|_| waves(device, "ocean_displacement", size, cascades));
+    let slope = waves(device, "ocean_slope", size, cascades);
+
+    let group = |pipeline: &wgpu::ComputePipeline, entries: &[(u32, wgpu::BindingResource<'_>)]| {
+        let entries: Vec<_> = entries.iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding: *binding, resource: resource.clone() }).collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ocean_sim"), layout: &pipeline.get_bind_group_layout(0), entries: &entries })
+    };
+    let view = wgpu::BindingResource::TextureView;
+    let (params, spectrum, signals) = ((0, params), (1, spectrum.as_entire_binding()), (2, signals.as_entire_binding()));
+    let texture_groups = [0, 1].map(|slot: usize| {
+        let displacement = &displacement[slot].mips;
+        let mut groups =
+            vec![group(&pipelines.assemble, &[params.clone(), signals.clone(), (3, view(&displacement[0])), (4, view(&slope.mips[0]))])];
+        groups.extend((1..displacement.len()).map(|level| {
+            let (from, to) = (level - 1, level);
+            let entries = [(3, view(&displacement[to])), (4, view(&slope.mips[to])), (5, view(&displacement[from])), (6, view(&slope.mips[from]))];
+            group(&pipelines.downsample, &entries)
+        }));
+        groups
+    });
+    Targets {
+        size,
+        cascades,
+        spectrum_group: group(&pipelines.spectrum, &[params.clone(), spectrum.clone()]),
+        animate_group: group(&pipelines.animate, &[params.clone(), spectrum, signals.clone()]),
+        fft_groups: [0, 1].map(|axis: usize| group(&pipelines.fft[axis], &[params.clone(), signals.clone()])),
+        texture_groups,
+        displacement,
+        slope,
+    }
+}
+
+impl PassDesc for OceanSimPass {
+    fn name(&self) -> &'static str {
+        "ocean_sim"
+    }
+
+    fn reads(&self) -> Vec<ResourceId> {
+        vec![]
+    }
+
+    fn writes(&self) -> Vec<ResourceId> {
+        vec![self.params_id, self.tiles_id]
+    }
+}
+
+impl Pass for OceanSimPass {
+    fn bind_node_id(&mut self, node_id: NodeId) {
+        self.node_id = Some(node_id);
+    }
+
+    fn execute(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &PassContext<'_>,
+        world: &World,
+    ) {
+        let shared = Arc::clone(&self.frame);
+        let mut frame = shared.lock().expect("ocean frame poisoned");
+        *frame = None;
+        let continuous = std::mem::take(&mut self.continuous);
+        let Some(camera) = crate::camera::active(world) else { return };
+        self.time = crate::pass::camera::advance_time(self.time, camera);
+        let Some(sea) = ocean::active(world) else { return };
+        let (Some(params_buffer), Some(tiles_buffer)) = (ctx.buffers.get(&self.params_id), ctx.buffers.get(&self.tiles_id)) else { return };
+
+        if self.pipelines.is_none() {
+            self.pipelines = Some(self.create_pipelines(device));
+        }
+        let Some(pipelines) = &self.pipelines else { return };
+        let detail = {
+            let flags = self.debug_flags.read().expect("debug_flags poisoned");
+            if flags.view != GBufferView::Lit {
+                return;
+            }
+            WaterDetail::new(flags.water_detail)
+        };
+
+        let spectrum = Spectrum::new(sea, world, detail);
+        let (w, h) = ctx.surface_size;
+        let far = crate::camera::Camera { far: TILE_FAR, ..camera.clone() };
+        let frustum = Frustum::new(far.view_proj_matrix_at(ctx.origin.offset, w as f32 / h as f32));
+        let reach = REACH * spectrum.significant_height() * sea.choppiness.max(1.0);
+        let tiles = ocean::tiles(camera.eye, &ctx.origin, sea.sea_level, detail.cell, reach, &frustum);
+        if tiles.is_empty() {
+            return;
+        }
+        tiles_buffer.write(queue, bytemuck::cast_slice(&tiles));
+
+        let mut continuous = continuous;
+        if self.targets.as_ref().is_none_or(|t| (t.size, t.cascades) != (detail.size, detail.cascades)) {
+            self.targets = Some(create_targets(device, pipelines, params_buffer.binding(), detail.size, detail.cascades));
+            self.built = None;
+            self.generation += 1;
+            continuous = false;
+        }
+        let Some(targets) = &self.targets else { return };
+
+        let bands: [[f32; 2]; 4] = std::array::from_fn(|c| if c < detail.cascades as usize { spectrum.band(c) } else { [0.0; 2] });
+        let mut calm = [[0.0; 4]; MAX_CALM_AREAS];
+        for (slot, area) in calm.iter_mut().zip(&sea.calm) {
+            let (x, z) = (area.center[0] - ctx.origin.offset.x, area.center[1] - ctx.origin.offset.z);
+            *slot = [x as f32, z as f32, area.radius.max(0.01), area.waves.clamp(0.0, 1.0)];
+        }
+        let params = OceanParams {
+            lengths: CASCADE_LENGTHS,
+            band_low: bands.map(|b| b[0]),
+            band_high: bands.map(|b| b[1]),
+            origin_uv: CASCADE_LENGTHS.map(|length| {
+                let [x, z] = ocean::origin_uv(&ctx.origin, length);
+                [x, z, 0.0, 0.0]
+            }),
+            wind: [spectrum.direction[0], spectrum.direction[1], spectrum.peak, spectrum.alpha],
+            swell: spectrum.swell,
+            choppiness: sea.choppiness.max(0.0),
+            sea_level: sea.sea_level,
+            unresolved: spectrum.unresolved_slope(),
+            time: self.time,
+            size: detail.size,
+            cascades: detail.cascades,
+            calm_count: sea.calm.len().min(MAX_CALM_AREAS) as u32,
+            calm,
+        };
+        params_buffer.write(queue, bytemuck::bytes_of(&params));
+
+        self.current = 1 - self.current;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ocean_sim"), timestamp_writes: None });
+        let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, groups: [u32; 3]| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        };
+        let grid = |size: u32| [size.div_ceil(8), size.div_ceil(8), detail.cascades];
+        if self.built != Some(spectrum) {
+            run(&pipelines.spectrum, &targets.spectrum_group, grid(detail.size));
+            self.built = Some(spectrum);
+        }
+        run(&pipelines.animate, &targets.animate_group, grid(detail.size));
+        for (pipeline, group) in pipelines.fft.iter().zip(&targets.fft_groups) {
+            run(pipeline, group, [detail.size * detail.size * detail.cascades / LINE, 1, 1]);
+        }
+        for (level, group) in targets.texture_groups[self.current].iter().enumerate() {
+            run(if level == 0 { &pipelines.assemble } else { &pipelines.downsample }, group, grid(detail.size >> level));
+        }
+        drop(pass);
+
+        let now = &targets.displacement[self.current].view;
+        let before = if continuous { &targets.displacement[1 - self.current].view } else { now };
+        *frame = Some(OceanFrame {
+            // The two orders of the displacement textures, and a first frame's lone one, apart.
+            generation: self.generation * 4 + self.current as u64 + 2 * u64::from(!continuous),
+            tiles: tiles.len() as u32,
+            views: [now.clone(), before.clone(), targets.slope.view.clone()],
+        });
+        self.continuous = true;
+    }
+}

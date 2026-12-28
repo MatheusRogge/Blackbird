@@ -13,9 +13,10 @@ use rendering::{
         cluster_assignment::ClusterAssignmentPass,
         debug_overlay::DebugOverlayPass,
         fullscreen::{FullscreenInput, FullscreenPass},
-        gbuffer::GBufferPass,
+        gbuffer::{GBufferOutputs, GBufferPass},
         light_upload::LightUploadPass,
         lighting::LightingPass,
+        ocean_sim::OceanSimPass,
         particle_sim::ParticleSimPass,
         particles::ParticlesPass,
         distant_lights::DistantLightsPass,
@@ -39,6 +40,7 @@ use rendering::{
         shadow::ShadowPass,
         sky::SkyPass,
         transparent::TransparentPass,
+        water::WaterPass,
     },
     renderer::RenderGraphBuilder,
     resource::ResourceId,
@@ -186,7 +188,30 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             ShaderAsset::from_raw(include_str!("../shaders/sss.wgsl")),
             Arc::clone(&debug_flags),
         );
+        let sss_uniform_id = sss_pass.uniform_id;
         graph.add_pass(device, sss_pass);
+
+        let (ocean_pass, ocean_outputs) =
+            OceanSimPass::new(&mut graph, ShaderAsset::from_raw(include_str!("../shaders/ocean_sim.wgsl")), Arc::clone(&debug_flags));
+        graph.add_pass(device, ocean_pass);
+        let (water_pass, water_outputs) = WaterPass::new(
+            &mut graph,
+            &ocean_outputs,
+            &gbuffer_outputs,
+            &ao_outputs,
+            &lighting_outputs,
+            sss_uniform_id,
+            &cluster_outputs,
+            &light_buffers,
+            &shadow_outputs,
+            &probe_atlas_outputs,
+            camera_buffer_id,
+            &reflection_outputs,
+            lighting.clone(),
+        );
+        graph.add_pass(device, water_pass);
+        // What is in view, the sea included, for the passes that don't need the opaque scene alone.
+        let visible = GBufferOutputs { depth_id: water_outputs.depth_id, velocity_id: water_outputs.velocity_id, ..gbuffer_outputs };
 
         let (fog_volume_pass, fog_volume_id) = FogVolumePass::new(
             &mut graph,
@@ -204,7 +229,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
 
         let (far_beams_pass, far_beams_id) = FarBeamsPass::new(
             &mut graph,
-            gbuffer_outputs.depth_id,
+            visible.depth_id,
             &lighting_outputs,
             &cluster_outputs,
             &light_buffers,
@@ -294,6 +319,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
                 FullscreenInput::Color(far_beams_id),
                 FullscreenInput::Color(light_buffers.sky_panorama_id),
                 FullscreenInput::DepthArray(shadow_outputs.shadow_map_id),
+                FullscreenInput::Depth(visible.depth_id),
             ],
             vec![
                 lighting_outputs.debug_flags_id,
@@ -311,7 +337,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (transparent_pass, transparent_id) = TransparentPass::new(
             &mut graph,
             composite_id,
-            &gbuffer_outputs,
+            &visible,
             &ao_outputs,
             &lighting_outputs,
             &bvh_outputs,
@@ -331,8 +357,8 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (particle_sim_pass, particle_outputs) =
             ParticleSimPass::new(
                 &mut graph,
-                gbuffer_outputs.depth_id,
-                gbuffer_outputs.normal_id,
+                visible.depth_id,
+                visible.normal_id,
                 camera_buffer_id,
                 &shadow_outputs,
                 ShaderAsset::from_raw(include_str!("../shaders/particle_sim.wgsl")),
@@ -344,7 +370,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
             &mut graph,
             transparent_id,
             &particle_outputs,
-            &gbuffer_outputs,
+            &visible,
             &lighting_outputs,
             &cluster_outputs,
             &light_buffers,
@@ -360,7 +386,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         let (distant_lights_pass, distant_lights_id) = DistantLightsPass::new(
             &mut graph,
             particles_id,
-            gbuffer_outputs.depth_id,
+            visible.depth_id,
             camera_buffer_id,
             Arc::clone(&exposure),
             Arc::clone(&debug_flags),
@@ -368,14 +394,14 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         graph.add_pass(device, distant_lights_pass);
         graph.add_pass(device, ExposurePass::new(distant_lights_id, Arc::clone(&exposure)));
 
-        let (taa_pass, taa_id) = TaaPass::new(&mut graph, distant_lights_id, gbuffer_outputs.depth_id, gbuffer_outputs.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
+        let (taa_pass, taa_id) = TaaPass::new(&mut graph, distant_lights_id, visible.depth_id, visible.velocity_id, camera_buffer_id, Arc::clone(&debug_flags));
         graph.add_pass(device, taa_pass);
 
         let (motion_blur_pass, motion_blur_id) = MotionBlurPass::new(
             &mut graph,
             taa_id,
-            gbuffer_outputs.depth_id,
-            gbuffer_outputs.velocity_id,
+            visible.depth_id,
+            visible.velocity_id,
             camera_buffer_id,
             ShaderAsset::from_raw(include_str!("../shaders/motion_blur.wgsl")),
             Arc::clone(&debug_flags),
@@ -383,7 +409,7 @@ impl RenderGraphBuilder for RenderGraphPBRBuilder {
         graph.add_pass(device, motion_blur_pass);
 
         let (dof_pass, dof_id) =
-            DofPass::new(&mut graph, motion_blur_id, gbuffer_outputs.depth_id, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/dof.wgsl")));
+            DofPass::new(&mut graph, motion_blur_id, visible.depth_id, camera_buffer_id, ShaderAsset::from_raw(include_str!("../shaders/dof.wgsl")));
         graph.add_pass(device, dof_pass);
 
         let (bloom_pass, bloom_id) =

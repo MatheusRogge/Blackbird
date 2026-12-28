@@ -1,0 +1,46 @@
+// The sea (rendering::ocean): shared by its simulation (ocean_sim.wgsl) and its drawing
+// (lighting.wgsl's vs_water / fs_water).
+
+const MAX_CALM_AREAS: u32 = 8u;
+// Mirrors rendering::ocean::TILE_QUADS and TILE_RANGE.
+const OCEAN_TILE_QUADS: u32 = 32u;
+const OCEAN_TILE_RANGE: f32 = 4.0;
+// Between these shares of its range a tile's vertices slide onto the next level's: after the last
+// point where a finer tile can meet it, (range / 2 + √2) sides, and done before a coarser one does.
+const OCEAN_MORPH_START: f32 = 0.86;
+const OCEAN_MORPH_LENGTH: f32 = 0.13;
+
+// Mirrors rendering::pass::ocean_sim::OceanParams.
+struct OceanParams {
+    // Metres each cascade's patch spans.
+    lengths:    vec4<f32>,
+    // The wavenumbers (rad/m) each cascade holds: from band_low up to band_high.
+    band_low:   vec4<f32>,
+    band_high:  vec4<f32>,
+    // xy: where each patch starts under the render origin, in patches.
+    origin_uv:  array<vec4<f32>, 4>,
+    // xy: toward which the wind blows (world x, z); z: the peak's angular frequency; w: Phillips' constant.
+    wind:       vec4<f32>,
+    swell:      f32,
+    choppiness: f32,
+    sea_level:  f32,
+    // Mean squared slope of the ripples too fine for the cascades.
+    unresolved: f32,
+    // World seconds, wrapping hourly as CameraUniform::time does.
+    time:       f32,
+    size:       u32,
+    cascades:   u32,
+    calm_count: u32,
+    // xy: centre (origin-relative x, z), z: radius, w: share of the waves left.
+    calm:       array<vec4<f32>, MAX_CALM_AREAS>,
+}
+
+// The share of the open sea's waves at `x` (origin-relative x, z).
+fn ocean_shelter(ocean: OceanParams, x: vec2<f32>) -> f32 {
+    var share = 1.0;
+    for (var i = 0u; i < ocean.calm_count; i++) {
+        let area = ocean.calm[i];
+        share = min(share, mix(area.w, 1.0, smoothstep(0.67, 1.0, distance(x, area.xy) / area.z)));
+    }
+    return share;
+}

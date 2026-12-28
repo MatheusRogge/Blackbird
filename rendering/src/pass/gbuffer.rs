@@ -17,6 +17,7 @@ use crate::{
 
 pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 
+#[derive(Clone, Copy)]
 pub struct GBufferOutputs {
     pub albedo_id: ResourceId,
     pub normal_id: ResourceId,
@@ -101,12 +102,12 @@ impl GBufferPass {
 
         let velocity_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: VELOCITY_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         });
 
         let depth_id = graph.alloc_resource_id(ResourceDescriptor::ScreenTexture {
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         });
 
         let outputs = GBufferOutputs {

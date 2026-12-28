@@ -36,7 +36,7 @@ impl ShaderAsset {
 }
 
 /// WGSL shared between shaders, mirroring the Rust structs and constants in this crate.
-const MODULES: [(&str, &str); 13] = [
+const MODULES: [(&str, &str); 14] = [
     ("bvh", include_str!("wgsl/bvh.wgsl")),
     ("camera", include_str!("wgsl/camera.wgsl")),
     ("debug_flags", include_str!("wgsl/debug_flags.wgsl")),
@@ -45,6 +45,7 @@ const MODULES: [(&str, &str); 13] = [
     ("local_shadows", include_str!("wgsl/local_shadows.wgsl")),
     ("math", include_str!("wgsl/math.wgsl")),
     ("model", include_str!("wgsl/model.wgsl")),
+    ("ocean", include_str!("wgsl/ocean.wgsl")),
     ("particles", include_str!("wgsl/particles.wgsl")),
     ("probes", include_str!("wgsl/probes.wgsl")),
     ("sky", include_str!("wgsl/sky.wgsl")),

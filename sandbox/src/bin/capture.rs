@@ -38,6 +38,7 @@
 //!   --render-scale P     render at P % of --size and upscale (default 100)
 //!   --shadowed-lights N  local lights that cast shadows, up to 32 (default 32)
 //!   --shadow-distance M  metres the sun's sharp cascades reach (default 400)
+//!   --water-detail N     how fine the sea is (0-3, default 3)
 //!   --trace-simplification P  percent still meshes are simplified by for ray tracing (0-200, default 100; 0: in full)
 //!   --point x,y,z,I[,r]  add a white point light of I candela (range 10), source radius r (default 0)
 //!   --reloads N          unload and reload the scene N times first, like an editor hot reload
@@ -69,6 +70,7 @@ use engine::rendering::light::{AreaLight, PointLight, SkyLight, SpotLight};
 use engine::rendering::environment::{TimeOfDay, Weather, WeatherKind, WeatherState};
 use engine::rendering::mesh::Mesh;
 use engine::rendering::particles::ParticleEmitter;
+use engine::rendering::ocean::Ocean;
 use engine::rendering::terrain::Terrain;
 use engine::profiling;
 use engine::rendering::{FrameStats, PassStats, ScopeStats};
@@ -253,6 +255,7 @@ fn parse_args() -> Result<Options> {
             "--shadowed-lights" => flags.max_shadowed_lights = value()?.parse()?,
             "--shadow-distance" => flags.shadow_distance = value()?.parse()?,
             "--trace-simplification" => flags.trace_simplification = value()?.parse()?,
+            "--water-detail" => flags.water_detail = value()?.parse()?,
             "--view" => {
                 flags.view = match value()?.as_str() {
                     "lit" => GBufferView::Lit,
@@ -422,6 +425,7 @@ fn clear_scene(world: &mut World) {
     remove::<SkyLight>(world);
     remove::<ParticleEmitter>(world);
     remove::<Terrain>(world);
+    remove::<Ocean>(world);
 }
 
 /// Swaps `scene`'s far cells for their HLODs and back, as the player does every tick.

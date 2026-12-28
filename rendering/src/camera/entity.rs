@@ -3,6 +3,7 @@ use ultraviolet::{DVec3, Mat4, Vec3, projection};
 
 use crate::origin::{dvec3, vec3};
 
+#[derive(Clone)]
 pub struct Camera {
     pub up: Vec3,
     /// World position, in f64 so it stays precise far from the world's origin.

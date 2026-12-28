@@ -44,7 +44,7 @@ pub struct SssPass {
     material_id: ResourceId,
     params_id: ResourceId,
     camera_buffer_id: ResourceId,
-    uniform_id: ResourceId,
+    pub uniform_id: ResourceId,
     shader: ShaderAsset,
     debug_flags: Arc<RwLock<RenderDebugFlags>>,
     pipelines: Option<Pipelines>,
@@ -52,7 +52,8 @@ pub struct SssPass {
 }
 
 impl SssPass {
-    /// Writes into `lighting.lit_id`, which readers then get after this pass.
+    /// Writes into `lighting.lit_id`, which readers then get after this pass. A later pass that writes
+    /// into it too must read `uniform_id`, to come after this one.
     pub fn new(
         graph: &mut RenderGraph,
         lighting: &LightingOutputs,

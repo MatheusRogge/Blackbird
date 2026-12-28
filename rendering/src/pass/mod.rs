@@ -17,6 +17,7 @@ pub mod lighting;
 pub mod material;
 pub mod mipmap;
 pub mod motion_blur;
+pub mod ocean_sim;
 pub mod particle_sim;
 pub mod particles;
 pub mod present;
@@ -36,6 +37,7 @@ pub mod shadow_pages;
 pub mod sss;
 pub mod taa;
 pub mod transparent;
+pub mod water;
 
 use crate::{
     arena::{BufferRange, FrameArena, GeometryArena},

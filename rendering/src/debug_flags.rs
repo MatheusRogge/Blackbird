@@ -199,6 +199,8 @@ pub struct RenderDebugFlags {
     pub far_fog_steps: u32,
     /// Percent of `bvh_upload`'s built-in simplification of still meshes (0–200; 0: traced in full).
     pub trace_simplification: u32,
+    /// How fine the sea is (0–3, `ocean::WaterDetail`).
+    pub water_detail: u32,
 }
 
 impl Default for RenderDebugFlags {
@@ -266,6 +268,7 @@ impl Default for RenderDebugFlags {
             cloud_shadow_interval: 4,
             far_fog_steps: 12,
             trace_simplification: 100,
+            water_detail: 3,
         }
     }
 }
@@ -345,6 +348,7 @@ impl RenderDebugFlags {
         self.cloud_shadow_interval = p.cloud_shadow_interval;
         self.far_fog_steps = p.far_fog_steps;
         self.trace_simplification = p.trace_simplification;
+        self.water_detail = p.water_detail;
     }
 
     pub fn to_gpu(&self) -> DebugFlagsGpu {
@@ -396,6 +400,7 @@ mod tests {
             cloud_shadow_interval: f.cloud_shadow_interval,
             far_fog_steps: f.far_fog_steps,
             trace_simplification: f.trace_simplification,
+            water_detail: f.water_detail,
             // Not a render flag: the player reads it from the preset.
             ..*f.presets.get(f.quality)
         }

@@ -1,0 +1,314 @@
+//! The scene's sea: an `Ocean` entity whose waves come from the wind (`pass::ocean_sim`) and are
+//! drawn by `pass::water`. Here: the wave spectrum's shape, and which grid tiles draw the surface.
+
+use engine_core::{entity::Entity, world::World};
+use ultraviolet::{DVec3, Vec3};
+
+use crate::{bounds::Aabb, bounds::Frustum, origin::RenderOrigin};
+
+/// Most `Ocean::calm` areas that apply. Mirrors `MAX_CALM_AREAS` in `wgsl/ocean.wgsl`.
+pub const MAX_CALM_AREAS: usize = 8;
+/// Metres each cascade's patch of waves spans before it repeats, unrelated so the repeats don't line up.
+pub(crate) const CASCADE_LENGTHS: [f32; 4] = [250.0, 37.0, 7.0, 1.7];
+/// Each cascade hands over to the next at the wave that fits this many times in the next's patch.
+const HANDOVER_WAVES: f32 = 6.0;
+/// Quads along each side of a tile. Mirrors `OCEAN_TILE_QUADS` in `wgsl/ocean.wgsl`.
+pub(crate) const TILE_QUADS: u32 = 32;
+/// A tile is drawn, not its parent, up to this many of its sides from the camera. Mirrors
+/// `OCEAN_TILE_RANGE` in the WGSL.
+const TILE_RANGE: f32 = 4.0;
+/// Metres to which the surface is drawn, at least: past the horizon from anywhere near the sea.
+const VIEW_DISTANCE: f32 = 128_000.0;
+/// Most tiles drawn; the rest of a frame's (there are at most a few hundred) would be left out.
+pub(crate) const MAX_TILES: usize = 2048;
+
+const GRAVITY: f32 = 9.81;
+
+/// A level sea to the horizon. The first one in the world applies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ocean {
+    /// World height (m) of the still water.
+    pub sea_level: f32,
+    /// m/s, and degrees from world +X toward +Z it blows toward; `None` takes the weather's
+    /// (steady, without its gusts), so the sea rises with a storm.
+    pub wind_speed: Option<f32>,
+    pub wind_direction: Option<f32>,
+    /// Metres of open water the wind has blown over: more makes higher, longer waves.
+    pub fetch: f32,
+    /// 0..1: how far the long waves line up into parallel crests, as swell from afar does.
+    pub swell: f32,
+    /// How much crests sharpen: 0 = round, 1 = natural; much more folds the surface through itself.
+    pub choppiness: f32,
+    /// Sheltered water. Where areas overlap the calmest wins; the first `MAX_CALM_AREAS` apply.
+    pub calm: Vec<CalmArea>,
+}
+
+/// A circle of water whose waves are lower than the open sea's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalmArea {
+    /// World x and z.
+    pub center: [f64; 2],
+    /// Metres; the waves grow back to full over its outer third.
+    pub radius: f32,
+    /// Share of the open sea's wave height left inside: 0 is a mirror.
+    pub waves: f32,
+}
+
+impl Default for Ocean {
+    fn default() -> Self {
+        Self { sea_level: 0.0, wind_speed: None, wind_direction: None, fetch: 100_000.0, swell: 0.2, choppiness: 1.0, calm: Vec::new() }
+    }
+}
+
+impl Entity for Ocean {
+    fn tick(&mut self, _delta: f32) {}
+}
+
+pub(crate) fn active(world: &World) -> Option<&Ocean> {
+    world.get_entities::<Ocean>().first().copied()
+}
+
+/// Wind (m/s) without a `Weather` or a value of the ocean's own.
+const DEFAULT_WIND: f32 = 8.0;
+
+/// What of an ocean's waves the GPU's spectrum depends on: a change rebuilds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Spectrum {
+    /// Toward which the wind blows, world x and z.
+    pub direction: [f32; 2],
+    /// JONSWAP's peak angular frequency (rad/s) and Phillips constant.
+    pub peak: f32,
+    pub alpha: f32,
+    pub swell: f32,
+    /// Texels along each side of a cascade, and how many cascades.
+    pub size: u32,
+    pub cascades: u32,
+}
+
+impl Spectrum {
+    pub fn new(ocean: &Ocean, world: &World, detail: WaterDetail) -> Self {
+        let weather = crate::environment::mean_wind(world);
+        let speed = ocean.wind_speed.or(weather.map(|w| w.0)).unwrap_or(DEFAULT_WIND).max(0.1);
+        let direction = ocean.wind_direction.or(weather.map(|w| w.1)).unwrap_or(0.0).to_radians();
+        let fetch = ocean.fetch.max(1.0);
+        // Hasselmann 1973, no longer than the waves of a sea the wind has nothing left to give
+        // (Pierson-Moskowitz), which light winds reach in any fetch.
+        let peak = (22.0 * (GRAVITY * GRAVITY / (speed * fetch)).cbrt()).max(0.855 * GRAVITY / speed);
+        let alpha = (0.076 * (speed * speed / (fetch * GRAVITY)).powf(0.22)).max(0.0081);
+        Self { direction: [direction.cos(), direction.sin()], peak, alpha, swell: ocean.swell.clamp(0.0, 1.0), size: detail.size, cascades: detail.cascades }
+    }
+
+    /// The wavenumbers (rad/m) cascade `c` holds.
+    pub fn band(&self, c: usize) -> [f32; 2] {
+        let handover = |c: usize| HANDOVER_WAVES * std::f32::consts::TAU / CASCADE_LENGTHS[c];
+        let low = if c == 0 { 0.0 } else { handover(c) };
+        // Short of the grid's own limit, where waves have barely two texels each.
+        let limit = 0.8 * std::f32::consts::PI * self.size as f32 / CASCADE_LENGTHS[c];
+        [low, if c + 1 < self.cascades as usize { handover(c + 1).min(limit) } else { limit }]
+    }
+
+    /// Mean height (m) of the highest third of the waves: 4 × the spectrum's standard deviation.
+    pub fn significant_height(&self) -> f32 {
+        // ∫ α g² ω⁻⁵ exp(−1.25 (ωp/ω)⁴) = α g² / (5 ωp⁴), and JONSWAP's peak adds about half.
+        4.0 * (1.5 * self.alpha * GRAVITY * GRAVITY / (5.0 * self.peak.powi(4))).sqrt()
+    }
+
+    /// Mean squared slope of the ripples finer than the finest cascade, down to those the water's
+    /// own surface tension smooths out.
+    pub fn unresolved_slope(&self) -> f32 {
+        let finest = self.band(self.cascades as usize - 1)[1];
+        self.alpha * 0.5 * (370.0 / finest).ln().max(0.0)
+    }
+}
+
+/// `RenderDebugFlags::water_detail` as what it stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WaterDetail {
+    pub size: u32,
+    pub cascades: u32,
+    /// Metres between the finest tiles' vertices.
+    pub cell: f32,
+}
+
+impl WaterDetail {
+    pub fn new(level: u32) -> Self {
+        let (size, cascades, cell) = match level {
+            0 => (128, 2, 1.0),
+            1 => (128, 3, 0.5),
+            2 => (256, 3, 0.25),
+            _ => (256, 4, 0.25),
+        };
+        Self { size, cascades, cell }
+    }
+}
+
+/// The tiles that draw a sea at `sea_level` seen from `eye`: x and z of each one's corner relative
+/// to the render origin, metres between its vertices, 0. A quadtree on a world grid, finer toward
+/// the camera; `reach` is how far (m) waves move the surface, and `frustum` takes origin-relative
+/// positions.
+pub(crate) fn tiles(eye: DVec3, origin: &RenderOrigin, sea_level: f32, cell: f32, reach: f32, frustum: &Frustum) -> Vec<[f32; 4]> {
+    let mut side = f64::from(cell * TILE_QUADS as f32);
+    while side * f64::from(TILE_RANGE) < f64::from(VIEW_DISTANCE) {
+        side *= 2.0;
+    }
+    let mut out = Vec::new();
+    let reach_tiles = TILE_RANGE.ceil() as i64;
+    let (cx, cz) = ((eye.x / side).floor() as i64, (eye.z / side).floor() as i64);
+    let view = View { eye, origin, sea_level, finest: f64::from(cell * TILE_QUADS as f32), reach, frustum };
+    for z in cz - reach_tiles..=cz + reach_tiles {
+        for x in cx - reach_tiles..=cx + reach_tiles {
+            view.add([x as f64 * side, z as f64 * side], side, &mut out);
+        }
+    }
+    out.truncate(MAX_TILES);
+    out
+}
+
+struct View<'a> {
+    eye: DVec3,
+    origin: &'a RenderOrigin,
+    sea_level: f32,
+    finest: f64,
+    reach: f32,
+    frustum: &'a Frustum,
+}
+
+impl View<'_> {
+    fn add(&self, corner: [f64; 2], side: f64, out: &mut Vec<[f32; 4]>) {
+        let min = self.origin.point(DVec3::new(corner[0], f64::from(self.sea_level), corner[1]));
+        let bounds = Aabb { min: min - Vec3::broadcast(self.reach), max: min + Vec3::new(side as f32, 0.0, side as f32) + Vec3::broadcast(self.reach) };
+        if self.frustum.excludes(&bounds) {
+            return;
+        }
+        // The next finer level reaches this far; past it, its vertices already lie on this one's.
+        if side > self.finest && self.distance(corner, side) < 0.5 * side * f64::from(TILE_RANGE) {
+            let half = 0.5 * side;
+            for (x, z) in [(0.0, 0.0), (half, 0.0), (0.0, half), (half, half)] {
+                self.add([corner[0] + x, corner[1] + z], half, out);
+            }
+        } else {
+            out.push([min.x, min.z, (side / f64::from(TILE_QUADS)) as f32, 0.0]);
+        }
+    }
+
+    /// From the camera to the nearest point of the still tile.
+    fn distance(&self, corner: [f64; 2], side: f64) -> f64 {
+        let away = |eye: f64, low: f64| (low - eye).max(eye - (low + side)).max(0.0);
+        let (x, y, z) = (away(self.eye.x, corner[0]), self.eye.y - f64::from(self.sea_level), away(self.eye.z, corner[1]));
+        (x * x + y * y + z * z).sqrt()
+    }
+}
+
+/// Where a cascade's patch starts under the render origin, in patches: added to an origin-relative
+/// position over the patch's length, it leaves the waves in place when the origin moves.
+pub(crate) fn origin_uv(origin: &RenderOrigin, length: f32) -> [f32; 2] {
+    let uv = |v: f64| (v / f64::from(length)).rem_euclid(1.0) as f32;
+    [uv(origin.offset.x), uv(origin.offset.z)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A view that sees everything.
+    fn everywhere() -> Frustum {
+        let zero = ultraviolet::Vec4::zero();
+        Frustum::new(ultraviolet::Mat4::new(zero, zero, zero, ultraviolet::Vec4::new(0.0, 0.0, 0.5, 1.0)))
+    }
+
+    #[test]
+    fn tiles_cover_the_sea_once_and_neighbours_differ_by_one_level() {
+        let origin = RenderOrigin { offset: DVec3::new(1024.0, 0.0, -512.0), generation: 1 };
+        let eye = DVec3::new(1200.3, 6.0, -700.9);
+        let tiles = tiles(eye, &origin, 0.0, 0.25, 2.0, &everywhere());
+        assert!(tiles.len() < MAX_TILES, "{} tiles", tiles.len());
+        let at = |x: f32, z: f32| {
+            let mut found = tiles.iter().filter(|t| {
+                let side = t[2] * TILE_QUADS as f32;
+                x >= t[0] && x < t[0] + side && z >= t[1] && z < t[1] + side
+            });
+            let tile = found.next().unwrap_or_else(|| panic!("no tile at {x}, {z}"));
+            assert!(found.next().is_none(), "two tiles at {x}, {z}");
+            tile[2]
+        };
+        let eye = origin.point(eye);
+        assert_eq!(at(eye.x, eye.z), 0.25);
+        for t in &tiles {
+            let side = t[2] * TILE_QUADS as f32;
+            for (x, z) in [(t[0] - 0.01, t[1] + 0.5 * side), (t[0] + side + 0.01, t[1] + 0.5 * side)] {
+                if (x - eye.x).hypot(z - eye.z) < 20_000.0 {
+                    let ratio = at(x, z) / t[2];
+                    assert!((0.5..=2.0).contains(&ratio), "{} beside {}", at(x, z), t[2]);
+                }
+            }
+        }
+    }
+
+    /// `vs_water`'s morph: how far a tile's vertices at `(x, z)` have moved to the next level's.
+    fn morph(eye: Vec3, x: f32, z: f32, cell: f32) -> f32 {
+        const START: f32 = 0.86;
+        const LENGTH: f32 = 0.13;
+        let away = (Vec3::new(x, 0.0, z) - eye).mag();
+        ((away / (cell * TILE_QUADS as f32 * TILE_RANGE) - START) / LENGTH).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn tiles_of_two_levels_meet_without_cracks() {
+        let origin = RenderOrigin::default();
+        for eye in [Vec3::new(3.0, 5.0, 11.0), Vec3::new(-77.7, 40.0, 140.2), Vec3::new(0.0, 300.0, 0.0)] {
+            let tiles = tiles(crate::origin::dvec3(eye), &origin, 0.0, 0.25, 2.0, &everywhere());
+            let mut met = 0;
+            for fine in &tiles {
+                let side = fine[2] * TILE_QUADS as f32;
+                for coarse in tiles.iter().filter(|t| t[2] == 2.0 * fine[2]) {
+                    for i in 0..=TILE_QUADS {
+                        let along = i as f32 * fine[2];
+                        for (x, z) in [(0.0, along), (side, along), (along, 0.0), (along, side)].map(|(x, z)| (fine[0] + x, fine[1] + z)) {
+                            if (coarse[0]..=coarse[0] + 2.0 * side).contains(&x) && (coarse[1]..=coarse[1] + 2.0 * side).contains(&z) {
+                                assert_eq!((morph(eye, x, z, fine[2]), morph(eye, x, z, coarse[2])), (1.0, 0.0), "at {x}, {z} from {eye:?}");
+                                met += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(met > 100, "{met} shared points");
+        }
+    }
+
+    #[test]
+    fn waves_stay_put_when_the_origin_moves() {
+        for length in CASCADE_LENGTHS {
+            let at = |offset: f64| {
+                let origin = RenderOrigin { offset: DVec3::new(offset, 0.0, 0.0), generation: 0 };
+                let x = origin.point(DVec3::new(98_765.4, 0.0, 0.0)).x;
+                (x / length + origin_uv(&origin, length)[0]).rem_euclid(1.0)
+            };
+            let moved = (at(98_304.0) - at(98_816.0)).abs();
+            assert!(moved.min(1.0 - moved) < 1e-3, "patch of {length} m moved by {moved}");
+        }
+    }
+
+    #[test]
+    fn a_stronger_wind_makes_a_higher_sea() {
+        let height = |speed| {
+            let ocean = Ocean { wind_speed: Some(speed), ..Ocean::default() };
+            Spectrum::new(&ocean, &World::default(), WaterDetail::new(3)).significant_height()
+        };
+        assert!(height(1.0) < 0.05, "{}", height(1.0));
+        // About 1.6 m by Hasselmann's fetch law: 0.0016 √(gF/U²) U²/g.
+        assert!((1.2..2.2).contains(&height(10.0)), "{}", height(10.0));
+        assert!(height(30.0) > 3.0 * height(10.0) * 0.8, "{}", height(30.0));
+    }
+
+    #[test]
+    fn cascades_share_out_the_waves_without_gaps() {
+        for level in 0..4 {
+            let detail = WaterDetail::new(level);
+            let spectrum = Spectrum::new(&Ocean::default(), &World::default(), detail);
+            for c in 1..detail.cascades as usize {
+                assert_eq!(spectrum.band(c - 1)[1], spectrum.band(c)[0], "detail {level}, cascade {c}");
+            }
+        }
+    }
+}

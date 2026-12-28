@@ -311,6 +311,8 @@ fn quality_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {
     .on_hover_text("Applies the tier's settings across the categories; each can still be changed after.");
     ui.add(egui::Slider::new(&mut flags.render_scale, 50..=100).suffix(" %").text("Render scale"))
         .on_hover_text("Renders at this share of the output resolution; TAA rebuilds the rest (TAAU).");
+    ui.add(egui::Slider::new(&mut flags.water_detail, 0..=3).text("Water detail"))
+        .on_hover_text("How fine the sea's waves are, and how finely its surface follows them.");
 }
 
 fn lighting_settings(ui: &mut egui::Ui, flags: &mut RenderDebugFlags) {

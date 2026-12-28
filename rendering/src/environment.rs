@@ -508,6 +508,11 @@ pub fn starting_exposure(world: &World) -> Option<f32> {
     Some((std::f32::consts::PI / sky_lights(world).first()?.intensity).min(max))
 }
 
+/// The weather's steady wind: m/s, and degrees from world +X toward +Z it blows toward.
+pub fn mean_wind(world: &World) -> Option<(f32, f32)> {
+    weather(world).map(|w| (w.current.wind, w.wind_direction))
+}
+
 /// The clouds the weather makes, if it has any.
 pub fn clouds(world: &World) -> Option<Clouds> {
     let w = weather(world).filter(|w| w.current.coverage > 0.0)?;

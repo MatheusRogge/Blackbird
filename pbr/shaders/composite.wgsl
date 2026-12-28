@@ -37,14 +37,16 @@
 @group(0) @binding(11) var t_sky:             texture_2d<f32>;
 // The first sky light's shadow cascades (rendering::pass::shadow).
 @group(0) @binding(12) var t_shadow:          texture_depth_2d_array;
+// G-buffer depth with the sea in front of it (rendering::pass::water).
+@group(0) @binding(13) var t_visible_depth:   texture_depth_2d;
 
-@group(0) @binding(13) var<uniform> debug: DebugFlags;
-@group(0) @binding(14) var<uniform> camera: CameraUniform;
+@group(0) @binding(14) var<uniform> debug: DebugFlags;
+@group(0) @binding(15) var<uniform> camera: CameraUniform;
 // For the exposure.
-@group(0) @binding(15) var<uniform> cp: ClusterParams;
-@group(0) @binding(16) var<uniform> cloud_shadow: CloudShadow;
-@group(0) @binding(17) var<uniform> sp: ShadowParams;
-@group(0) @binding(18) var s_linear:           sampler;
+@group(0) @binding(16) var<uniform> cp: ClusterParams;
+@group(0) @binding(17) var<uniform> cloud_shadow: CloudShadow;
+@group(0) @binding(18) var<uniform> sp: ShadowParams;
+@group(0) @binding(19) var s_linear:           sampler;
 
 // rendering::debug_flags::GBufferView.
 const VIEW_SSR:                u32 = 9u;
@@ -163,7 +165,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
     let dims = vec2<f32>(textureDimensions(t_lit));
     let ndc = vec2f(in.pos.x / dims.x * 2.0 - 1.0, 1.0 - in.pos.y / dims.y * 2.0);
-    let depth = load_depth(px);
+    let depth = textureLoad(t_visible_depth, px, 0);
     let far = camera.inv_view_proj * vec4f(ndc, select(depth, 1e-7, depth <= 0.0), 1.0);
     let to_point = far.xyz / far.w - camera.inv_view[3].xyz;
     // The sky's own radiance already holds its air.
@@ -172,8 +174,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let air = textureSampleLevel(t_aerial, s_linear, coord.xyz, 0.0);
         color = vec4f(color.rgb * mix(1.0, air.a, coord.w) + air.rgb * coord.w * cp.exposure, color.a);
     }
-    let clouds = textureLoad(t_clouds, px, 0);
-    color = vec4f(color.rgb * clouds.a + clouds.rgb, color.a);
+    // The clouds are drawn before the sea: a crest above the horizon hides them.
+    if !is_water(px) || to_point.y < 0.0 {
+        let clouds = textureLoad(t_clouds, px, 0);
+        color = vec4f(color.rgb * clouds.a + clouds.rgb, color.a);
+    }
     if camera.fog.x <= 0.0 {
         return color;
     }
@@ -187,13 +192,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4f(color.rgb * fog.a + (fog.rgb + textureLoad(t_far_beams, px, 0).rgb) * cp.exposure, color.a);
 }
 
+fn is_water(px: vec2<i32>) -> bool {
+    return textureLoad(t_visible_depth, px, 0) > load_depth(px);
+}
+
 // The lit image with its reflections.
 fn reflected(in: VertexOutput) -> vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
     let lit = textureLoad(t_lit, px, 0);
     let weight = textureLoad(t_specular_weight, px, 0);
     let reflection_view = debug.view >= VIEW_SSR && debug.view <= VIEW_REFLECTION_SOURCES;
-    if all(weight.rgb == vec3f(0.0)) {
+    // The sea holds its own reflections; the weight is the seabed's.
+    if is_water(px) || all(weight.rgb == vec3f(0.0)) {
         // Nothing reflects here: the reflection views show it as a dim grey of the scene.
         return select(lit, vec4f(vec3f(dot(lit.rgb, vec3f(0.2126, 0.7152, 0.0722)) * 0.15), lit.a), reflection_view);
     }

@@ -7,6 +7,7 @@
 #import particles
 #import local_shadows
 #import model
+#import ocean
 #import math
 #import sky
 #import ssr
@@ -3411,5 +3412,138 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
     out.color = vec4f(ssr.rgb + traced.rgb * share, ssr.a + share);
     out.ray_length = (select(0.0, ssr_ray * ssr.a, ssr_ray > 0.0) + traced.a * share)
         / (select(0.0, ssr.a, ssr_ray > 0.0) + share);
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sea (rendering::pass::water): grid tiles moved by the wave textures of rendering::pass::
+// ocean_sim, drawn over the opaque scene before `composite`, which adds the air in front.
+
+@group(0) @binding(46) var<uniform> ocean: OceanParams;
+// xy: the tile's corner (origin-relative x, z), z: metres between its vertices.
+@group(0) @binding(47) var<storage, read> ocean_tiles: array<vec4<f32>>;
+@group(0) @binding(48) var t_ocean_displacement: texture_2d_array<f32>;
+@group(0) @binding(49) var t_ocean_displacement_before: texture_2d_array<f32>;
+@group(0) @binding(50) var t_ocean_slope: texture_2d_array<f32>;
+@group(0) @binding(51) var s_ocean: sampler;
+
+// What deep water sends back of the light that enters it: little, and hardly any red.
+const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
+const WATER_F0: f32 = 0.02;
+// The smoothest water gets: calm water still trembles.
+const WATER_MIN_ALPHA: f32 = 0.006;
+// Water past the far plane stays in front of the sky (depth 0) at this depth.
+const WATER_MIN_DEPTH: f32 = 1e-7;
+
+struct WaterVertex {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    // The point's place (origin-relative x, z) in still water, where the waves are looked up.
+    @location(1) still: vec2<f32>,
+    @location(2) previous_clip: vec4<f32>,
+}
+
+fn ocean_displacement(t: texture_2d_array<f32>, still: vec2<f32>, log_cell: f32) -> vec3<f32> {
+    var sum = vec3f(0.0);
+    for (var c = 0u; c < ocean.cascades; c++) {
+        // The mip whose texels are as wide as the vertices are apart: finer waves would alias.
+        let lod = max(log_cell - log2(ocean.lengths[c] / f32(ocean.size)), 0.0);
+        sum += textureSampleLevel(t, s_ocean, still / ocean.lengths[c] + ocean.origin_uv[c].xy, c, lod).xyz;
+    }
+    return sum * ocean_shelter(ocean, still);
+}
+
+@vertex
+fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u32) -> WaterVertex {
+    let tile = ocean_tiles[instance];
+    let side = OCEAN_TILE_QUADS + 1u;
+    let grid = vec2f(f32(vi % side), f32(vi / side));
+    var still = tile.xy + grid * tile.z;
+    // Every other vertex slides onto its neighbour as the next coarser level nears, so the two
+    // levels' edges meet without cracks.
+    let away = distance(camera.inv_view[3].xyz, vec3f(still.x, ocean.sea_level, still.y));
+    let morph = saturate((away / (tile.z * f32(OCEAN_TILE_QUADS) * OCEAN_TILE_RANGE) - OCEAN_MORPH_START) / OCEAN_MORPH_LENGTH);
+    still -= fract(grid * 0.5) * 2.0 * tile.z * morph;
+
+    let log_cell = log2(tile.z) + morph;
+    let rest = vec3f(still.x, ocean.sea_level, still.y);
+    let world = rest + ocean_displacement(t_ocean_displacement, still, log_cell);
+    var out: WaterVertex;
+    out.pos = camera.view_proj * vec4f(world, 1.0);
+    out.pos.z = max(out.pos.z, WATER_MIN_DEPTH * out.pos.w);
+    out.world_pos = world;
+    out.still = still;
+    out.previous_clip = camera.prev_view_proj * vec4f(rest + ocean_displacement(t_ocean_displacement_before, still, log_cell), 1.0);
+    return out;
+}
+
+struct WaterOutput {
+    @location(0) lit: vec4<f32>,
+    @location(1) velocity: vec2<f32>,
+}
+
+@fragment
+fn fs_water(in: WaterVertex) -> WaterOutput {
+    let cam_pos = camera.inv_view[3].xyz;
+    let pos_ws = in.world_pos;
+    let view_dir = normalize(cam_pos - pos_ws);
+
+    // The slopes, and the spread of those a pixel averages over, which roughens it instead.
+    let dx = dpdx(in.still);
+    let dy = dpdy(in.still);
+    var waves = vec4f(0.0);
+    for (var c = 0u; c < ocean.cascades; c++) {
+        let scale = 1.0 / ocean.lengths[c];
+        let s = textureSampleGrad(t_ocean_slope, s_ocean, in.still * scale + ocean.origin_uv[c].xy, c, dx * scale, dy * scale);
+        waves += vec4f(s.xy, max(s.zw - s.xy * s.xy, vec2f(0.0)));
+    }
+    let shelter = ocean_shelter(ocean, in.still);
+    let slope = waves.xy * shelter;
+    let spread = (waves.z + waves.w + ocean.unresolved) * shelter * shelter;
+    let below = view_dir.y < 0.0 && cam_pos.y < pos_ws.y;
+    var N = normalize(vec3f(-slope.x, 1.0, -slope.y));
+    N = select(N, -N, below);
+    // A slope that faces away is hidden behind the one in front of it, which looks along the view.
+    N = normalize(N + view_dir * max(0.02 - dot(N, view_dir), 0.0));
+    let alpha = clamp(sqrt(spread), WATER_MIN_ALPHA, 1.0);
+    let roughness = sqrt(alpha);
+
+    let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
+    let pos_vs = (pos_ws - cam_pos) * rot;
+    let f0 = vec3f(WATER_F0);
+    let surf_vs = standard_surface(normalize(N * rot), normalize(-pos_vs), WATER_ALBEDO, f0, alpha, vec3f(0.0));
+    let surf_ws = standard_surface(N, view_dir, WATER_ALBEDO, f0, alpha, vec3f(0.0));
+    let n_dot_v = max(dot(N, view_dir), 1e-4);
+    let reflectance = select(env_brdf_approx(f0, roughness, n_dot_v), vec3f(0.0), debug.disable_specular != 0u);
+
+    var color = vec3f(0.0);
+    if debug.disable_direct == 0u {
+        shadow_noise_offset = select(0.0, 5.588238 * (camera.depth_params.z % 64.0), any(camera.jitter.xy != vec2f(0.0)));
+        // No contact shadows (no geometric normal): waves would shade themselves.
+        color += direct_lighting(surf_vs, surf_ws, pos_vs, pos_ws, in.pos.xy, -pos_vs.z, false, vec3f(0.0), false, false, 0.0, LOBES_MODEL);
+    }
+    // Exposed, unlike `color`: screen-space hits are exposed.
+    var reflected = vec3f(0.0);
+    if debug.disable_indirect == 0u {
+        // Overhead sky alone: probes around it cost 2 ms at 1080p and hardly show in water this dark.
+        color += WATER_ALBEDO * sky_color(vec3f(0.0, 1.0, 0.0)) * probe_params.indirect_intensity;
+        if debug.disable_reflections == 0u {
+            var R = reflect(-view_dir, N);
+            R = normalize(vec3f(R.x, max(R.y, 0.0), R.z));
+            reflected = sky_color(R) * cp.exposure;
+            if debug.disable_ssr == 0u && roughness < SSR_MAX_ROUGHNESS {
+                let hit = glass_ssr(pos_ws, R, in.pos.xy, roughness);
+                reflected = mix(reflected, hit.rgb, hit.a);
+            }
+        }
+    }
+
+    var out: WaterOutput;
+    out.lit = vec4f(color * cp.exposure + reflectance * reflected, 1.0);
+    // As gbuffer.wgsl's.
+    let current_clip = camera.view_proj * vec4f(pos_ws, 1.0);
+    let current = current_clip.xy / current_clip.w;
+    let previous = in.previous_clip.xy / in.previous_clip.w - camera.jitter.zw + camera.jitter.xy;
+    out.velocity = select(vec2f(2.0), (previous - current) * vec2f(0.5, -0.5), in.previous_clip.w > 0.0);
     return out;
 }

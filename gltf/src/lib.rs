@@ -3,6 +3,7 @@ pub mod camera;
 pub mod lights;
 pub mod objects;
 pub mod streaming;
+pub mod ocean;
 pub mod particles;
 pub mod displacement;
 pub mod subsurface;
@@ -949,11 +950,14 @@ impl GltfScene {
             if let Some(weather) = weather::read_weather(&self.asset.document) {
                 world.add_entity(weather);
             }
-            // A placed model's terrain stays out: it would overlap the scene's.
-            if self.root == DMat4::identity()
-                && let Some(terrain) = &self.asset.terrain
-            {
-                self.terrain_entities = terrain.spawn(world);
+            // A placed model's terrain and sea stay out: they would overlap the scene's.
+            if self.root == DMat4::identity() {
+                if let Some(terrain) = &self.asset.terrain {
+                    self.terrain_entities = terrain.spawn(world);
+                }
+                if let Some(sea) = ocean::read_ocean(&self.asset.document) {
+                    world.add_entity(sea);
+                }
             }
             self.cameras_loaded = true;
         }

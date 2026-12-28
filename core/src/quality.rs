@@ -88,6 +88,8 @@ pub struct QualityPreset {
     /// How far still meshes are simplified for ray tracing, in percent of the built-in amount (0–200);
     /// 0 traces them in full.
     pub trace_simplification: u32,
+    /// The sea's waves (0–3): how fine they are and how finely its surface follows them.
+    pub water_detail: u32,
 }
 
 impl QualityPreset {
@@ -145,6 +147,7 @@ impl QualityPreset {
             cloud_shadow_interval,
             far_fog_steps,
             trace_simplification: 100,
+            water_detail: tier as u32,
         }
     }
 }
