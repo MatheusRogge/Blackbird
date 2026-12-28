@@ -149,6 +149,16 @@ fn relocate(base: u32, offset: vec3<f32>, spacing: f32) -> vec3<f32> {
     return moved;
 }
 
+// A ray that happens on something tiny and bright (a lamp's bulb) would switch the walls around its
+// probe lit for the second it takes to average out. An update counts at most as this many times
+// what the probe holds, or as this share of itself, so a dark probe still brightens.
+const FIREFLY_GAIN: f32 = 2.0;
+const FIREFLY_SHARE: f32 = 0.05;
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tx          = gid.x;
@@ -158,7 +168,8 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     if probe_index == NO_PROBE                      { return; }
     let cell = probe_cell(probe_index);
     let slot = probe_slot(probe_index, cell);
-    let hysteresis = select(probe_params.hysteresis, 0.0, slot_is_fresh(slot, probe_tag(cell)));
+    let fresh = slot_is_fresh(slot, probe_tag(cell));
+    let hysteresis = select(probe_params.hysteresis, 0.0, fresh);
     if tx          >= probe_params.irradiance_texel_size { return; }
     if ty          >= probe_params.irradiance_texel_size { return; }
 
@@ -169,6 +180,7 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var irradiance = vec3f(0.0);
     var weight_sum = 0.0;
+    var brightest = vec3f(0.0);
     for (var r = 0u; r < probe_params.rays_per_probe; r++) {
         let ray_dir = ray_direction[base + r].xyz;
         let radiance = ray_radiance[base + r].rgb;
@@ -176,12 +188,19 @@ fn update_irradiance(@builtin(global_invocation_id) gid: vec3<u32>) {
         if !is_finite(radiance) { continue; }
         let w = max(0.0, dot(dir, ray_dir));
         irradiance += radiance * w;
+        if luma(radiance) * w > luma(brightest) { brightest = radiance * w; }
         weight_sum += w;
     }
+    // A probe without a history has none to hold a lone bright ray against: leave that ray out.
+    if fresh { irradiance -= brightest; }
     irradiance /= max(weight_sum, 1e-5);
 
     let coord = irradiance_atlas_coord(slot, tx, ty);
     let prev  = textureLoad(irr_prev, coord, 0).rgb;
+    if !fresh {
+        let bright = luma(irradiance);
+        irradiance *= min(1.0, max(FIREFLY_GAIN * luma(prev) / max(bright, 1e-6), FIREFLY_SHARE));
+    }
     let out   = vec4f(mix(irradiance, prev, hysteresis), 1.0);
     textureStore(irr_next, coord, out);
     let borders = border_copies(tx, ty, n);
