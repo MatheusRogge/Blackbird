@@ -307,6 +307,12 @@ fn draw_add_menu(ctx: &egui::Context, state: &mut EditorState, world: &World, vi
     if let (Some(press), Some(p)) = (press.as_mut(), pointer) {
         press.farthest = press.farthest.max(press.origin.distance(p));
     }
+    // Flying with the button held, perhaps without turning.
+    if let Some(press) = press.as_mut()
+        && ctx.input(|i| !i.keys_down.is_empty())
+    {
+        press.farthest = f32::INFINITY;
+    }
     let clicked = released && press.is_some_and(|press| press.farthest <= RIGHT_CLICK_SLOP);
     ctx.data_mut(|d| match press.filter(|_| !released) {
         Some(press) => {

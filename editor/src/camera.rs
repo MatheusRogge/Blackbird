@@ -66,17 +66,17 @@ impl Drag {
 
 /// Editor viewport camera.
 ///
-/// - LMB drag looks around, RMB drag orbits around the pivot, MMB drag pans.
+/// - LMB drag looks around, RMB drag orbits around the pivot (flying, it looks too), MMB drag pans.
 /// - WASD moves along the view direction, Q/E move down/up, Shift is faster.
-/// - Scroll dollies toward the pivot. While LMB is held it changes the move speed instead.
+/// - Scroll dollies toward the pivot. While looking it changes the move speed instead.
 ///
-/// Standing still, looking pulls the scene along with the cursor, as panning does. Flying, it turns
-/// the view the way the cursor moves, as in a first-person game.
+/// Looking turns the view the way the cursor moves, as in Unreal and Unity; panning pulls the scene
+/// along with it.
 pub struct EditorCameraController {
     camera_key: EntityKey,
     held: Held,
     drag: Option<Drag>,
-    /// The camera moved during this drag: letting go of the keys midway doesn't reverse the look.
+    /// The camera moved during this drag: letting go of the keys midway doesn't go back to orbiting.
     flying: bool,
     last_cursor: Option<(f32, f32)>,
 }
@@ -154,16 +154,20 @@ impl EditorCameraController {
             input.push(event);
         }
 
-        if scroll != 0.0 && self.drag == Some(Drag::Look) {
+        self.flying |= self.held.moving();
+
+        if scroll != 0.0 && self.looking() {
             settings.move_speed = (settings.move_speed * SPEED_SCROLL_FACTOR.powf(scroll))
                 .clamp(CameraSettings::MIN_SPEED, CameraSettings::MAX_SPEED);
             scroll = 0.0;
         }
 
-        self.flying |= self.held.moving();
-
         let Some(camera) = world.get_entity_mut::<Camera>(self.camera_key) else { return };
         self.apply(camera, settings, cursor_delta, scroll, delta);
+    }
+
+    fn looking(&self) -> bool {
+        self.drag == Some(Drag::Look) || self.drag == Some(Drag::Orbit) && self.flying
     }
 
     /// Records a movement key's state. Returns false for keys the camera doesn't use.
@@ -194,10 +198,9 @@ impl EditorCameraController {
         match self.drag {
             Some(Drag::Look) | Some(Drag::Orbit) if cursor != (0.0, 0.0) => {
                 let pivot = eye + direction(yaw, pitch) * distance;
-                let turn = if self.drag == Some(Drag::Orbit) || self.flying { LOOK_SENSITIVITY } else { -LOOK_SENSITIVITY };
-                yaw += cursor.0 * turn;
-                pitch = (pitch - cursor.1 * turn).clamp(-MAX_PITCH, MAX_PITCH);
-                if self.drag == Some(Drag::Orbit) {
+                yaw += cursor.0 * LOOK_SENSITIVITY;
+                pitch = (pitch - cursor.1 * LOOK_SENSITIVITY).clamp(-MAX_PITCH, MAX_PITCH);
+                if !self.looking() {
                     eye = pivot - direction(yaw, pitch) * distance;
                 }
             }
@@ -255,7 +258,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn looking_pulls_the_scene_when_still_and_turns_with_the_cursor_when_flying() {
+    fn drags_turn_with_the_cursor_and_pan_against_it() {
         let drag = |drag, flying, cursor| {
             let mut camera = Camera {
                 up: Vec3::unit_y(),
@@ -276,12 +279,11 @@ mod tests {
             controller.apply(&mut camera, &CameraSettings::default(), cursor, 0.0, 0.0);
             (vec3(camera.eye), vec3(camera.target))
         };
-        // Right and down on screen: the view turns left and up, about the eye.
-        let (eye, target) = drag(Drag::Look, false, (50.0, 50.0));
-        assert!(eye == Vec3::zero() && target.x < 0.0 && target.y > 0.0, "{eye:?} {target:?}");
-        // Flying, right and down.
-        let (eye, target) = drag(Drag::Look, true, (50.0, 50.0));
-        assert!(eye == Vec3::zero() && target.x > 0.0 && target.y < 0.0, "{eye:?} {target:?}");
+        // Right and down on screen: the view turns right and down, about the eye.
+        for (button, flying) in [(Drag::Look, false), (Drag::Look, true), (Drag::Orbit, true)] {
+            let (eye, target) = drag(button, flying, (50.0, 50.0));
+            assert!(eye == Vec3::zero() && target.x > 0.0 && target.y < 0.0, "{eye:?} {target:?}");
+        }
         // The camera goes left and up around the pivot, which stays.
         let (eye, target) = drag(Drag::Orbit, false, (50.0, 50.0));
         assert!(eye.x < 0.0 && eye.y > 0.0 && (target - Vec3::new(0.0, 0.0, -5.0)).mag() < 1e-4, "{eye:?} {target:?}");
