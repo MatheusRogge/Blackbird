@@ -497,6 +497,13 @@ fn sample_probe_irradiance(pos_ws: vec3<f32>, N_ws: vec3<f32>, dir: vec3<f32>, v
     return irradiance * probe_params.indirect_intensity;
 }
 
+// How much of `open_sky`'s sample along `d` is sky rather than ground: fading over about the spacing
+// of its few samples. Switched at the horizon, each drew a hard line across distant mountains where
+// their slope tipped it from a sunrise's glow to the ground, like a crisp shadow.
+fn above_horizon(d: vec3<f32>) -> f32 {
+    return smoothstep(-0.35, 0.35, d.y);
+}
+
 // The cosine-weighted mean radiance around `dir` (unit) under the open sky, as the probes store
 // it: the sky panorama, clouds included, above the horizon, and the ground's bounce of the zenith's
 // light below. No occlusion: only for points past every probe.
@@ -511,7 +518,7 @@ fn open_sky(dir: vec3<f32>) -> vec3<f32> {
         let r = sqrt((f32(i) + 0.5) / f32(OPEN_SKY_SAMPLES));
         let phi = f32(i) * 2.39996323;
         let d = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + dir * sqrt(1.0 - r * r));
-        sum += select(ground, sky_color(d), d.y > 0.0);
+        sum += mix(ground, sky_color(vec3f(d.x, max(d.y, 0.0), d.z)), above_horizon(d));
     }
     return sum / f32(OPEN_SKY_SAMPLES);
 }
@@ -527,7 +534,7 @@ fn flash_light(dir: vec3<f32>) -> vec3<f32> {
         let r = sqrt((f32(i) + 0.5) / f32(OPEN_SKY_SAMPLES));
         let phi = f32(i) * 2.39996323;
         let d = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + dir * sqrt(1.0 - r * r));
-        sum += select(ground, textureSampleLevel(t_sky, probe_sampler, panorama_uv(d), 0.0).a, d.y > 0.0);
+        sum += mix(ground, textureSampleLevel(t_sky, probe_sampler, panorama_uv(d), 0.0).a, above_horizon(d));
     }
     return FLASH_COLOR * (sum / f32(OPEN_SKY_SAMPLES));
 }
@@ -1040,11 +1047,12 @@ fn local_glass_tint(atlas_uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return tint;
 }
 
-fn select_cascade(depth_vs: f32) -> u32 {
+fn select_cascade(pos_vs: vec3<f32>, depth_vs: f32) -> u32 {
     if depth_vs < sp.cascade_splits.x { return 0u; }
     if depth_vs < sp.cascade_splits.y { return 1u; }
     if depth_vs < sp.cascade_splits.z { return 2u; }
-    return 3u;
+    let far = (sp.view_to_shadow[3] * vec4f(pos_vs, 1.0)).xy;
+    return select(3u, 4u, any(abs(far) > vec2f(0.99)) && sp.view_to_shadow[4][3].w > 0.0);
 }
 
 // The cluster at `pixel`: its point, spot and area light counts are `light_grid[c × 4 + 0..3]`, and
@@ -1402,7 +1410,7 @@ fn direct_lighting(surf_vs: Surface, surf_ws: Surface, pos_vs: vec3<f32>, pos_ws
         // only cover the camera's frustum, so a probe capture takes the first cascade containing
         // the point and treats a point none covers as shadowed: indoor reflections must not gain
         // moonlight.
-        var cascade = select_cascade(depth_vs);
+        var cascade = select_cascade(pos_vs, depth_vs);
         var covered = true;
         if probe_capture {
             covered = false;
@@ -2498,7 +2506,7 @@ fn particle_phase(cos_theta: f32) -> f32 {
 // Visibility of sky light `L` (world, toward the light) at a point, from the camera's cascades.
 fn particle_sky_shadow(pos_vs: vec3<f32>, depth_vs: f32) -> vec3<f32> {
     if debug.disable_shadows != 0u { return vec3f(1.0); }
-    let cascade = select_cascade(depth_vs);
+    let cascade = select_cascade(pos_vs, depth_vs);
     let clip = sp.view_to_shadow[cascade] * vec4f(pos_vs, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;

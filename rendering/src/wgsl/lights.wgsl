@@ -89,7 +89,8 @@ fn range_attenuation(dist: f32, range: f32) -> f32 {
 
 // The sky light's shadow cascades (rendering::pass::shadow), from view space.
 struct ShadowParams {
-    view_to_shadow: array<mat4x4<f32>, 4>,
+    // By `cascade_splits`, then the horizon cascade (all 0 in a scene within the shadow distance).
+    view_to_shadow: array<mat4x4<f32>, 5>,
     cascade_splits: vec4<f32>,
     bias: f32,
     inv_shadow_map_size: f32,

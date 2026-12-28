@@ -33,17 +33,24 @@ use crate::{
     texture::TextureAsset,
 };
 
-pub const NUM_CASCADES: usize = 4;
+/// The cascades a view depth picks between, then the horizon cascade.
+pub const NUM_CASCADES: usize = NUM_SPLITS + 1;
+const NUM_SPLITS: usize = 4;
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 
 const CASCADE_LAMBDA: f32 = 0.75;
 const CASCADE_VP_STRIDE: u64 = 256;
-/// The far cascade reaches this many times the shadow distance around the camera.
-const FAR_CASCADE_SCALE: f32 = 4.0;
-/// The far cascade moves in steps of this fraction of its radius, redrawn on each.
+/// The far cascade and the horizon cascade reach this many times the shadow distance around the
+/// camera.
+const FAR_CASCADE_SCALES: [f32; 2] = [4.0, 20.0];
+/// Casters smaller than this many texels are left out of the horizon cascade.
+const HORIZON_MIN_TEXELS: f32 = 2.0;
+/// The far cascades move in steps of this fraction of its radius, redrawn on each.
 const FAR_CASCADE_STEPS: f32 = 8.0;
 /// Frames between redraws of a far cascade that hasn't moved, to pick up streamed or moved casters.
 const FAR_REFRESH_FRAMES: u64 = 60;
+/// The fewest frames between redraws of the horizon cascade while the sun or the camera moves.
+const HORIZON_MIN_FRAMES: u64 = 8;
 const VP_SIZE: u64 = std::mem::size_of::<ShadowView>() as u64;
 
 /// The rain cover map: depth from straight above, which `gbuffer` keeps the weather off covered
@@ -150,7 +157,7 @@ pub struct LocalShadowParams {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct ShadowParams {
     pub view_to_shadow: [[[f32; 4]; 4]; NUM_CASCADES],
-    pub cascade_splits: [f32; NUM_CASCADES],
+    pub cascade_splits: [f32; NUM_SPLITS],
     pub bias: f32,
     pub inv_shadow_map_size: f32,
     pub _pad: [f32; 2],
@@ -343,7 +350,7 @@ pub struct ShadowPass {
     local_params: LocalShadowParams,
     /// The last cascade while the scene reaches past the shadow distance: what it was drawn for,
     /// its view-projection and the frame it was drawn on.
-    far_cascade: Option<(FarKey, Mat4, u64)>,
+    far_cascades: [Option<(FarKey, Mat4, u64)>; FAR_CASCADE_SCALES.len()],
     rain_cover_id: ResourceId,
     rain_view_id: ResourceId,
     rain_bind_group: Option<wgpu::BindGroup>,
@@ -502,7 +509,7 @@ impl ShadowPass {
                 time: 0.0,
                 wind: [0.0; 4],
                 local_params: LocalShadowParams::zeroed(),
-                far_cascade: None,
+                far_cascades: [None, None],
                 rain_cover_id,
                 rain_view_id,
                 rain_bind_group: None,
@@ -1232,8 +1239,8 @@ fn depth_range<'b>(bounds: impl IntoIterator<Item = &'b Aabb>, view: &Mat4, squa
 
 /// PSSM split scheme blending logarithmic and uniform distributions, over the first `count`
 /// cascades; the rest end at `far`.
-fn compute_cascade_splits(near: f32, far: f32, count: usize) -> [f32; NUM_CASCADES] {
-    let mut splits = [far; NUM_CASCADES];
+fn compute_cascade_splits(near: f32, far: f32, count: usize) -> [f32; NUM_SPLITS] {
+    let mut splits = [far; NUM_SPLITS];
     for (i, split) in splits.iter_mut().take(count).enumerate() {
         let t = (i + 1) as f32 / count as f32;
         let log = near * (far / near).powf(t);
@@ -1655,9 +1662,9 @@ impl Pass for ShadowPass {
         let shadow_distance = self.debug_flags.read().expect("debug_flags poisoned").shadow_distance as f32;
         let bounded = shadow_far > shadow_distance.max(camera.near * 2.0);
         let splits = if bounded {
-            compute_cascade_splits(camera.near, shadow_distance, NUM_CASCADES - 1)
+            compute_cascade_splits(camera.near, shadow_distance, NUM_SPLITS - 1)
         } else {
-            compute_cascade_splits(camera.near, shadow_far, NUM_CASCADES)
+            compute_cascade_splits(camera.near, shadow_far, NUM_SPLITS)
         };
         let caster_bounds: Vec<Aabb> = if bounded {
             opaque_casters
@@ -1669,24 +1676,27 @@ impl Pass for ShadowPass {
         } else {
             Vec::new()
         };
-        let far = bounded.then(|| {
+        let far = std::array::from_fn::<_, { FAR_CASCADE_SCALES.len() }, _>(|i| {
+            if !bounded {
+                self.far_cascades[i] = None;
+                return None;
+            }
             let view = Mat4::look_at(-dir, Vec3::zero(), up);
-            let radius = shadow_distance * FAR_CASCADE_SCALE;
+            let radius = shadow_distance * FAR_CASCADE_SCALES[i];
             let (cell, square) = far_square(&view, eye, radius);
             let key = FarKey { cell, dir, origin: ctx.origin.offset, radius };
-            let redraw = self.far_cascade.as_ref().is_none_or(|(k, _, drawn)| {
-                *k != key || self.frame.saturating_sub(*drawn) >= FAR_REFRESH_FRAMES
+            let redraw = self.far_cascades[i].as_ref().is_none_or(|(k, _, drawn)| {
+                let age = self.frame.saturating_sub(*drawn);
+                let settled = i == 0 || age >= HORIZON_MIN_FRAMES || k.origin != key.origin || k.radius != key.radius;
+                (*k != key && settled) || age >= FAR_REFRESH_FRAMES
             });
             if redraw {
                 let (n, f) = depth_range(&caster_bounds, &view, square).unwrap_or(scene_depth);
                 let vp = ortho_rh_wgpu(square[0], square[1], square[2], square[3], n, f) * view;
-                self.far_cascade = Some((key, vp, self.frame));
+                self.far_cascades[i] = Some((key, vp, self.frame));
             }
-            redraw
+            Some(redraw)
         });
-        if !bounded {
-            self.far_cascade = None;
-        }
 
         // Per-layer render attachment views, created once from the graph-allocated textures.
         let layer_views = |id: &ResourceId, layers: usize| -> Vec<wgpu::TextureView> {
@@ -1761,8 +1771,9 @@ impl Pass for ShadowPass {
         let cascades_scope = engine_core::profiling::scope("cascades");
 
         for i in 0..NUM_CASCADES {
-            let light_vp = match (&self.far_cascade, far) {
-                (Some((_, vp, _)), Some(redraw)) if i == NUM_CASCADES - 1 => {
+            let far_index = i.checked_sub(NUM_SPLITS - 1);
+            let light_vp = match far_index.and_then(|f| Some((self.far_cascades[f].as_ref()?, far[f]?))) {
+                Some(((_, vp, _), redraw)) => {
                     let v2s = *vp * inv_cam_view;
                     view_to_shadow_raw[i] = v2s.cols.map(Into::into);
                     if !redraw {
@@ -1770,7 +1781,8 @@ impl Pass for ShadowPass {
                     }
                     *vp
                 }
-                _ => {
+                None if i >= NUM_SPLITS => continue,
+                None => {
                     let near_z = if i == 0 { camera.near } else { splits[i - 1] };
                     let square = cascade_square(camera, ctx.origin.offset, aspect, &light_view, near_z, splits[i]);
                     let (n, f) = if bounded {
@@ -1817,11 +1829,18 @@ impl Pass for ShadowPass {
             pass.set_index_buffer(ctx.geometry.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
 
             let frustum = Frustum::new(world_vp);
-            for batch in batches(&mut self.instances, visible(&opaque_casters, &frustum)) {
+            let min_size = if i == NUM_SPLITS {
+                HORIZON_MIN_TEXELS * 2.0 * shadow_distance * FAR_CASCADE_SCALES[1] / SHADOW_MAP_SIZE as f32
+            } else {
+                0.0
+            };
+            let casters = opaque_casters.iter().filter(|c| (c.bounds.max - c.bounds.min).component_max() >= min_size);
+            for batch in batches(&mut self.instances, visible(casters, &frustum)) {
                 pass.draw_indexed(batch.indices, batch.base_vertex, batch.instances);
             }
 
-            if !masked_casters.is_empty() {
+            // Leaves, plants and panes are far smaller than the horizon cascade's texels.
+            if !masked_casters.is_empty() && i != NUM_SPLITS {
                 pass.set_pipeline(masked_pipeline);
                 pass.set_bind_group(0, bg, &[vp_offset as u32]);
                 pass.set_bind_group(1, instance_bg, &[]);
@@ -1850,7 +1869,7 @@ impl Pass for ShadowPass {
                 &mut self.instances,
                 &self.glass_textures,
                 ctx.geometry,
-                &glass_casters,
+                if i == NUM_SPLITS { &[] } else { &glass_casters },
                 world_vp,
             );
         }
@@ -1878,7 +1897,7 @@ mod tests {
 
     #[test]
     fn bounded_splits_reach_the_shadow_distance_and_leave_the_last_to_the_far_cascade() {
-        let splits = compute_cascade_splits(0.1, 150.0, NUM_CASCADES - 1);
+        let splits = compute_cascade_splits(0.1, 150.0, NUM_SPLITS - 1);
         assert!(splits[0] < splits[1] && splits[1] < splits[2]);
         assert_eq!(splits[2], 150.0);
         assert_eq!(splits[3], 150.0);
