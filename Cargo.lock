@@ -2375,6 +2375,7 @@ dependencies = [
  "egui",
  "engine_core",
  "log",
+ "meshopt",
  "offset-allocator",
  "thiserror 2.0.21",
  "ui",

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -6,6 +7,7 @@ use std::time::Instant;
 
 use bytemuck::bytes_of;
 use engine_core::world::World;
+use meshopt::{SimplifyOptions, VertexDataAdapter, VertexStream};
 use ultraviolet::{DMat4, DVec3, DVec4, Mat4, Vec3};
 
 use engine_core::entity::EntityKey;
@@ -18,7 +20,7 @@ use crate::{
     graph::{NodeId, RenderGraph},
     light::emissive::SharedEmissiveLights,
     mesh::{Mesh, SkinWeights, Vertex},
-    origin::{Cell, cell_of, cell_origin},
+    origin::{CELL_SIZE, Cell, cell_of, cell_origin},
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     texture::TextureAsset,
@@ -47,6 +49,28 @@ fn fitting(sizes: &[(u32, u32)]) -> Vec<bool> {
             fits
         })
         .collect()
+}
+
+/// How far (m) still meshes are, and the most a traced triangle there may stray from the surface.
+/// Less than the 5 mm + 2 mm/m by which `trace_mirror` (lighting.wgsl) starts its rays off the
+/// drawn surface: at 2 cm up close they began under the traced one, and wet cobbles turned dark.
+const TRACE_ERRORS: [(f32, f32); 4] = [(0.0, 0.004), (128.0, 0.1), (384.0, 0.3), (1024.0, 1.0)];
+
+fn trace_error(distance: f32) -> f32 {
+    TRACE_ERRORS.iter().take_while(|(from, _)| *from <= distance).last().map_or(TRACE_ERRORS[0].1, |t| t.1)
+}
+
+/// The gap (m) between two cells' squares, taken along the axis they lie farther apart on.
+fn cell_gap(a: Cell, b: Cell) -> f32 {
+    let cells = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+    (cells - 1).max(0) as f32 * CELL_SIZE as f32
+}
+
+/// Whether a cell built with `error` should be rebuilt at `gap` from the camera's: as soon as it is
+/// due finer, but only a whole cell after it is due coarser, so a camera pacing over a cell's edge
+/// doesn't rebuild the far ones each time.
+fn outdated(error: f32, gap: f32) -> bool {
+    trace_error(gap) < error || trace_error(gap - CELL_SIZE as f32) > error
 }
 
 /// The horizontal distance squared from `point` to `bounds`.
@@ -188,9 +212,10 @@ struct Instance {
 }
 
 /// Snapshots of a cell's still meshes (with their packed emissive) for the `bvh_build` thread,
-/// numbered to match the build that answers it.
+/// numbered to match the build that answers it, simplified for a camera in the cell `eye`.
 struct StaticRequest {
     cell: Cell,
+    eye: Cell,
     serial: u64,
     meshes: Vec<(EntityKey, Mesh, u32)>,
 }
@@ -222,6 +247,9 @@ pub struct BvhUploadPass {
     frame: u64,
     /// Static BLASes by cell; a cell without still meshes has none.
     static_blases: HashMap<Cell, StaticBlas>,
+    /// The camera's cell the last requests were made from, and the error each cell was asked for with.
+    eye: Option<Cell>,
+    errors: HashMap<Cell, f32>,
     /// Cells whose still meshes changed since the last requests to the builder.
     dirty: HashSet<Cell>,
     /// The latest request per cell whose build hasn't arrived.
@@ -291,7 +319,9 @@ impl BvhUploadPass {
                 tracked: HashMap::new(),
                 frame: 0,
                 static_blases: HashMap::new(),
-                dirty: HashSet::new(),
+                eye: None,
+            errors: HashMap::new(),
+            dirty: HashSet::new(),
                 awaiting: HashMap::new(),
                 next_serial: 0,
                 built_once: false,
@@ -411,6 +441,11 @@ impl Pass for BvhUploadPass {
             self.texture_means.retain(|(id, _), _| textures.contains(id));
         }
 
+        let eye = cell_of(crate::camera::active(world).map_or(DVec3::zero(), |c| c.eye));
+        if self.eye != Some(eye) {
+            self.eye = Some(eye);
+            self.dirty.extend(self.errors.iter().filter(|&(&cell, &error)| outdated(error, cell_gap(cell, eye))).map(|(&cell, _)| cell));
+        }
         if !self.dirty.is_empty() {
             let mut snapshots: HashMap<Cell, Vec<(EntityKey, Mesh, u32)>> = self.dirty.drain().map(|c| (c, Vec::new())).collect();
             for h in &handles {
@@ -420,8 +455,13 @@ impl Pass for BvhUploadPass {
                 }
             }
             for (cell, meshes) in snapshots {
+                if meshes.is_empty() {
+                    self.errors.remove(&cell);
+                } else {
+                    self.errors.insert(cell, trace_error(cell_gap(cell, eye)));
+                }
                 self.next_serial += 1;
-                if self.requests.send(StaticRequest { cell, serial: self.next_serial, meshes }).is_err() {
+                if self.requests.send(StaticRequest { cell, eye, serial: self.next_serial, meshes }).is_err() {
                     log::error!("bvh_upload: the bvh_build thread is gone");
                     break;
                 }
@@ -479,7 +519,7 @@ impl Pass for BvhUploadPass {
                 let (blas, pose) = match &mesh.skin {
                     Some(skin) => {
                         let positions = skinned_positions(&mesh.vertices, Some((&skin.weights, &skin.joint_matrices)));
-                        let (triangles, corners) = mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, Space::Posed(&positions));
+                        let (triangles, corners) = mesh_triangles(mesh, &mesh.indices, &mut self.texture_means, tracked.emissive, Space::Posed(&positions));
                         let built = bvh::build(triangles);
                         let corners = built.order.iter().map(|&i| corners[i as usize]).collect();
                         let id = self.next_skin_id;
@@ -489,15 +529,14 @@ impl Pass for BvhUploadPass {
                         }
                         (Blas::new(built), Some(Pose { id, joints: skin.joint_matrices.clone(), refit_frame: frame, in_flight: false }))
                     }
-                    None => (Blas::new(bvh::build(mesh_triangles(mesh, &mut self.texture_means, tracked.emissive, Space::Local).0)), None),
+                    None => (Blas::new(bvh::build(mesh_triangles(mesh, &mesh.indices, &mut self.texture_means, tracked.emissive, Space::Local).0)), None),
                 };
                 tracked.own = Some(Own { geometry: geometry_of(mesh), emissive: tracked.emissive, blas, pose });
             }
         }
         self.refit_skins(queue, nodes_buf, tris_buf, &handles);
 
-        let eye = crate::camera::active(world).map_or(DVec3::zero(), |c| c.eye);
-        self.place(queue, nodes_buf, tris_buf, cell_of(eye));
+        self.place(queue, nodes_buf, tris_buf, eye);
         self.refresh_emissive(queue, tris_buf, &refresh);
 
         // Origin-relative, like the rest of the GPU's world: each static BLAS (built relative to its
@@ -788,9 +827,12 @@ fn spawn_builder() -> (Sender<StaticRequest>, Receiver<StaticBuild>) {
     (request_tx, build_rx)
 }
 
-fn build_static(StaticRequest { cell, serial, meshes }: StaticRequest, means: &mut TextureMeans) -> StaticBuild {
+fn build_static(StaticRequest { cell, eye, serial, meshes }: StaticRequest, means: &mut TextureMeans) -> StaticBuild {
     let start = Instant::now();
     let origin = cell_origin(cell);
+    // The camera's cell, relative to this one.
+    let near = crate::origin::vec3(cell_origin(eye) - origin);
+    let near = Aabb { min: near, max: near + Vec3::new(1.0, 0.0, 1.0) * CELL_SIZE as f32 };
 
     let mut triangles = Vec::new();
     // The member each triangle belongs to.
@@ -798,7 +840,8 @@ fn build_static(StaticRequest { cell, serial, meshes }: StaticRequest, means: &m
     let mut members = Vec::with_capacity(meshes.len());
     for (key, mesh, emissive) in meshes {
         let first = triangles.len();
-        triangles.extend(mesh_triangles(&mesh, means, emissive, Space::World(origin)).0);
+        let indices = traced_indices(&mesh, emissive, origin, &near);
+        triangles.extend(mesh_triangles(&mesh, &indices, means, emissive, Space::World(origin)).0);
         owner.resize(triangles.len(), members.len());
         members.push((key, StaticMember { transform: mesh.transform, geometry: geometry_of(&mesh), emissive, triangles: Vec::with_capacity(triangles.len() - first) }));
     }
@@ -828,33 +871,40 @@ enum Space<'a> {
     Posed(&'a [[f32; 3]]),
 }
 
-/// The mesh's triangles, in `space`, and each one's vertex indices. Probe rays can't sample
+/// The indices a still mesh of the cell at `origin` is traced with: simplified as far as its distance
+/// from the camera's cell, `near` (relative to `origin`), allows. The levels it is drawn with hardly
+/// shrink what is merged from many small pieces: they keep every open edge, normal and UV, which
+/// rays don't see. Corners are welded where position and colour agree, and pieces smaller than the
+/// error go. Lights keep their shape, cut-outs their UVs, and terrain tiles their matching borders.
+fn traced_indices<'a>(mesh: &'a Mesh, emissive: u32, origin: DVec3, near: &Aabb) -> Cow<'a, [u32]> {
+    if mesh.alpha_cutoff().is_some() || emissive != 0 || mesh.material.vertex_emission || mesh.vertices.is_empty() {
+        return mesh.indices[..].into();
+    }
+    let bounds = Aabb::from_points(
+        mesh.vertices.iter().map(|v| crate::origin::vec3(mesh.transform.transform_point3(crate::origin::dvec3(v.position.into())) - origin)),
+    );
+    let gap = |min: f32, max: f32, near_min: f32, near_max: f32| (near_min - max).max(min - near_max).max(0.0);
+    let distance = gap(bounds.min.x, bounds.max.x, near.min.x, near.max.x).max(gap(bounds.min.z, bounds.max.z, near.min.z, near.max.z));
+    let scale = mesh.transform.cols[..3].iter().map(|c| c.xyz().mag()).fold(0.0, f64::max) as f32;
+    let error = trace_error(distance) / scale.max(1e-9);
+
+    let vertices: &[Vertex] = &mesh.vertices;
+    let adapter = VertexDataAdapter::new(bytemuck::cast_slice(vertices), size_of::<Vertex>(), std::mem::offset_of!(Vertex, position))
+        .expect("Vertex holds its position");
+    let keys: Vec<[f32; 6]> = vertices.iter().map(|v| std::array::from_fn(|i| if i < 3 { v.position[i] } else { v.color[i - 3] })).collect();
+    let welded = meshopt::generate_shadow_indices_multi(&mesh.indices, keys.len(), &[VertexStream::new(keys.as_ptr())]);
+    // Sparse: it would take the welded-away duplicates for seams and keep them.
+    let options = SimplifyOptions::ErrorAbsolute
+        | SimplifyOptions::Sparse
+        | if mesh.terrain.is_some() { SimplifyOptions::LockBorder } else { SimplifyOptions::Prune };
+    meshopt::simplify(&welded, &adapter, 0, error, options, None).into()
+}
+
+/// The triangles of `indices` in the mesh, in `space`, and each one's vertex indices. Probe rays can't sample
 /// textures, so each carries its material factors times the average of its textures. Front faces
 /// wind counter-clockwise: world-space triangles of mirrored meshes swap two vertices, others keep
 /// the authored winding (the traversal's inverse-transpose normal keeps them facing out).
-/// Metres a terrain tile's traced triangles may stray from its surface: its coarsest LOD within
-/// this is traced instead of the full tiles, which alone would fill the BVH (a 512² heightmap is
-/// 524k triangles).
-const TERRAIN_TRACE_ERROR: f32 = 0.25;
-
-/// The indices `mesh` is traced with: a terrain tile's coarsest LOD within `TERRAIN_TRACE_ERROR`, a
-/// tessellated mesh's within what it was displaced by, else the full mesh.
-fn traced_indices(mesh: &Mesh) -> &[u32] {
-    let error = if mesh.terrain.is_some() {
-        TERRAIN_TRACE_ERROR
-    } else if mesh.displacement_texture.is_none() {
-        mesh.material.displacement
-    } else {
-        0.0
-    };
-    let lod = (error > 0.0).then(|| mesh.lods.iter().take_while(|l| l.error <= error).last()).flatten();
-    match lod {
-        Some(lod) => mesh.lod_indices.get(lod.start as usize..(lod.start + lod.count) as usize).unwrap_or(&mesh.indices),
-        None => &mesh.indices,
-    }
-}
-
-fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: Space<'_>) -> (Vec<GpuTriangle>, Vec<[u32; 3]>) {
+fn mesh_triangles(mesh: &Mesh, indices: &[u32], means: &mut TextureMeans, emissive: u32, space: Space<'_>) -> (Vec<GpuTriangle>, Vec<[u32; 3]>) {
     let albedo_mean = texture_mean(&mesh.albedo_texture, true, means);
     let mr_mean = texture_mean(&mesh.metallic_roughness_texture, false, means);
     let factors = &mesh.material;
@@ -879,7 +929,6 @@ fn mesh_triangles(mesh: &Mesh, means: &mut TextureMeans, emissive: u32, space: S
             Space::Posed(positions) => positions[i],
         }
     };
-    let indices = traced_indices(mesh);
     let mut triangles = Vec::with_capacity(indices.len() / 3);
     let mut corners = Vec::with_capacity(indices.len() / 3);
     for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
@@ -964,6 +1013,44 @@ mod tests {
     }
 
     #[test]
+    fn cells_are_refined_at_once_and_coarsened_a_cell_later() {
+        let gap = |cells| cell_gap((0, 0), (cells, -1));
+        assert_eq!((gap(0), gap(1), gap(2)), (0.0, 0.0, 128.0));
+        let near = trace_error(gap(1));
+        let far = trace_error(gap(2));
+        assert!(near < far);
+        assert!(outdated(far, gap(1)), "approaching refines");
+        assert!(!outdated(near, gap(2)) && outdated(near, gap(3)), "leaving waits a cell");
+        assert!(!outdated(far, gap(2)));
+    }
+
+    #[test]
+    fn far_meshes_are_traced_simpler_and_lights_whole() {
+        // 32 × 32 quads of one flat square metre, each with corners of its own.
+        let quad = |i: u32| {
+            let (x, z) = ((i % 32) as f32 / 32.0, (i / 32) as f32 / 32.0);
+            [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)].map(|(a, b)| Vertex {
+                position: [x + a / 32.0, 0.01 * ((x + a / 32.0) * 9.0).sin(), z + b / 32.0],
+                normal: [0.0, 1.0, 0.0],
+                color: [1.0; 3],
+                uv: [a, b],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            })
+        };
+        let vertices: Vec<Vertex> = (0..1024).flat_map(quad).collect();
+        let indices: Vec<u32> = (0..1024).flat_map(|i| [0, 1, 2, 0, 2, 3].map(|c| 4 * i + c)).collect();
+        let mesh = Mesh::new(vertices, indices, None, None);
+        let count = |emissive, x: f32| {
+            let near = Aabb { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 128.0, 0.0, 128.0) };
+            traced_indices(&mesh, emissive, DVec3::zero(), &near).len()
+        };
+        assert!(count(0, 0.0) < mesh.indices.len() / 2);
+        assert!(count(0, 200.0) < count(0, 0.0));
+        assert_eq!(count(0, 5000.0), 0, "smaller than the error");
+        assert_eq!(count(1, 5000.0), mesh.indices.len());
+    }
+
+    #[test]
     fn distance_is_horizontal_and_zero_inside() {
         let b = Aabb { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(10.0, 5.0, 10.0) };
         assert_eq!(distance_sq(&b, Vec3::new(5.0, 900.0, 5.0)), 0.0);
@@ -982,7 +1069,7 @@ mod tests {
             ..Mesh::default()
         };
         let cell = mesh_cell(mesh.transform, local_center(&mesh));
-        let (triangles, _) = mesh_triangles(&mesh, &mut TextureMeans::new(), 0, Space::World(cell_origin(cell)));
+        let (triangles, _) = mesh_triangles(&mesh, &mesh.indices, &mut TextureMeans::new(), 0, Space::World(cell_origin(cell)));
         // 1 mm apart, which world-space f32 at 100 km (8 mm steps) would merge.
         assert!((triangles[0].v1[0] - triangles[0].v0[0] - 0.001).abs() < 1e-5);
         assert!(triangles[0].v0[0] >= 0.0 && triangles[0].v0[0] < crate::origin::CELL_SIZE as f32);
