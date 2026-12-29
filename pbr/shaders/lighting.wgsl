@@ -8,6 +8,7 @@
 #import local_shadows
 #import model
 #import ocean
+#import rain
 #import math
 #import sky
 #import ssr
@@ -3433,6 +3434,8 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 @group(0) @binding(52) var t_water_reflections: texture_2d<f32>;
 @group(0) @binding(53) var t_ocean_foam: texture_2d_array<f32>;
 @group(0) @binding(54) var t_foam_pattern: texture_2d_array<f32>;
+@group(0) @binding(55) var rain_cover: texture_depth_2d;
+@group(0) @binding(56) var<uniform> rain_view_proj: mat4x4<f32>;
 
 // What deep water sends back of the light that enters it: little, and hardly any red.
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
@@ -3452,6 +3455,12 @@ const WATER_TRACE_DISTANCE: f32 = 250.0;
 const WATER_SSR_STEPS: u32 = 14u;
 // The smoothest water gets: calm water still trembles.
 const WATER_MIN_ALPHA: f32 = 0.006;
+// The rings raindrops make at full rain: how many per m² per second, their speed, radius and strength.
+const WATER_RINGS: vec4<f32> = vec4f(60.0, 0.45, 0.2, 0.65);
+// Metres a pixel covers between which the rings fade into the roughness they add up to, the mean
+// square of their slopes.
+const WATER_RING_PIXEL: vec2<f32> = vec2f(0.015, 0.06);
+const WATER_RING_SPREAD: f32 = 0.012;
 // Water past the far plane stays in front of the sky (depth 0) at this depth.
 const WATER_MIN_DEPTH: f32 = 1e-7;
 
@@ -3567,8 +3576,18 @@ fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, view_dir: vec3<f32>) -> Wa
         waves += vec4f(s.xy, max(s.zw - s.xy * s.xy, vec2f(0.0)));
     }
     let shelter = ocean_shelter(ocean, still);
-    let slope = waves.xy * shelter;
-    let spread = (waves.z + waves.w + ocean.unresolved) * shelter * shelter;
+    var slope = waves.xy * shelter;
+    var spread = (waves.z + waves.w + ocean.unresolved) * shelter * shelter;
+    let rain = camera.fog_color.w;
+    if rain > 0.0 {
+        let open = rain_exposure(rain_cover, s_shadow, rain_view_proj, pos_ws, vec3f(0.0, 1.0, 0.0));
+        let blurred = smoothstep(WATER_RING_PIXEL.x, WATER_RING_PIXEL.y, max(length(dx), length(dy)));
+        if blurred < 1.0 {
+            let rings = vec4f(WATER_RINGS.xyz, WATER_RINGS.w * sqrt(rain) * open * (1.0 - blurred));
+            slope -= ripple_tilt(still + camera.origin.xz, rings, camera.time.x);
+        }
+        spread += WATER_RING_SPREAD * rain * open * blurred;
+    }
     let below = view_dir.y < 0.0 && camera.inv_view[3].y < pos_ws.y;
     var N = normalize(vec3f(-slope.x, 1.0, -slope.y));
     N = select(N, -N, below);

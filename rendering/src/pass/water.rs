@@ -89,6 +89,8 @@ pub struct WaterPass {
     sss_uniform_id: ResourceId,
     params_id: ResourceId,
     tiles_id: ResourceId,
+    rain_cover_id: ResourceId,
+    rain_view_id: ResourceId,
     /// Nodes, triangles, info, instances.
     bvh_ids: [ResourceId; 4],
     depth_id: ResourceId,
@@ -143,6 +145,8 @@ impl WaterPass {
             sss_uniform_id,
             params_id: ocean.params_id,
             tiles_id: ocean.tiles_id,
+            rain_cover_id: shadow.rain_cover_id,
+            rain_view_id: shadow.rain_view_id,
             bvh_ids: [bvh.nodes_id, bvh.tris_id, bvh.info_id, bvh.instances_id],
             depth_id,
             velocity_id,
@@ -183,6 +187,8 @@ impl WaterPass {
                 entry(52, fragment, color),
                 entry(53, fragment, waves),
                 entry(54, fragment, waves),
+                entry(55, fragment, texture(wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Depth)),
+                entry(56, fragment, buffer(wgpu::BufferBindingType::Uniform)),
             ],
         });
         let [cluster, shadow, probe, debug_flags] = self.bindings.layouts(device);
@@ -267,6 +273,8 @@ impl PassDesc for WaterPass {
             self.sss_uniform_id,
             self.params_id,
             self.tiles_id,
+            self.rain_cover_id,
+            self.rain_view_id,
         ];
         reads.extend(self.bvh_ids);
         reads.extend(self.bindings.reads());
@@ -314,13 +322,15 @@ impl Pass for WaterPass {
             self.contact_depth_id,
             self.glass_transmittance_id,
             self.specular_weight_id,
+            self.rain_cover_id,
         ];
-        let [Some(lit), Some(depth), Some(velocity), Some(normal), Some(opaque_depth), Some(contact_depth), Some(glass), Some(specular_weight)] =
+        let [Some(lit), Some(depth), Some(velocity), Some(normal), Some(opaque_depth), Some(contact_depth), Some(glass), Some(specular_weight), Some(rain_cover)] =
             ids.map(|id| ctx.views.get(&id).copied())
         else {
             return;
         };
-        let (Some(lit_texture), Some(params), Some(tiles)) = (texture(&self.lit_id), ctx.buffers.get(&self.params_id), ctx.buffers.get(&self.tiles_id))
+        let (Some(lit_texture), Some(params), Some(tiles), Some(rain_view)) =
+            (texture(&self.lit_id), ctx.buffers.get(&self.params_id), ctx.buffers.get(&self.tiles_id), ctx.buffers.get(&self.rain_view_id))
         else {
             return;
         };
@@ -397,6 +407,8 @@ impl Pass for WaterPass {
                     (52, view(reflections)),
                     (53, view(&frame.views[3])),
                     (54, view(&frame.views[4])),
+                    (55, view(rain_cover)),
+                    (56, rain_view.binding()),
                 ]
                 .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource });
                 device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("water_scene_bg"), layout: &pipeline.scene_layout, entries: &entries })

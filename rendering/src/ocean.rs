@@ -80,6 +80,41 @@ pub(crate) fn active(world: &World) -> Option<&Ocean> {
 /// Wind (m/s) without a `Weather` or a value of the ocean's own.
 const DEFAULT_WIND: f32 = 8.0;
 
+/// Seconds in which the sea comes most (63 %) of the way to a stronger wind, and to a weaker one: it
+/// builds up sooner than it calms. Far quicker than the hours it takes outdoors, as the weather is.
+const RISE: f32 = 20.0;
+const SETTLE: f32 = 60.0;
+
+/// The weather's wind as far as the sea has followed it: waves outlast the wind that raised them.
+#[derive(Default)]
+pub(crate) struct SeaWind {
+    /// m/s along world x and z, or `None` before the first frame, which starts at the wind's.
+    velocity: Option<[f32; 2]>,
+}
+
+impl SeaWind {
+    /// Moves on by `elapsed` seconds toward the weather's `wind` (`environment::mean_wind`) and
+    /// returns what the waves feel in the same form.
+    pub fn follow(&mut self, wind: Option<(f32, f32)>, elapsed: f32) -> Option<(f32, f32)> {
+        let Some((speed, degrees)) = wind else {
+            self.velocity = None;
+            return None;
+        };
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let target = [speed * cos, speed * sin];
+        let now = self.velocity.unwrap_or(target);
+        let time = if speed > now[0].hypot(now[1]) { RISE } else { SETTLE };
+        let t = 1.0 - (-elapsed.max(0.0) / time).exp();
+        let mut next = [now[0] + (target[0] - now[0]) * t, now[1] + (target[1] - now[1]) * t];
+        // Arrived, so the spectrum isn't rebuilt forever.
+        if (target[0] - next[0]).hypot(target[1] - next[1]) < 0.01 {
+            next = target;
+        }
+        self.velocity = Some(next);
+        if next == target { wind } else { Some((next[0].hypot(next[1]), next[1].atan2(next[0]).to_degrees())) }
+    }
+}
+
 /// What of an ocean's waves the GPU's spectrum depends on: a change rebuilds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spectrum {
@@ -95,8 +130,8 @@ pub(crate) struct Spectrum {
 }
 
 impl Spectrum {
-    pub fn new(ocean: &Ocean, world: &World, detail: WaterDetail) -> Self {
-        let weather = crate::environment::mean_wind(world);
+    /// `weather`: the wind of `SeaWind::follow`, which the ocean's own replaces.
+    pub fn new(ocean: &Ocean, weather: Option<(f32, f32)>, detail: WaterDetail) -> Self {
         let speed = ocean.wind_speed.or(weather.map(|w| w.0)).unwrap_or(DEFAULT_WIND).max(0.1);
         let direction = ocean.wind_direction.or(weather.map(|w| w.1)).unwrap_or(0.0).to_radians();
         let fetch = ocean.fetch.max(1.0);
@@ -223,12 +258,34 @@ pub(crate) fn origin_uv(origin: &RenderOrigin, length: f32) -> [f32; 2] {
     [uv(origin.offset.x), uv(origin.offset.z)]
 }
 
-/// `origin_uv` for the foam's pattern, in its cells along and across the wind.
-pub(crate) fn foam_origin(origin: &RenderOrigin, wind: [f32; 2]) -> [f32; 2] {
-    let (x, z) = (origin.offset.x, origin.offset.z);
+/// `(x, z)` in cells of the foam's pattern along and across the wind.
+fn foam_cells(x: f64, z: f64, wind: [f32; 2]) -> [f64; 2] {
     let wind = wind.map(f64::from);
-    let cells = [(x * wind[0] + z * wind[1]) / FOAM_CELL[0], (z * wind[0] - x * wind[1]) / FOAM_CELL[1]];
-    cells.map(|c| c.rem_euclid(FOAM_PERIOD) as f32)
+    [(x * wind[0] + z * wind[1]) / FOAM_CELL[0], (z * wind[0] - x * wind[1]) / FOAM_CELL[1]]
+}
+
+/// Where the foam's pattern lies. It turns with the wind about the camera: about the world's origin
+/// a slow turn would drag it across the water.
+#[derive(Default)]
+pub(crate) struct FoamPattern {
+    wind: Option<[f32; 2]>,
+    shift: [f64; 2],
+}
+
+impl FoamPattern {
+    /// `origin_uv` for the pattern, in its cells along and across the wind.
+    pub fn origin(&mut self, origin: &RenderOrigin, eye: DVec3, wind: [f32; 2]) -> [f32; 2] {
+        if let Some(before) = self.wind.replace(wind)
+            && before != wind
+        {
+            let (old, new) = (foam_cells(eye.x, eye.z, before), foam_cells(eye.x, eye.z, wind));
+            for (shift, (old, new)) in self.shift.iter_mut().zip(old.into_iter().zip(new)) {
+                *shift = (*shift + old - new).rem_euclid(FOAM_PERIOD);
+            }
+        }
+        let cells = foam_cells(origin.offset.x, origin.offset.z, wind);
+        [cells[0] + self.shift[0], cells[1] + self.shift[1]].map(|c| c.rem_euclid(FOAM_PERIOD) as f32)
+    }
 }
 
 /// The share of the foam left after `elapsed` seconds.
@@ -320,12 +377,49 @@ mod tests {
     }
 
     #[test]
+    fn the_sea_follows_the_weather_slowly_and_calms_slower_than_it_builds() {
+        let after = |from: f32, to: f32, seconds: f32| {
+            let mut sea = SeaWind::default();
+            assert_eq!(sea.follow(Some((from, 30.0)), 0.016), Some((from, 30.0)), "starts at the wind");
+            (0..(seconds * 60.0) as u32).fold(None, |_, _| sea.follow(Some((to, 30.0)), 1.0 / 60.0)).unwrap()
+        };
+        let (built, direction) = after(5.0, 25.0, 20.0);
+        assert!((built - 17.6).abs() < 0.2 && (direction - 30.0).abs() < 0.01, "{built} {direction}");
+        let (calmed, _) = after(25.0, 5.0, 20.0);
+        assert!((19.0..20.0).contains(&calmed), "{calmed}");
+        assert_eq!(after(5.0, 25.0, 300.0), (25.0, 30.0), "arrives");
+        // A long frame, or a look away, lands where many short ones do.
+        let mut sea = SeaWind::default();
+        sea.follow(Some((5.0, 30.0)), 0.0);
+        assert!((sea.follow(Some((25.0, 30.0)), 20.0).unwrap().0 - built).abs() < 0.05);
+    }
+
+    #[test]
+    fn foam_turns_with_the_wind_about_the_camera() {
+        let origin = RenderOrigin { offset: DVec3::new(4_096.0, 0.0, -512.0), generation: 0 };
+        let eye = DVec3::new(4_300.0, 5.0, -700.0);
+        let mut pattern = FoamPattern::default();
+        let mut at_eye = |wind: [f32; 2]| {
+            let start = pattern.origin(&origin, eye, wind);
+            let cells = foam_cells(eye.x - origin.offset.x, eye.z - origin.offset.z, wind);
+            [0, 1].map(|i| (cells[i] + f64::from(start[i])).rem_euclid(FOAM_PERIOD))
+        };
+        let before = at_eye([1.0, 0.0]);
+        for wind in [[0.8, 0.6], [0.0, 1.0]] {
+            for (a, b) in before.into_iter().zip(at_eye(wind)) {
+                let moved = (a - b).abs();
+                assert!(moved.min(FOAM_PERIOD - moved) < 1e-3, "moved by {moved}");
+            }
+        }
+    }
+
+    #[test]
     fn foam_stays_put_when_the_origin_moves() {
         let wind = [0.6f32, 0.8];
         let at = |offset: f64| {
             let origin = RenderOrigin { offset: DVec3::new(offset, 0.0, -offset), generation: 0 };
             let p = origin.point(DVec3::new(4_765.4, 0.0, -4_300.0));
-            let start = foam_origin(&origin, wind);
+            let start = FoamPattern::default().origin(&origin, DVec3::zero(), wind);
             [(p.x * wind[0] + p.z * wind[1]) / FOAM_CELL[0] as f32 + start[0], (p.z * wind[0] - p.x * wind[1]) / FOAM_CELL[1] as f32 + start[1]].map(|c| c.rem_euclid(FOAM_PERIOD as f32))
         };
         for (a, b) in at(4_096.0).into_iter().zip(at(4_608.0)) {
@@ -338,7 +432,7 @@ mod tests {
     fn a_stronger_wind_makes_a_higher_sea() {
         let height = |speed| {
             let ocean = Ocean { wind_speed: Some(speed), ..Ocean::default() };
-            Spectrum::new(&ocean, &World::default(), WaterDetail::new(3)).significant_height()
+            Spectrum::new(&ocean, None, WaterDetail::new(3)).significant_height()
         };
         assert!(height(1.0) < 0.05, "{}", height(1.0));
         // About 1.6 m by Hasselmann's fetch law: 0.0016 √(gF/U²) U²/g.
@@ -350,7 +444,7 @@ mod tests {
     fn cascades_share_out_the_waves_without_gaps() {
         for level in 0..4 {
             let detail = WaterDetail::new(level);
-            let spectrum = Spectrum::new(&Ocean::default(), &World::default(), detail);
+            let spectrum = Spectrum::new(&Ocean::default(), None, detail);
             for c in 1..detail.cascades as usize {
                 assert_eq!(spectrum.band(c - 1)[1], spectrum.band(c)[0], "detail {level}, cascade {c}");
             }

@@ -431,7 +431,7 @@ fn draw_ocean(ui: &mut egui::Ui, ocean: &mut Ocean) {
         ui.add(egui::DragValue::new(&mut ocean.sea_level).speed(0.05).suffix(" m"));
         ui.end_row();
 
-        ui.label("Wind speed").on_hover_text("Unticked, the waves follow the weather's wind and rise with a storm.");
+        ui.label("Wind speed").on_hover_text("Unticked, the waves follow the weather's wind: they take about a minute to rise with a storm and three to calm after it.");
         own_wind(ui, &mut ocean.wind_speed, 8.0, |v| egui::DragValue::new(v).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
         ui.end_row();
 

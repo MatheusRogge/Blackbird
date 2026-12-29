@@ -11,7 +11,7 @@ use crate::{
     bounds::Frustum,
     debug_flags::{GBufferView, RenderDebugFlags},
     graph::{NodeId, RenderGraph},
-    ocean::{self, CASCADE_LENGTHS, MAX_CALM_AREAS, MAX_TILES, Spectrum, WaterDetail},
+    ocean::{self, CASCADE_LENGTHS, FoamPattern, MAX_CALM_AREAS, MAX_TILES, SeaWind, Spectrum, WaterDetail},
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
@@ -117,6 +117,8 @@ pub struct OceanSimPass {
     time: f32,
     /// `time` when the waves were last simulated.
     simulated: f32,
+    wind: SeaWind,
+    foam: FoamPattern,
 }
 
 impl OceanSimPass {
@@ -145,6 +147,8 @@ impl OceanSimPass {
             continuous: false,
             time: 0.0,
             simulated: 0.0,
+            wind: SeaWind::default(),
+            foam: FoamPattern::default(),
         };
         (pass, OceanOutputs { params_id, tiles_id, frame })
     }
@@ -292,7 +296,12 @@ impl Pass for OceanSimPass {
         let continuous = std::mem::take(&mut self.continuous);
         let Some(camera) = crate::camera::active(world) else { return };
         self.time = crate::pass::camera::advance_time(self.time, camera);
-        let Some(sea) = ocean::active(world) else { return };
+        let Some(sea) = ocean::active(world) else {
+            self.wind = SeaWind::default();
+            return;
+        };
+        // Also while the sea is out of view: it is as rough as it should be on looking back.
+        let wind = self.wind.follow(crate::environment::mean_wind(world), camera.frame_time);
         let (Some(params_buffer), Some(tiles_buffer)) = (ctx.buffers.get(&self.params_id), ctx.buffers.get(&self.tiles_id)) else { return };
 
         if self.pipelines.is_none() {
@@ -307,7 +316,7 @@ impl Pass for OceanSimPass {
             WaterDetail::new(flags.water_detail)
         };
 
-        let spectrum = Spectrum::new(sea, world, detail);
+        let spectrum = Spectrum::new(sea, wind, detail);
         let (w, h) = ctx.surface_size;
         let far = crate::camera::Camera { far: TILE_FAR, ..camera.clone() };
         let frustum = Frustum::new(far.view_proj_matrix_at(ctx.origin.offset, w as f32 / h as f32));
@@ -335,7 +344,7 @@ impl Pass for OceanSimPass {
         }
         let elapsed = (self.time - self.simulated).rem_euclid(crate::pass::camera::TIME_PERIOD);
         self.simulated = self.time;
-        let [foam_x, foam_z] = ocean::foam_origin(&ctx.origin, spectrum.direction);
+        let [foam_x, foam_z] = self.foam.origin(&ctx.origin, camera.eye, spectrum.direction);
         let params = OceanParams {
             lengths: CASCADE_LENGTHS,
             band_low: bands.map(|b| b[0]),
