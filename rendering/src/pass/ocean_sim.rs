@@ -20,6 +20,8 @@ use crate::{
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Texels of FFT lines one workgroup of `cs_fft` does. Mirrors `LINE` in the shader.
 const LINE: u32 = 256;
+/// Texels along each side of the foam's pattern.
+const FOAM_PATTERN_SIZE: u32 = 512;
 /// Far plane (m) for picking tiles: the sea is drawn past the camera's own.
 const TILE_FAR: f32 = 1.0e6;
 /// How far waves reach from the still surface, in significant heights: crests rarely pass 1.
@@ -42,6 +44,7 @@ struct OceanParams {
     size: u32,
     cascades: u32,
     calm_count: u32,
+    foam: [f32; 4],
     calm: [[f32; 4]; MAX_CALM_AREAS],
 }
 
@@ -51,8 +54,9 @@ pub(crate) struct OceanFrame {
     /// Bumped when the views change.
     pub generation: u64,
     pub tiles: u32,
-    /// The displacement this frame and the last, then the slopes, a layer per cascade.
-    pub views: [wgpu::TextureView; 3],
+    /// The displacement this frame and the last, the slopes and the foam, a layer per cascade;
+    /// then the foam's pattern.
+    pub views: [wgpu::TextureView; 5],
 }
 
 pub struct OceanOutputs {
@@ -68,6 +72,7 @@ struct Pipelines {
     fft: [wgpu::ComputePipeline; 2],
     assemble: wgpu::ComputePipeline,
     downsample: wgpu::ComputePipeline,
+    foam_pattern: wgpu::ComputePipeline,
 }
 
 /// A full view of one of the pass's textures and one of each mip.
@@ -82,6 +87,10 @@ struct Targets {
     /// Displacement: this frame's and last frame's, swapped by `current`.
     displacement: [Waves; 2],
     slope: Waves,
+    foam: Waves,
+    foam_pattern: Waves,
+    /// One per mip.
+    pattern_groups: Vec<wgpu::BindGroup>,
     spectrum_group: wgpu::BindGroup,
     animate_group: wgpu::BindGroup,
     fft_groups: [wgpu::BindGroup; 2],
@@ -106,6 +115,8 @@ pub struct OceanSimPass {
     continuous: bool,
     /// `CameraUniform::time.x`, kept in step (`camera::advance_time`).
     time: f32,
+    /// `time` when the waves were last simulated.
+    simulated: f32,
 }
 
 impl OceanSimPass {
@@ -133,6 +144,7 @@ impl OceanSimPass {
             generation: 0,
             continuous: false,
             time: 0.0,
+            simulated: 0.0,
         };
         (pass, OceanOutputs { params_id, tiles_id, frame })
     }
@@ -155,6 +167,7 @@ impl OceanSimPass {
             fft: [0.0, 1.0].map(|axis| pipeline("cs_fft", &[("AXIS", axis)])),
             assemble: pipeline("cs_assemble", &[]),
             downsample: pipeline("cs_downsample", &[]),
+            foam_pattern: pipeline("cs_foam_pattern", &[]),
         }
     }
 }
@@ -195,6 +208,9 @@ fn create_targets(device: &wgpu::Device, pipelines: &Pipelines, params: wgpu::Bi
     let signals = storage("ocean_signals", 32);
     let displacement = [0, 1].map(|_| waves(device, "ocean_displacement", size, cascades));
     let slope = waves(device, "ocean_slope", size, cascades);
+    let foam = waves(device, "ocean_foam", size, cascades);
+    let folded = storage("ocean_folded", 4);
+    let foam_pattern = waves(device, "ocean_foam_pattern", FOAM_PATTERN_SIZE, 1);
 
     let group = |pipeline: &wgpu::ComputePipeline, entries: &[(u32, wgpu::BindingResource<'_>)]| {
         let entries: Vec<_> = entries.iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding: *binding, resource: resource.clone() }).collect();
@@ -204,15 +220,30 @@ fn create_targets(device: &wgpu::Device, pipelines: &Pipelines, params: wgpu::Bi
     let (params, spectrum, signals) = ((0, params), (1, spectrum.as_entire_binding()), (2, signals.as_entire_binding()));
     let texture_groups = [0, 1].map(|slot: usize| {
         let displacement = &displacement[slot].mips;
-        let mut groups =
-            vec![group(&pipelines.assemble, &[params.clone(), signals.clone(), (3, view(&displacement[0])), (4, view(&slope.mips[0]))])];
+        let entries = [
+            params.clone(),
+            signals.clone(),
+            (3, view(&displacement[0])),
+            (4, view(&slope.mips[0])),
+            (7, view(&foam.mips[0])),
+            (9, folded.as_entire_binding()),
+        ];
+        let mut groups = vec![group(&pipelines.assemble, &entries)];
         groups.extend((1..displacement.len()).map(|level| {
             let (from, to) = (level - 1, level);
-            let entries = [(3, view(&displacement[to])), (4, view(&slope.mips[to])), (5, view(&displacement[from])), (6, view(&slope.mips[from]))];
+            let entries = [
+                (3, view(&displacement[to])),
+                (4, view(&slope.mips[to])),
+                (5, view(&displacement[from])),
+                (6, view(&slope.mips[from])),
+                (7, view(&foam.mips[to])),
+                (8, view(&foam.mips[from])),
+            ];
             group(&pipelines.downsample, &entries)
         }));
         groups
     });
+    let pattern_groups = foam_pattern.mips.iter().map(|mip| group(&pipelines.foam_pattern, &[(7, view(mip))])).collect();
     Targets {
         size,
         cascades,
@@ -222,6 +253,9 @@ fn create_targets(device: &wgpu::Device, pipelines: &Pipelines, params: wgpu::Bi
         texture_groups,
         displacement,
         slope,
+        foam,
+        pattern_groups,
+        foam_pattern,
     }
 }
 
@@ -299,6 +333,9 @@ impl Pass for OceanSimPass {
             let (x, z) = (area.center[0] - ctx.origin.offset.x, area.center[1] - ctx.origin.offset.z);
             *slot = [x as f32, z as f32, area.radius.max(0.01), area.waves.clamp(0.0, 1.0)];
         }
+        let elapsed = (self.time - self.simulated).rem_euclid(crate::pass::camera::TIME_PERIOD);
+        self.simulated = self.time;
+        let [foam_x, foam_z] = ocean::foam_origin(&ctx.origin, spectrum.direction);
         let params = OceanParams {
             lengths: CASCADE_LENGTHS,
             band_low: bands.map(|b| b[0]),
@@ -316,6 +353,7 @@ impl Pass for OceanSimPass {
             size: detail.size,
             cascades: detail.cascades,
             calm_count: sea.calm.len().min(MAX_CALM_AREAS) as u32,
+            foam: [foam_x, foam_z, ocean::foam_left(elapsed), spectrum.foam_from()],
             calm,
         };
         params_buffer.write(queue, bytemuck::bytes_of(&params));
@@ -328,6 +366,12 @@ impl Pass for OceanSimPass {
             pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
         };
         let grid = |size: u32| [size.div_ceil(8), size.div_ceil(8), detail.cascades];
+        if self.built.is_none() {
+            for (level, group) in targets.pattern_groups.iter().enumerate() {
+                let groups = (FOAM_PATTERN_SIZE >> level).div_ceil(8);
+                run(&pipelines.foam_pattern, group, [groups, groups, 1]);
+            }
+        }
         if self.built != Some(spectrum) {
             run(&pipelines.spectrum, &targets.spectrum_group, grid(detail.size));
             self.built = Some(spectrum);
@@ -347,7 +391,7 @@ impl Pass for OceanSimPass {
             // The two orders of the displacement textures, and a first frame's lone one, apart.
             generation: self.generation * 4 + self.current as u64 + 2 * u64::from(!continuous),
             tiles: tiles.len() as u32,
-            views: [now.clone(), before.clone(), targets.slope.view.clone()],
+            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone()],
         });
         self.continuous = true;
     }

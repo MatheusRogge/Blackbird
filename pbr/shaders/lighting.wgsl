@@ -3431,6 +3431,8 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 @group(0) @binding(51) var s_ocean: sampler;
 // `fs_water_reflections`' output, one texel while that pass is off.
 @group(0) @binding(52) var t_water_reflections: texture_2d<f32>;
+@group(0) @binding(53) var t_ocean_foam: texture_2d_array<f32>;
+@group(0) @binding(54) var t_foam_pattern: texture_2d_array<f32>;
 
 // What deep water sends back of the light that enters it: little, and hardly any red.
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
@@ -3575,6 +3577,47 @@ fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, view_dir: vec3<f32>) -> Wa
     return WaterSurface(N, clamp(sqrt(spread), WATER_MIN_ALPHA, 1.0), below);
 }
 
+// Diffuse reflectance of a sheet of bubbles.
+const FOAM_ALBEDO: f32 = 0.7;
+// Squeezed by this much more than where it starts to foam, the surface is covered.
+const FOAM_RANGE: f32 = 0.4;
+// Each cascade's say in it: small waves shape the foam of large ones rather than make their own.
+const FOAM_SHARES: vec3<f32> = vec3f(1.0, 0.7, 0.35);
+
+// The share of the water at `still` that foam covers: a sheet where the surface just folded, lace
+// as that wears off, and past what a pixel resolves the average of it all.
+fn water_foam(still: vec2<f32>) -> f32 {
+    let dx = dpdx(still);
+    let dy = dpdy(still);
+    var fold = 0.0;
+    var variance = 0.0;
+    for (var c = 0u; c < min(ocean.cascades, 3u); c++) {
+        let scale = 1.0 / ocean.lengths[c];
+        let s = textureSampleGrad(t_ocean_foam, s_ocean, still * scale + ocean.origin_uv[c].xy, c, dx * scale, dy * scale).xy;
+        fold += s.x * FOAM_SHARES[c];
+        variance += max(s.y - s.x * s.x, 0.0) * FOAM_SHARES[c] * FOAM_SHARES[c];
+    }
+    let shelter = ocean_shelter(ocean, still);
+    // The mean of a ramp from `foam.w` over what the pixel averages, taken as normally distributed.
+    let spread = max(0.55 * shelter * sqrt(variance), 0.02);
+    let over = (fold * shelter - ocean.foam.w) / spread;
+    let thickness = min(spread * log(1.0 + exp(min(over, 60.0))) / FOAM_RANGE, 1.0) - 0.01;
+    if thickness <= 0.0 { return 0.0; }
+
+    let wind = ocean.wind.xy;
+    let to_cells = mat2x2<f32>(vec2f(wind.x, -wind.y) / OCEAN_FOAM_CELL, wind.yx / OCEAN_FOAM_CELL);
+    let p = to_cells * still + ocean.foam.xy;
+    let pixel = max(length(dx), length(dy)) / OCEAN_FOAM_CELL.y;
+    let blurred = smoothstep(0.25, 1.0, pixel);
+    if blurred >= 1.0 { return thickness; }
+    let tile = 1.0 / f32(OCEAN_FOAM_PERIOD);
+    let walls = textureSampleGrad(t_foam_pattern, s_ocean, p * tile, 0, to_cells * dx * tile, to_cells * dy * tile).x;
+    let edge = 0.06 + pixel;
+    // Thin toward the holes, where the bubbles are one layer.
+    let lace = smoothstep(-edge, edge, thickness - walls) * mix(0.45, 1.0, smoothstep(0.0, 0.6, thickness - walls));
+    return mix(lace * smoothstep(0.0, 0.1, thickness), thickness, blurred);
+}
+
 fn water_mirror(N: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
     let R = reflect(-view_dir, N);
     return normalize(vec3f(R.x, max(R.y, 0.0), R.z));
@@ -3642,8 +3685,9 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     let view_dir = normalize(cam_pos - pos_ws);
     let wave = water_surface(pos_ws, in.still, view_dir);
     let N = wave.N;
-    let alpha = wave.alpha;
     let below = wave.below;
+    let foam = select(water_foam(in.still), 0.0, below);
+    let alpha = mix(wave.alpha, 1.0, foam);
     let roughness = sqrt(alpha);
 
     let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
@@ -3675,8 +3719,11 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         passed = clear * exp(-WATER_ABSORPTION * behind.depth) * (1.0 - reflectance);
     }
     if debug.disable_specular != 0u { reflectance = vec3f(0.0); }
+    body *= 1.0 - foam;
+    passed *= 1.0 - foam;
+    reflectance *= 1.0 - foam;
 
-    let albedo = WATER_ALBEDO * body;
+    let albedo = WATER_ALBEDO * body + FOAM_ALBEDO * foam;
     let surf_vs = standard_surface(normalize(N * rot), normalize(-pos_vs), albedo, f0, alpha, vec3f(0.0));
     let surf_ws = standard_surface(N, view_dir, albedo, f0, alpha, vec3f(0.0));
 
@@ -3702,6 +3749,9 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         // Overhead sky alone: probes around it cost 2 ms at 1080p and hardly show in water this dark.
         let deep = WATER_ALBEDO * sky_color(vec3f(0.0, 1.0, 0.0)) * probe_params.indirect_intensity;
         color += deep * body;
+        if foam > 0.0 {
+            color += FOAM_ALBEDO * foam * open_sky(N) * probe_params.indirect_intensity;
+        }
         if below {
             reflected = deep * cp.exposure;
         } else if debug.disable_reflections == 0u {

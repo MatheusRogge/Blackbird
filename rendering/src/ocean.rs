@@ -24,6 +24,13 @@ const EARTH_RADIUS: f64 = 6.36e6;
 /// Most tiles drawn; the rest of a frame's (there are at most a few hundred) would be left out.
 pub(crate) const MAX_TILES: usize = 2048;
 
+/// Metres of a cell of the foam's pattern along and across the wind, and the cells after which it
+/// repeats. Mirrored in the WGSL.
+const FOAM_CELL: [f64; 2] = [1.0, 0.5];
+const FOAM_PERIOD: f64 = 32.0;
+/// Share of the foam that goes every second.
+const FOAM_DECAY: f32 = 0.4;
+
 const GRAVITY: f32 = 9.81;
 
 /// A level sea to the horizon. The first one in the world applies.
@@ -121,6 +128,12 @@ impl Spectrum {
         let finest = self.band(self.cascades as usize - 1)[1];
         self.alpha * 0.5 * (370.0 / finest).ln().max(0.0)
     }
+
+    /// How far squeezed (0..1) the surface starts to foam: less in the longer waves of a strong wind,
+    /// whose whitecaps spread far faster (~ speed^3.4, Monahan 1980) than its waves steepen.
+    pub fn foam_from(&self) -> f32 {
+        (0.3 * (self.peak / 1.09).powf(1.2)).max(0.12)
+    }
 }
 
 /// `RenderDebugFlags::water_detail` as what it stands for.
@@ -210,6 +223,19 @@ pub(crate) fn origin_uv(origin: &RenderOrigin, length: f32) -> [f32; 2] {
     [uv(origin.offset.x), uv(origin.offset.z)]
 }
 
+/// `origin_uv` for the foam's pattern, in its cells along and across the wind.
+pub(crate) fn foam_origin(origin: &RenderOrigin, wind: [f32; 2]) -> [f32; 2] {
+    let (x, z) = (origin.offset.x, origin.offset.z);
+    let wind = wind.map(f64::from);
+    let cells = [(x * wind[0] + z * wind[1]) / FOAM_CELL[0], (z * wind[0] - x * wind[1]) / FOAM_CELL[1]];
+    cells.map(|c| c.rem_euclid(FOAM_PERIOD) as f32)
+}
+
+/// The share of the foam left after `elapsed` seconds.
+pub(crate) fn foam_left(elapsed: f32) -> f32 {
+    (-FOAM_DECAY * elapsed.max(0.0)).exp()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +316,21 @@ mod tests {
             };
             let moved = (at(98_304.0) - at(98_816.0)).abs();
             assert!(moved.min(1.0 - moved) < 1e-3, "patch of {length} m moved by {moved}");
+        }
+    }
+
+    #[test]
+    fn foam_stays_put_when_the_origin_moves() {
+        let wind = [0.6f32, 0.8];
+        let at = |offset: f64| {
+            let origin = RenderOrigin { offset: DVec3::new(offset, 0.0, -offset), generation: 0 };
+            let p = origin.point(DVec3::new(4_765.4, 0.0, -4_300.0));
+            let start = foam_origin(&origin, wind);
+            [(p.x * wind[0] + p.z * wind[1]) / FOAM_CELL[0] as f32 + start[0], (p.z * wind[0] - p.x * wind[1]) / FOAM_CELL[1] as f32 + start[1]].map(|c| c.rem_euclid(FOAM_PERIOD as f32))
+        };
+        for (a, b) in at(4_096.0).into_iter().zip(at(4_608.0)) {
+            let moved = (a - b).abs();
+            assert!(moved.min(FOAM_PERIOD as f32 - moved) < 1e-2, "moved by {moved}");
         }
     }
 

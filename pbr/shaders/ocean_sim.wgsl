@@ -17,6 +17,11 @@
 @group(0) @binding(4) var slope_out: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(5) var displacement_in: texture_2d_array<f32>;
 @group(0) @binding(6) var slope_in: texture_2d_array<f32>;
+// x: how far the surface is folded here, or lately was (`folded`); y: its square, for the mips.
+@group(0) @binding(7) var foam_out: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(8) var foam_in: texture_2d_array<f32>;
+// Per texel, 0 (level or stretched) and up: 1 is a surface squeezed to nothing. Kept across frames.
+@group(0) @binding(9) var<storage, read_write> folded: array<f32>;
 
 const GRAVITY: f32 = 9.81;
 // Water's surface tension over its density: what drives the finest ripples.
@@ -42,14 +47,6 @@ fn wave_vector(n: vec2<i32>, cascade: u32) -> vec2<f32> {
 
 fn angular_frequency(k: f32) -> f32 {
     return sqrt(GRAVITY * k + TENSION * k * k * k);
-}
-
-fn pcg3d(p: vec3<u32>) -> vec3<u32> {
-    var v = p * 1664525u + 1013904223u;
-    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-    v ^= v >> vec3u(16u);
-    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-    return v;
 }
 
 // Two independent normal deviates.
@@ -176,23 +173,64 @@ fn cs_fft(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_assemble(@builtin(global_invocation_id) id: vec3<u32>) {
-    let s = signals[signal_index(id.xy, id.z)];
+    let index = signal_index(id.xy, id.z);
+    let s = signals[index];
     let chop = ocean.choppiness;
     textureStore(displacement_out, id.xy, id.z, vec4f(chop * s[0].x, s[0].y, chop * s[0].z, 0.0));
     // The surface is stretched or squeezed where its points move apart or together.
     let slope = s[1].xy / max(1.0 + chop * s[1].zw, vec2f(0.3));
     textureStore(slope_out, id.xy, id.z, vec4f(slope, slope * slope));
+
+    let area = (1.0 + chop * s[1].z) * (1.0 + chop * s[1].w) - chop * chop * s[0].w * s[0].w;
+    let fold = max(folded[index] * ocean.foam.z, 1.0 - area);
+    folded[index] = fold;
+    textureStore(foam_out, id.xy, id.z, vec4f(fold, fold * fold, 0.0, 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
     var displacement = vec4f(0.0);
     var slope = vec4f(0.0);
+    var foam = vec4f(0.0);
     for (var i = 0u; i < 4u; i++) {
         let texel = id.xy * 2u + vec2u(i & 1u, i >> 1u);
         displacement += textureLoad(displacement_in, texel, id.z, 0);
         slope += textureLoad(slope_in, texel, id.z, 0);
+        foam += textureLoad(foam_in, texel, id.z, 0);
     }
     textureStore(displacement_out, id.xy, id.z, displacement * 0.25);
     textureStore(slope_out, id.xy, id.z, slope * 0.25);
+    textureStore(foam_out, id.xy, id.z, foam * 0.25);
+}
+
+// How far `p` is from the walls between the bubbles of a pattern of one per cell: 0 on them.
+fn foam_bubbles(p: vec2<f32>, period: i32) -> f32 {
+    let cell = floor(p);
+    var near = vec2f(8.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let o = vec2<i32>(x, y);
+            let id = (vec2<i32>(cell) + o + period) % period;
+            let at = cell + vec2f(o) + vec2f(pcg3d(vec3u(vec2<u32>(id), u32(period))).xy >> vec2u(8u)) / 16777216.0;
+            let d = distance(p, at);
+            near = select(vec2f(near.x, min(near.y, d)), vec2f(d, near.x), d < near.x);
+        }
+    }
+    return near.y - near.x;
+}
+
+// The foam's pattern, OCEAN_FOAM_PERIOD cells across: how far each point is from the walls between
+// its bubbles, large and small ones together. Every mip is averaged from the pattern itself.
+@compute @workgroup_size(8, 8, 1)
+fn cs_foam_pattern(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(foam_out);
+    if any(id.xy >= size) { return; }
+    var walls = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        var p = (vec2f(id.xy) + (vec2f(f32(i % 4u), f32(i / 4u)) + 0.5) * 0.25) / vec2f(size) * f32(OCEAN_FOAM_PERIOD);
+        // Bent out of its rows and rounded cells.
+        p += 0.35 * sin(p.yx * vec2f(6.0, 3.0) * (2.0 * PI / f32(OCEAN_FOAM_PERIOD)));
+        walls += 0.6 * foam_bubbles(p, OCEAN_FOAM_PERIOD) + 0.4 * foam_bubbles(p * 4.0, OCEAN_FOAM_PERIOD * 4);
+    }
+    textureStore(foam_out, id.xy, 0, vec4f(walls / 16.0, 0.0, 0.0, 0.0));
 }

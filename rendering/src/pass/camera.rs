@@ -63,7 +63,7 @@ const JITTER_PERIOD: u32 = 8;
 const FRAME_PERIOD: u32 = 1024;
 
 /// `CameraUniform::time` wraps here (s), keeping millisecond precision in f32.
-const TIME_PERIOD: f32 = 3600.0;
+pub(crate) const TIME_PERIOD: f32 = 3600.0;
 
 /// `time` after `camera`'s last tick, wrapping at `TIME_PERIOD`. Passes that animate with
 /// `CameraUniform::time` without binding it (`shadow`'s wind) keep their own copy in step.

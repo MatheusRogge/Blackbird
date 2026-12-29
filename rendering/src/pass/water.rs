@@ -181,6 +181,8 @@ impl WaterPass {
                 entry(50, fragment, waves),
                 entry(51, wgpu::ShaderStages::VERTEX_FRAGMENT, sampler),
                 entry(52, fragment, color),
+                entry(53, fragment, waves),
+                entry(54, fragment, waves),
             ],
         });
         let [cluster, shadow, probe, debug_flags] = self.bindings.layouts(device);
@@ -393,6 +395,8 @@ impl Pass for WaterPass {
                     (50, view(&frame.views[2])),
                     (51, wgpu::BindingResource::Sampler(&pipeline.ocean_sampler)),
                     (52, view(reflections)),
+                    (53, view(&frame.views[3])),
+                    (54, view(&frame.views[4])),
                 ]
                 .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource });
                 device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("water_scene_bg"), layout: &pipeline.scene_layout, entries: &entries })

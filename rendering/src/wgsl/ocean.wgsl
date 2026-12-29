@@ -12,6 +12,10 @@ const OCEAN_MORPH_LENGTH: f32 = 0.13;
 // Metres of the Earth's radius, as rendering::ocean::EARTH_RADIUS: the sea sinks away with it, or
 // from a height it would reach past the sky's own horizon.
 const OCEAN_EARTH_RADIUS: f32 = 6.36e6;
+// Mirror rendering::ocean::FOAM_CELL and FOAM_PERIOD: metres of a cell of the foam's pattern along
+// and across the wind, and cells after which it repeats.
+const OCEAN_FOAM_CELL: vec2<f32> = vec2f(1.0, 0.5);
+const OCEAN_FOAM_PERIOD: i32 = 32;
 
 // Mirrors rendering::pass::ocean_sim::OceanParams.
 struct OceanParams {
@@ -34,6 +38,10 @@ struct OceanParams {
     size:       u32,
     cascades:   u32,
     calm_count: u32,
+    // xy: where the foam's pattern starts under the render origin, in its cells along and across the
+    // wind; z: the share of the foam a frame leaves; w: how far squeezed the surface
+    // starts to foam.
+    foam:       vec4<f32>,
     // xy: centre (origin-relative x, z), z: radius, w: share of the waves left.
     calm:       array<vec4<f32>, MAX_CALM_AREAS>,
 }
