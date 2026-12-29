@@ -3515,6 +3515,8 @@ struct Underwater {
     // Metres of water to what is there, and how far below the surface it lies.
     path: f32,
     depth: f32,
+    // From the surface to it (world).
+    to: vec3<f32>,
 }
 
 // Metres of water in front of the sky, where nothing is behind the surface.
@@ -3522,11 +3524,10 @@ const WATER_BOTTOMLESS: f32 = 1.0e4;
 // Metres the bent ray is followed: past this little is seen through the water.
 const WATER_REFRACTION_REACH: f32 = 20.0;
 
-// Metres from the surface at `pos_ws` to what the screen shows at `uv`, and how far below it that is.
-fn water_to(pos_ws: vec3<f32>, uv: vec2<f32>, d: f32) -> vec2<f32> {
+// From the surface at `pos_ws` to what the screen shows at `uv`.
+fn water_to(pos_ws: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     let h = camera.inv_view_proj * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), d, 1.0);
-    let to = h.xyz / h.w - pos_ws;
-    return vec2f(length(to), -to.y);
+    return h.xyz / h.w - pos_ws;
 }
 
 // What is seen through the surface at `frag` along `ray`, the view ray bent there. Straight on near
@@ -3535,13 +3536,13 @@ fn see_through(frag: vec4<f32>, pos_ws: vec3<f32>, ray: vec3<f32>) -> Underwater
     let screen = vec2f(textureDimensions(t_depth));
     let straight = frag.xy / screen;
     let d = textureLoad(t_depth, vec2<i32>(frag.xy), 0);
-    var seen = Underwater(straight, WATER_BOTTOMLESS, WATER_BOTTOMLESS);
+    var seen = Underwater(straight, WATER_BOTTOMLESS, WATER_BOTTOMLESS, vec3f(0.0));
     var reach = WATER_REFRACTION_REACH;
     if d > 0.0 {
         let to = water_to(pos_ws, straight, d);
         // As deep as straight on: the bent ray goes down more steeply.
         let bent_path = abs(to.y) / max(abs(ray.y), 0.05);
-        seen = Underwater(straight, bent_path, max(to.y, 0.0));
+        seen = Underwater(straight, bent_path, max(-to.y, 0.0), to);
         reach = min(reach, bent_path);
     }
     let exit = camera.view_proj * vec4f(pos_ws + ray * reach, 1.0);
@@ -3550,10 +3551,72 @@ fn see_through(frag: vec4<f32>, pos_ws: vec3<f32>, ray: vec3<f32>) -> Underwater
     let edge = min(min(bent.x, bent.y), min(1.0 - bent.x, 1.0 - bent.y));
     let uv = mix(straight, bent, smoothstep(0.0, 0.05, edge));
     let bent_d = textureLoad(t_depth, clamp(vec2<i32>(uv * screen), vec2<i32>(0), vec2<i32>(screen) - 1), 0);
-    if bent_d <= 0.0 { return Underwater(uv, WATER_BOTTOMLESS, WATER_BOTTOMLESS); }
+    if bent_d <= 0.0 { return Underwater(uv, WATER_BOTTOMLESS, WATER_BOTTOMLESS, vec3f(0.0)); }
     let there = water_to(pos_ws, uv, bent_d);
-    if there.y * ray.y > 0.0 { return seen; }
-    return Underwater(uv, there.x, max(there.y, 0.0));
+    if there.y * ray.y < 0.0 { return seen; }
+    return Underwater(uv, length(there), max(-there.y, 0.0), there);
+}
+
+// Brightest the waves focus the sun, against its light on still water.
+const CAUSTICS_MAX: f32 = 6.0;
+// Metres it blurs over for each metre of depth in open water.
+const CAUSTICS_SPREAD: f32 = 0.06;
+
+// What the waves make of the light on the seabed at `bed` (world), `depth` under water, of which
+// `pixel` metres are a pixel: the sun's part of it brightens where they bend its rays together. The
+// rays that arrive are followed back up to the surface, whose curvature there tells how far a bundle
+// of them has narrowed (one sheet of light: where several cross only the nearest counts).
+fn caustics(bed: vec3<f32>, depth: f32, pixel: f32) -> f32 {
+    if cp.num_sky_lights == 0u || depth <= 0.0 { return 1.0; }
+    let sun = sky_lights[0];
+    let L = sun_direction();
+    let bent = refract(-L, vec3f(0.0, 1.0, 0.0), 1.0 / WATER_IOR);
+    let contrast = exp(-WATER_SCATTERING * depth) * smoothstep(0.05, 0.2, L.y);
+    if contrast < 0.05 { return 1.0; }
+
+    let above = bed.xz - bent.xz / bent.y * depth;
+    let shelter = ocean_shelter(ocean, t_ocean_shore, s_ocean, above);
+    // How far a slope of 1 moves a ray sideways on its way down.
+    let shift = (1.0 - 1.0 / WATER_IOR) * depth;
+    // The ripples that focus nearer the surface have scattered their light again down here, the less
+    // the calmer they are; the sun's own width is left.
+    let blur = max(pixel, max(CAUSTICS_SPREAD * shelter[ocean.cascades - 1u], 2.0 * SUN_RADIUS) * depth);
+    var at = above;
+    var slope_x = vec2f(0.0);
+    var slope_z = vec2f(0.0);
+    for (var pass_index = 0u; pass_index < 2u; pass_index++) {
+        var slope = vec2f(0.0);
+        // Not the first cascade: waves that long hardly focus in water this clear.
+        for (var c = 1u; c < ocean.cascades; c++) {
+            let texel = ocean.lengths[c] / f32(ocean.size);
+            let lod = max(log2(blur / texel), 0.0);
+            // Its waves are blurred away, and so are the shorter ones'.
+            if blur * 6.0 > ocean.lengths[c] { break; }
+            let uv = at / ocean.lengths[c] + ocean.origin_uv[c].xy;
+            let here = textureSampleLevel(t_ocean_slope, s_ocean, uv, c, lod).xy;
+            slope += here * shelter[c];
+            if pass_index == 1u {
+                let step = exp2(lod) / f32(ocean.size);
+                let along = shelter[c] / (step * ocean.lengths[c]);
+                slope_x += (textureSampleLevel(t_ocean_slope, s_ocean, uv + vec2f(step, 0.0), c, lod).xy - here) * along;
+                slope_z += (textureSampleLevel(t_ocean_slope, s_ocean, uv + vec2f(0.0, step), c, lod).xy - here) * along;
+            }
+        }
+        at = above - shift * slope;
+    }
+    let area = (1.0 + shift * slope_x.x) * (1.0 + shift * slope_z.y) - shift * shift * slope_x.y * slope_z.x;
+    let focus = min(1.0 / max(abs(area), 1e-3), CAUSTICS_MAX);
+
+    let rot = mat3x3<f32>(camera.inv_view[0].xyz, camera.inv_view[1].xyz, camera.inv_view[2].xyz);
+    let bed_vs = (bed - camera.inv_view[3].xyz) * rot;
+    let cascade = select_cascade(bed_vs, -bed_vs.z);
+    let clip = sp.view_to_shadow[cascade] * vec4f(bed_vs, 1.0);
+    let shadow_uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    let ref_depth = clip.z / clip.w - cascade_texel(sp.view_to_shadow[cascade], sp.inv_shadow_map_size).y;
+    let lit = select(textureSampleCompareLevel(t_shadow, s_shadow, shadow_uv, i32(cascade), ref_depth), 1.0, debug.disable_shadows != 0u);
+    let direct = dot(sun.color, vec3f(1.0 / 3.0)) * lit * sun.intensity * L.y * cloud_transmittance(bed) / PI;
+    let sky = dot(sky_color(vec3f(0.0, 1.0, 0.0)), vec3f(1.0 / 3.0)) * probe_params.indirect_intensity;
+    return 1.0 + (focus - 1.0) * contrast * direct / max(direct + sky, 1e-6);
 }
 
 struct WaterOutput {
@@ -3711,6 +3774,7 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     let N = wave.N;
     let below = wave.below;
     let foam = select(water_foam(in.still), 0.0, below);
+    let pixel = max(length(dpdx(in.still)), length(dpdy(in.still)));
     let alpha = mix(wave.alpha, 1.0, foam);
     let roughness = sqrt(alpha);
 
@@ -3746,6 +3810,14 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     body *= 1.0 - foam;
     passed *= 1.0 - foam;
     reflectance *= 1.0 - foam;
+    // Before the lights and the reflections, so that they needn't keep what it takes in registers.
+    var seen = vec3f(0.0);
+    if any(passed > vec3f(0.002)) {
+        seen = textureSampleLevel(t_scene_lit, s_linear, behind.uv, 0.0).rgb * passed;
+        if !below && behind.path < WATER_BOTTOMLESS && any(passed > vec3f(0.02)) {
+            seen *= caustics(pos_ws + behind.to, behind.depth, pixel);
+        }
+    }
 
     let albedo = WATER_ALBEDO * body + FOAM_ALBEDO * foam;
     let surf_vs = standard_surface(normalize(N * rot), normalize(-pos_vs), albedo, f0, alpha, vec3f(0.0));
@@ -3790,10 +3862,7 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         }
     }
 
-    var surface = color * cp.exposure + reflectance * reflected;
-    if any(passed > vec3f(0.002)) {
-        surface += textureSampleLevel(t_scene_lit, s_linear, behind.uv, 0.0).rgb * passed;
-    }
+    var surface = color * cp.exposure + reflectance * reflected + seen;
     // The last centimetres run out over the shore instead of ending in a line.
     let shore = select(smoothstep(0.0, 0.1, behind.path), 1.0, below);
     if shore < 1.0 {
