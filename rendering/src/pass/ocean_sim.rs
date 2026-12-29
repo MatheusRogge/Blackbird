@@ -2,10 +2,14 @@
 //! the wind goes through an inverse FFT per cascade into displacement and slope textures, which
 //! `pass::water` draws the tiles picked here with. Does nothing without a sea in view.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    sync::{Arc, Mutex, RwLock},
+    thread::JoinHandle,
+};
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::world::World;
+use ultraviolet::DVec3;
 
 use crate::{
     bounds::Frustum,
@@ -15,7 +19,7 @@ use crate::{
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
-    surf,
+    surf::{self, SurfMap},
     terrain::{Heightfield, Terrain},
     waterline::{self, Waterlines},
 };
@@ -178,16 +182,43 @@ impl Objects {
 /// How deep the water is over the world's first terrain (`ocean::shore_map`) and how the swell
 /// arrives there (`surf::surf_map`).
 struct Shore {
-    /// What it was made from: the heights, where they start, and the sea's level.
+    /// What it was made from: the heights, where they lie, and the sea's level.
     heightfield: Arc<Heightfield>,
-    ground: f64,
+    origin: DVec3,
     sea_level: f32,
     size: [u32; 2],
     view: wgpu::TextureView,
-    /// The surf's period and direction, as asked for, and where it runs to if there is any.
+    /// The surf's period and direction, as asked for, and how it runs without walls, if there is any.
     swell: (f32, Option<f32>),
-    toward: Option<[f32; 2]>,
+    surf_map: Option<Arc<SurfMap>>,
     surf: wgpu::TextureView,
+    /// `surf` without any walls.
+    open_surf: wgpu::TextureView,
+    /// The walls `surf` runs around (`Waterlines::walls`), or will once `bending` is done.
+    walls: Vec<Arc<[[f64; 2]]>>,
+    bending: Option<JoinHandle<Vec<[f32; 4]>>>,
+}
+
+impl Shore {
+    /// Works out on a thread how the surf runs around `walls`; until that is done it runs as before.
+    fn bend(&mut self, queue: &wgpu::Queue, walls: Vec<Arc<[[f64; 2]]>>) {
+        let Some(map) = &self.surf_map else { return };
+        if let Some(done) = self.bending.take_if(|b| b.is_finished()) {
+            write_texels(queue, self.surf.texture(), bytemuck::cast_slice(&done.join().expect("the surf's thread panicked")));
+        }
+        let same = walls.len() == self.walls.len() && walls.iter().zip(&self.walls).all(|(a, b)| Arc::ptr_eq(a, b));
+        if self.bending.is_none() && !same {
+            self.walls = walls.clone();
+            let map = Arc::clone(map);
+            let thread = std::thread::Builder::new().name("surf".into());
+            self.bending = Some(thread.spawn(move || map.texels(walls.iter().flat_map(|w| w.iter()))).expect("failed to spawn the surf's thread"));
+        }
+    }
+}
+
+fn write_texels(queue: &wgpu::Queue, texture: &wgpu::Texture, texels: &[u8]) {
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texels.len() as u32 / texture.height()), rows_per_image: None };
+    queue.write_texture(texture.as_image_copy(), texels, layout, texture.size());
 }
 
 fn shore_texture(device: &wgpu::Device, queue: &wgpu::Queue, [width, height]: [u32; 2], format: wgpu::TextureFormat, texels: &[u8]) -> wgpu::TextureView {
@@ -202,8 +233,7 @@ fn shore_texture(device: &wgpu::Device, queue: &wgpu::Queue, [width, height]: [u
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texels.len() as u32 / height), rows_per_image: None };
-    queue.write_texture(texture.as_image_copy(), texels, layout, size);
+    write_texels(queue, &texture, texels);
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
@@ -436,7 +466,7 @@ impl Pass for OceanSimPass {
 
         let terrain = world.get_entities::<Terrain>().first().copied();
         let swell = (surf::period(sea.swell_height), sea.swell_direction);
-        let current = |shore: &Shore, t: &Terrain| Arc::ptr_eq(&shore.heightfield, &t.heightfield) && shore.ground == t.origin.y && shore.sea_level == sea.sea_level && shore.swell == swell;
+        let current = |shore: &Shore, t: &Terrain| Arc::ptr_eq(&shore.heightfield, &t.heightfield) && shore.origin == t.origin && shore.sea_level == sea.sea_level && shore.swell == swell;
         let stale = match (&self.shore, terrain) {
             (Some(shore), Some(terrain)) => !current(shore, terrain),
             (shore, terrain) => shore.is_some() != terrain.is_some(),
@@ -445,28 +475,29 @@ impl Pass for OceanSimPass {
             self.shore = terrain.map(|t| {
                 let (size, texels) = ocean::shore_map(t, sea.sea_level);
                 let surf = surf::surf_map(t, size, sea.sea_level, swell.0, swell.1);
-                let (toward, surf) = match &surf {
-                    Some(map) => (Some(map.toward), shore_texture(device, queue, size, SURF_FORMAT, bytemuck::cast_slice(&map.texels))),
-                    None => (None, shore_texture(device, queue, [1, 1], SURF_FORMAT, &[0; 16])),
-                };
+                let (surf_size, surf_texels) = surf.as_ref().map_or(([1, 1], vec![[0.0; 4]]), |map| (size, map.texels([])));
+                let [surf_view, open_surf] = [(); 2].map(|()| shore_texture(device, queue, surf_size, SURF_FORMAT, bytemuck::cast_slice(&surf_texels)));
                 Shore {
                     heightfield: Arc::clone(&t.heightfield),
-                    ground: t.origin.y,
+                    origin: t.origin,
                     sea_level: sea.sea_level,
                     size,
                     view: shore_texture(device, queue, size, SHORE_FORMAT, &texels),
                     swell,
-                    toward,
-                    surf,
+                    surf_map: surf.map(Arc::new),
+                    surf: surf_view,
+                    open_surf,
+                    walls: Vec::new(),
+                    bending: None,
                 }
             });
             self.generation += 1;
         }
-        let toward = self.shore.as_ref().and_then(|s| s.toward);
+        let toward = self.shore.as_ref().and_then(|s| s.surf_map.as_ref()).map(|map| map.toward);
         let shore_uv = terrain.zip(self.shore.as_ref()).map_or([0.0; 4], |(t, shore)| ocean::shore_uv(t, shore.size, &ctx.origin));
         let [shore_view, surf_view] = match &self.shore {
-            Some(shore) => [&shore.view, &shore.surf],
-            None => self.no_shore.get_or_insert_with(|| [shore_texture(device, queue, [1, 1], SHORE_FORMAT, &[255]), shore_texture(device, queue, [1, 1], SURF_FORMAT, &[0; 16])]).each_ref(),
+            Some(shore) => [shore.view.clone(), shore.surf.clone()],
+            None => self.no_shore.get_or_insert_with(|| [shore_texture(device, queue, [1, 1], SHORE_FORMAT, &[255]), shore_texture(device, queue, [1, 1], SURF_FORMAT, &[0; 16])]).clone(),
         };
 
         let spectrum = Spectrum::new(sea, wind, toward, detail);
@@ -507,6 +538,9 @@ impl Pass for OceanSimPass {
         } else {
             Vec::new()
         };
+        if let Some(shore) = &mut self.shore {
+            shore.bend(queue, self.waterlines.walls());
+        }
         let params = OceanParams {
             lengths: CASCADE_LENGTHS,
             band_low: bands.map(|b| b[0]),
@@ -546,7 +580,7 @@ impl Pass for OceanSimPass {
                     layout: &objects.pipeline.get_bind_group_layout(0),
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: params_buffer.binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(surf_view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(self.shore.as_ref().map_or(&surf_view, |s| &s.open_surf)) },
                     ],
                 });
                 objects.group = Some((self.generation, group));
@@ -600,7 +634,7 @@ impl Pass for OceanSimPass {
             // The two orders of the displacement textures, and a first frame's lone one, apart.
             generation: self.generation * 4 + self.current as u64 + 2 * u64::from(!continuous),
             tiles: tiles.len() as u32,
-            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone(), shore_view.clone(), surf_view.clone(), objects.view.clone()],
+            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone(), shore_view, surf_view, objects.view.clone()],
         });
         self.continuous = true;
     }

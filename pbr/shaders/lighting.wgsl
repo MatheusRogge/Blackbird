@@ -3529,7 +3529,6 @@ fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u
     var surf = surf_place(ocean, t_ocean_surf, still);
     let objects = water_objects(still);
     let shelter = water_shelter(still, objects.x);
-    surf.share *= 1.0 - 0.9 * objects.x;
     let cell = exp2(log_cell);
     var out: WaterVertex;
     out.surf_N = vec3f(0.0, 1.0, 0.0);

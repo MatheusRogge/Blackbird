@@ -10,12 +10,25 @@ const GRAVITY: f64 = 9.81;
 /// Metres of water at which the swell slows no further, on land too: it runs up the beach at that.
 const SHALLOWEST: f64 = 0.35;
 
+/// The speed (m/s) at which the swell would cross a wall: so slowly that it goes round, but a closed
+/// harbour still gets a time.
+const WALL_SPEED: f64 = 0.05;
+
 pub(crate) struct SurfMap {
-    /// Per texel: seconds since the crest entered, metres of water (negative on land), the waves'
-    /// height against the open sea's, and their speed (m/s).
-    pub texels: Vec<[f32; 4]>,
     /// Toward which the swell runs where it enters, world x and z.
     pub toward: [f32; 2],
+    size: [usize; 2],
+    /// Metres between cells, and where the first lies (world x, z).
+    step: [f64; 2],
+    origin: [f64; 2],
+    period: f64,
+    /// Cells where the swell enters, and when.
+    entering: Vec<(usize, f64)>,
+    /// Per cell, without any walls: what `texels` returns.
+    time: Vec<f64>,
+    depth: Vec<f64>,
+    height: Vec<f64>,
+    speed: Vec<f64>,
 }
 
 /// Seconds between the crests of a swell this high (m), as long swells are the high ones; it goes
@@ -95,55 +108,23 @@ pub(crate) fn surf_map(terrain: &Terrain, size: [u32; 2], sea_level: f32, period
     let mean = |k: usize| entering.iter().map(|&i| speed[i][k]).sum::<f64>() / entering.len() as f64;
     let (enters_at, group) = (mean(0), mean(1));
 
-    // Fast marching (Sethian 1996): settles the cells in the order the front reaches them.
-    let mut time = vec![f64::INFINITY; depth.len()];
-    let mut settled = vec![false; depth.len()];
-    let mut front = BinaryHeap::new();
     let ahead = |i: usize| ((i % columns) as f64 * step[0] * toward[0] + (i / columns) as f64 * step[1] * toward[1]) / enters_at;
     let first = entering.iter().map(|&i| ahead(i)).fold(f64::INFINITY, f64::min);
-    for &i in &entering {
-        time[i] = ahead(i) - first;
-        front.push(Front { time: time[i], cell: i });
-    }
-    while let Some(Front { cell, .. }) = front.pop() {
-        if std::mem::replace(&mut settled[cell], true) {
-            continue;
-        }
-        let (x, z) = (cell % columns, cell / columns);
-        let beside = [(x > 0).then(|| cell - 1), (x + 1 < columns).then(|| cell + 1), (z > 0).then(|| cell - columns), (z + 1 < rows).then(|| cell + columns)];
-        for next in beside.into_iter().flatten().filter(|&n| !settled[n]) {
-            let (x, z) = (next % columns, next / columns);
-            let known = |ok: bool, at: usize| if ok && settled[at] { time[at] } else { f64::INFINITY };
-            let a = known(x > 0, next.wrapping_sub(1)).min(known(x + 1 < columns, next + 1));
-            let b = known(z > 0, next.wrapping_sub(columns)).min(known(z + 1 < rows, next + columns));
-            let slowness = 1.0 / speed[next][0];
-            let alone = (a + step[0] * slowness).min(b + step[1] * slowness);
-            let [p, q] = step.map(|s| 1.0 / (s * s));
-            let both = if a.is_finite() && b.is_finite() {
-                let root = (p + q) * slowness * slowness - p * q * (a - b) * (a - b);
-                if root >= 0.0 { (p * a + q * b + root.sqrt()) / (p + q) } else { f64::INFINITY }
-            } else {
-                f64::INFINITY
-            };
-            let at = if both >= a.max(b) { both.min(alone) } else { alone };
-            if at < time[next] {
-                time[next] = at;
-                front.push(Front { time: at, cell: next });
-            }
-        }
-    }
-    // Where two parts of a front meet, and across the depth's own steps, the crests turn smoothly.
-    for _ in 0..3 {
-        let before = time.clone();
-        for z in 1..rows - 1 {
-            for x in 1..columns - 1 {
-                let i = z * columns + x;
-                time[i] = 0.5 * before[i] + 0.125 * (before[i - 1] + before[i + 1] + before[i - columns] + before[i + columns]);
-            }
-        }
-    }
-
-    let texels = (0..depth.len())
+    let mut map = SurfMap {
+        toward: toward.map(|v| v as f32),
+        size: [columns, rows],
+        step,
+        origin: [terrain.origin.x, terrain.origin.z],
+        period,
+        entering: entering.iter().map(|&i| (i, ahead(i) - first)).collect(),
+        speed: speed.iter().map(|s| s[0]).collect(),
+        depth,
+        height: Vec::new(),
+        time: Vec::new(),
+    };
+    map.time = map.arrivals(&[]);
+    let time = &map.time;
+    map.height = (0..time.len())
         .map(|i| {
             let (x, z) = (i % columns, i / columns);
             let slope = |low: usize, high: usize, step: f64| (time[high] - time[low]) / step;
@@ -152,11 +133,101 @@ pub(crate) fn surf_map(terrain: &Terrain, size: [u32; 2], sea_level: f32, period
             let straight = (gx * toward[0] + gz * toward[1]) / f64::hypot(gx, gz).max(1e-9);
             // Energy that got round a corner is what little of the crest bent there.
             let bent = 0.3 + 0.7 * ((straight + 0.3) / 1.0).clamp(0.0, 1.0);
-            let height = (group / speed[i][1]).sqrt().min(1.6) * bent;
-            [time[i], depth[i], height, speed[i][0]].map(|v| v as f32)
+            (group / speed[i][1]).sqrt().min(1.6) * bent
         })
         .collect();
-    Some(SurfMap { texels, toward: toward.map(|v| v as f32) })
+    Some(map)
+}
+
+/// The share of a wave's height left where walls hold it up by `delay` periods: that behind a knife
+/// edge by how much longer the way round it is (ITU-R P.526), taken as whole up to its shadow.
+fn left_behind(delay: f64) -> f64 {
+    let v = 2.0 * delay.max(0.0).sqrt() - 0.88;
+    0.452 / (v.hypot(1.0) + v)
+}
+
+impl SurfMap {
+    /// The seconds from where the swell enters to each cell, around the `walled` ones.
+    fn arrivals(&self, walled: &[bool]) -> Vec<f64> {
+        let ([columns, rows], step) = (self.size, self.step);
+        let is_wall = |i: usize| walled.get(i).is_some_and(|&w| w);
+        // Fast marching (Sethian 1996): settles the cells in the order the front reaches them.
+        let mut time = vec![f64::INFINITY; self.speed.len()];
+        let mut settled = vec![false; time.len()];
+        let mut front = BinaryHeap::new();
+        for &(i, at) in &self.entering {
+            time[i] = at;
+            front.push(Front { time: at, cell: i });
+        }
+        while let Some(Front { cell, .. }) = front.pop() {
+            if std::mem::replace(&mut settled[cell], true) {
+                continue;
+            }
+            let (x, z) = (cell % columns, cell / columns);
+            let beside = [(x > 0).then(|| cell - 1), (x + 1 < columns).then(|| cell + 1), (z > 0).then(|| cell - columns), (z + 1 < rows).then(|| cell + columns)];
+            for next in beside.into_iter().flatten().filter(|&n| !settled[n]) {
+                let (x, z) = (next % columns, next / columns);
+                let known = |ok: bool, at: usize| if ok && settled[at] { time[at] } else { f64::INFINITY };
+                let a = known(x > 0, next.wrapping_sub(1)).min(known(x + 1 < columns, next + 1));
+                let b = known(z > 0, next.wrapping_sub(columns)).min(known(z + 1 < rows, next + columns));
+                let slowness = 1.0 / if is_wall(next) { WALL_SPEED } else { self.speed[next] };
+                let alone = (a + step[0] * slowness).min(b + step[1] * slowness);
+                let [p, q] = step.map(|s| 1.0 / (s * s));
+                let both = if a.is_finite() && b.is_finite() {
+                    let root = (p + q) * slowness * slowness - p * q * (a - b) * (a - b);
+                    if root >= 0.0 { (p * a + q * b + root.sqrt()) / (p + q) } else { f64::INFINITY }
+                } else {
+                    f64::INFINITY
+                };
+                let at = if both >= a.max(b) { both.min(alone) } else { alone };
+                if at < time[next] {
+                    time[next] = at;
+                    front.push(Front { time: at, cell: next });
+                }
+            }
+        }
+        // A wall stands in the wave that hits it, not in the one that comes round to its back.
+        let through = time.clone();
+        for i in (0..time.len()).filter(|&i| is_wall(i)) {
+            let (x, z) = (i % columns, i / columns);
+            let around = (z.saturating_sub(1)..(z + 2).min(rows)).flat_map(|z| (x.saturating_sub(1)..(x + 2).min(columns)).map(move |x| z * columns + x));
+            time[i] = around.filter(|&n| !is_wall(n)).map(|n| through[n]).fold(through[i], f64::min);
+        }
+        // Where two parts of a front meet, and across the depth's own steps, the crests turn smoothly.
+        for _ in 0..3 {
+            let before = time.clone();
+            for z in 1..rows - 1 {
+                for x in 1..columns - 1 {
+                    let i = z * columns + x;
+                    let beside = [i - 1, i + 1, i - columns, i + columns];
+                    if !is_wall(i) && !beside.iter().any(|&n| is_wall(n)) {
+                        time[i] = 0.5 * before[i] + 0.125 * beside.iter().map(|&n| before[n]).sum::<f64>();
+                    }
+                }
+            }
+        }
+        time
+    }
+
+    /// Per cell: seconds since the crest entered, metres of water (negative on land), the waves'
+    /// height against the open sea's, and their speed (m/s). They bend around `walls`, points (world
+    /// x, z) no further apart than cells, and are lower the further they had to.
+    pub fn texels<'a>(&self, walls: impl IntoIterator<Item = &'a [f64; 2]>) -> Vec<[f32; 4]> {
+        let mut walled = vec![false; self.time.len()];
+        let mut any = false;
+        for wall in walls {
+            let [x, z] = [0, 1].map(|k| ((wall[k] - self.origin[k]) / self.step[k]).round());
+            if x >= 0.0 && z >= 0.0 && x < self.size[0] as f64 && z < self.size[1] as f64 {
+                walled[z as usize * self.size[0] + x as usize] = true;
+                any = true;
+            }
+        }
+        let around = any.then(|| self.arrivals(&walled));
+        let time = around.as_ref().unwrap_or(&self.time);
+        (0..time.len())
+            .map(|i| [time[i], self.depth[i], self.height[i] * left_behind((time[i] - self.time[i]) / self.period), self.speed[i]].map(|v| v as f32))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -172,7 +243,27 @@ mod tests {
     }
 
     fn at(map: &SurfMap, x: usize, z: usize) -> [f32; 4] {
-        map.texels[z / 4 * 101 + x / 4]
+        map.texels([])[z / 4 * 101 + x / 4]
+    }
+
+    #[test]
+    fn waves_bend_around_the_end_of_a_wall_and_are_lower_behind_it() {
+        // Deep water, waves toward −Z.
+        let map = surf_map(&terrain(|_, _| -20.0), [101, 101], 0.0, 6.0, Some(-90.0)).expect("a sea");
+        let wall = |from: i32, to: i32| map.texels(&(from..to).map(|x| [f64::from(x), 200.0]).collect::<Vec<_>>());
+        let at = |texels: &[[f32; 4]], x: usize, z: usize| texels[z / 4 * 101 + x / 4];
+        let open = map.texels([]);
+
+        let half = wall(0, 200);
+        let [near, deep] = [160, 80].map(|x| at(&half, x, 120)[2] / at(&open, x, 120)[2]);
+        assert!((0.3..0.7).contains(&near) && deep < 0.7 * near, "{near} {deep}");
+        // Away from the end the crests come later: they curve around it.
+        assert!(at(&half, 80, 120)[0] > at(&half, 160, 120)[0] + 3.0);
+        assert_eq!(at(&half, 300, 120), at(&open, 300, 120));
+        assert_eq!(at(&half, 80, 260), at(&open, 80, 260), "in front of it");
+
+        let narrow = wall(192, 208);
+        assert!(at(&narrow, 200, 40)[2] > 0.75 * at(&open, 200, 40)[2], "they close in behind a narrow one");
     }
 
     #[test]

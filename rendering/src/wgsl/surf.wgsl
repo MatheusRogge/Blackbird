@@ -8,7 +8,7 @@ struct SurfPlace {
     depth:  f32,
     height: f32,
     speed:  f32,
-    // Which way it runs (x, z), unit.
+    // Which way it runs (x, z): unit, less where waves from two ways meet.
     toward: vec2<f32>,
     // 0..1: how far the swell is these waves here, not the open sea's.
     share:  f32,
@@ -56,7 +56,8 @@ fn surf_place(ocean: OceanParams, map: texture_2d<f32>, x: vec2<f32>) -> SurfPla
     place.depth = sum.y;
     place.height = sum.z;
     place.speed = sum.w;
-    place.toward = slope / max(length(slope), 1e-6);
+    let ahead = slope * place.speed;
+    place.toward = ahead / max(length(ahead), 1.0);
     place.share = ocean_inland(uv, OCEAN_SURF_EDGE) * ocean_calm(ocean, x);
     return place;
 }
@@ -141,7 +142,9 @@ fn surf_shape(ocean: OceanParams, place: SurfPlace, x: vec2<f32>, time: f32, cel
         }
         lead = max(lead, height * e * e * (0.3 * steep + 1.5 * plunge) * step(cell, 2.0));
         crests += y * y * y;
-        level += 1.4 * width * height / length;
+        // The first and last wave fade out of the sum, or the water would step where they change.
+        let counts = select(select(1.0, fract(turns), o == 2), 1.0 - fract(turns), o == -1);
+        level += 1.87 * counts * width * height / length;
 
         let trail = select(0.0, exp(-since / (0.2 * period)), since > 0.0) * mix(0.6, 1.1, surf_along(wave + 97, across / 13.0));
         // Whole along the front's few metres, whatever the wave's width; torn behind it.

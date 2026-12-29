@@ -22,6 +22,10 @@ const RECUT: f64 = 0.4;
 /// waves close in around both, and the most.
 const LEE: f64 = 5.0;
 const MAX_LEE: f64 = 250.0;
+/// Obstacles this long (m) are walls to the swell; it passes smaller ones as if they weren't there.
+const WALL: f64 = 12.0;
+/// Metres a wall moves before the swell is worked out around it anew.
+const WALL_MOVED: f64 = 2.0;
 
 pub(crate) const MAX_POINTS: usize = 16384;
 
@@ -39,6 +43,9 @@ struct Cut {
     placed: Vec<([f64; 2], [f32; 2])>,
     placed_at: DMat4,
     toward: [f32; 2],
+    /// The points of those obstacles that are walls (world x, z), from where the mesh was at `walls_at`.
+    walls: Arc<[[f64; 2]]>,
+    walls_at: DMat4,
 }
 
 #[derive(Default)]
@@ -52,10 +59,10 @@ fn point(v: &Vertex) -> DVec3 {
     DVec3::new(x, y, z)
 }
 
-/// The most a point within `bounds` has changed height between two transforms.
-fn rise(bounds: &Aabb, a: DMat4, b: DMat4) -> f64 {
+/// The most a point within `bounds` has moved along each axis between two transforms.
+fn moved_by(bounds: &Aabb, a: DMat4, b: DMat4) -> DVec3 {
     let far = origin::dvec3(bounds.min.abs().max_by_component(bounds.max.abs()));
-    (0..3).map(|i| (a.cols[i].y - b.cols[i].y).abs() * far[i]).sum::<f64>() + (a.cols[3].y - b.cols[3].y).abs()
+    (0..3).map(|i| (a.cols[i].xyz() - b.cols[i].xyz()).abs() * far[i]).fold((a.cols[3].xyz() - b.cols[3].xyz()).abs(), |sum, d| sum + d)
 }
 
 /// The points where the triangles cross the height `level`, one per cell of a grid of `SPACING`,
@@ -97,7 +104,18 @@ impl Cut {
         let placed = bounds.transformed(origin::mat4(mesh.transform));
         let crosses = !bounds.is_empty() && placed.min.y < level && placed.max.y > level;
         let (points, obstacles) = if crosses { cut(&mesh.vertices, &mesh.indices, mesh.transform, f64::from(level)) } else { Default::default() };
-        Self { vertices: Arc::clone(&mesh.vertices), bounds, transform: mesh.transform, level, points, obstacles, placed: Vec::new(), placed_at: mesh.transform, toward: [0.0; 2] }
+        Self { vertices: Arc::clone(&mesh.vertices), bounds, transform: mesh.transform, level, points, obstacles, placed: Vec::new(), placed_at: mesh.transform, toward: [0.0; 2], walls: Arc::new([]), walls_at: mesh.transform }
+    }
+
+    fn find_walls(&mut self, transform: DMat4) {
+        self.walls_at = transform;
+        let placed = self.obstacles.iter().map(|obstacle| self.points[obstacle.clone()].iter().map(|&p| transform.transform_point3(p)).map(|p| [p.x, p.z]).collect::<Vec<_>>());
+        let long = |points: &Vec<[f64; 2]>| {
+            let ends = |k: usize| points.iter().fold((f64::MAX, f64::MIN), |(low, high), p| (low.min(p[k]), high.max(p[k])));
+            let [x, z] = [ends(0), ends(1)].map(|(low, high)| high - low);
+            x.hypot(z) >= WALL
+        };
+        self.walls = placed.filter(long).flatten().collect();
     }
 
     fn place(&mut self, transform: DMat4, toward: [f32; 2]) {
@@ -138,14 +156,26 @@ impl Waterlines {
             }
             let known = slot.as_ref().filter(|c| Arc::ptr_eq(&c.vertices, &mesh.vertices) && c.level == level);
             let moved = known.is_none_or(|c| c.placed_at != mesh.transform);
-            if known.is_none_or(|c| moved && rise(&c.bounds, c.transform, mesh.transform) > RECUT) {
+            if known.is_none_or(|c| moved && moved_by(&c.bounds, c.transform, mesh.transform).y > RECUT) {
                 let bounds = *bounds.entry(mesh.vertices.as_ptr()).or_insert_with(|| Aabb::from_points(mesh.vertices.iter().map(|v| v.position.into())));
-                *slot = Some(Cut::new(mesh, bounds, level));
+                let mut new = Cut::new(mesh, bounds, level);
+                match known {
+                    // Bobbing isn't worth another surf map.
+                    Some(old) if old.points.is_empty() == new.points.is_empty() => (new.walls, new.walls_at) = (Arc::clone(&old.walls), old.walls_at),
+                    _ => new.find_walls(mesh.transform),
+                }
+                *slot = Some(new);
             }
             let Some(cut) = slot else { continue };
             if cut.points.is_empty() {
                 cut.placed_at = mesh.transform;
                 continue;
+            }
+            if moved && !cut.walls.is_empty() {
+                let by = moved_by(&cut.bounds, cut.walls_at, mesh.transform);
+                if by.x.hypot(by.z) > WALL_MOVED {
+                    cut.find_walls(mesh.transform);
+                }
             }
             if moved || cut.toward != toward {
                 cut.place(mesh.transform, toward);
@@ -160,6 +190,12 @@ impl Waterlines {
             out.truncate(MAX_POINTS);
         }
         out
+    }
+
+    /// What the swell has to go round, as `points` last found it: points (world x, z) of each mesh,
+    /// the same `Arc` for as long as it stays where it is.
+    pub fn walls(&self) -> Vec<Arc<[[f64; 2]]>> {
+        self.cuts.iter().filter_map(|(_, cut)| cut.as_ref()).filter(|c| !c.walls.is_empty()).map(|c| Arc::clone(&c.walls)).collect()
     }
 }
 
@@ -206,5 +242,24 @@ mod tests {
 
         world.get_entity_mut::<Mesh>(boat).expect("boat").transform = DMat4::from_translation(DVec3::new(100.0, 9.0, 0.0));
         assert!(points(&mut lines, &world).is_empty(), "lifted out");
+    }
+
+    #[test]
+    fn only_long_obstacles_are_walls_and_bobbing_keeps_them() {
+        let mut world = World::default();
+        world.add_entity(block([4.0, 8.0], DVec3::zero()));
+        let ship = world.add_entity(block([10.0, 40.0], DVec3::new(100.0, 0.0, 0.0)));
+        let mut lines = Waterlines::default();
+        let mut walls_at = |x: f64, y: f64| {
+            world.get_entity_mut::<Mesh>(ship).expect("ship").transform = DMat4::from_translation(DVec3::new(x, y, 0.0));
+            points(&mut lines, &world);
+            lines.walls()
+        };
+        let first = walls_at(100.0, 0.0);
+        assert!(first.len() == 1 && first[0].iter().all(|p| (p[0] - 100.0).abs() < 5.1));
+        assert!(Arc::ptr_eq(&first[0], &walls_at(100.5, 0.6)[0]), "bobbing");
+        assert!(walls_at(110.0, 0.0)[0].iter().all(|p| (p[0] - 110.0).abs() < 5.1));
+        assert!(walls_at(110.0, 9.0).is_empty(), "lifted out");
+        assert_eq!(walls_at(110.0, 0.0).len(), 1, "back in");
     }
 }

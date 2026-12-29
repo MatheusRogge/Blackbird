@@ -6,7 +6,8 @@
 // r: the share of the waves it holds back, g: how near it is.
 
 @group(0) @binding(0) var<uniform> ocean: OceanParams;
-@group(0) @binding(1) var t_ocean_surf: texture_2d<f32>;
+// Without what stands in it, whose bent waves run every way.
+@group(0) @binding(1) var t_open_surf: texture_2d<f32>;
 
 // Metres a point's shelter reaches to either side, and its foam around it.
 const LEE_WIDTH: f32 = 2.5;
@@ -30,8 +31,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, @location(0) point: vec4<f32>) -> Ver
     var x = point.xy;
     if vi < 6u {
         out.at = vec2f(corner.x, corner.y * 2.0 - 1.0);
-        let place = surf_place(ocean, t_ocean_surf, x);
-        let toward = select(ocean.far.xy, place.toward, place.share > 0.0);
+        let place = surf_place(ocean, t_open_surf, x);
+        let toward = normalize(select(ocean.far.xy, place.toward, place.share > 0.0 && any(place.toward != vec2f(0.0))));
         x += toward * corner.x * point.z + vec2f(-toward.y, toward.x) * out.at.y * LEE_WIDTH;
     } else {
         out.at = corner * 2.0 - 1.0;
