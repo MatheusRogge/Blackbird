@@ -15,6 +15,7 @@ use crate::{
     pass::{Pass, PassContext, PassDesc},
     resource::{ResourceDescriptor, ResourceId},
     shader::ShaderAsset,
+    terrain::{Heightfield, Terrain},
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -45,6 +46,8 @@ struct OceanParams {
     cascades: u32,
     calm_count: u32,
     foam: [f32; 4],
+    shore: [f32; 4],
+    carried: [f32; 4],
     calm: [[f32; 4]; MAX_CALM_AREAS],
 }
 
@@ -55,8 +58,8 @@ pub(crate) struct OceanFrame {
     pub generation: u64,
     pub tiles: u32,
     /// The displacement this frame and the last, the slopes and the foam, a layer per cascade;
-    /// then the foam's pattern.
-    pub views: [wgpu::TextureView; 5],
+    /// then the foam's pattern and the shore map.
+    pub views: [wgpu::TextureView; 6],
 }
 
 pub struct OceanOutputs {
@@ -98,6 +101,33 @@ struct Targets {
     texture_groups: [Vec<wgpu::BindGroup>; 2],
 }
 
+/// How deep the water is over the world's first terrain (`ocean::shore_map`).
+struct Shore {
+    /// What it was made from: the heights, where they start, and the sea's level.
+    heightfield: Arc<Heightfield>,
+    ground: f64,
+    sea_level: f32,
+    size: [u32; 2],
+    view: wgpu::TextureView,
+}
+
+fn shore_texture(device: &wgpu::Device, queue: &wgpu::Queue, [width, height]: [u32; 2], texels: &[u8]) -> wgpu::TextureView {
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ocean_shore"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width), rows_per_image: None };
+    queue.write_texture(texture.as_image_copy(), texels, layout, size);
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 pub struct OceanSimPass {
     node_id: Option<NodeId>,
     shader: ShaderAsset,
@@ -119,6 +149,9 @@ pub struct OceanSimPass {
     simulated: f32,
     wind: SeaWind,
     foam: FoamPattern,
+    shore: Option<Shore>,
+    /// Stands in for the shore map without a terrain.
+    no_shore: Option<wgpu::TextureView>,
 }
 
 impl OceanSimPass {
@@ -149,6 +182,8 @@ impl OceanSimPass {
             simulated: 0.0,
             wind: SeaWind::default(),
             foam: FoamPattern::default(),
+            shore: None,
+            no_shore: None,
         };
         (pass, OceanOutputs { params_id, tiles_id, frame })
     }
@@ -336,6 +371,25 @@ impl Pass for OceanSimPass {
         }
         let Some(targets) = &self.targets else { return };
 
+        let terrain = world.get_entities::<Terrain>().first().copied();
+        let current = |shore: &Shore, t: &Terrain| Arc::ptr_eq(&shore.heightfield, &t.heightfield) && shore.ground == t.origin.y && shore.sea_level == sea.sea_level;
+        let stale = match (&self.shore, terrain) {
+            (Some(shore), Some(terrain)) => !current(shore, terrain),
+            (shore, terrain) => shore.is_some() != terrain.is_some(),
+        };
+        if stale {
+            self.shore = terrain.map(|t| {
+                let (size, texels) = ocean::shore_map(t, sea.sea_level);
+                Shore { heightfield: Arc::clone(&t.heightfield), ground: t.origin.y, sea_level: sea.sea_level, size, view: shore_texture(device, queue, size, &texels) }
+            });
+            self.generation += 1;
+        }
+        let shore_uv = terrain.zip(self.shore.as_ref()).map_or([0.0; 4], |(t, shore)| ocean::shore_uv(t, shore.size, &ctx.origin));
+        let shore_view = match &self.shore {
+            Some(shore) => &shore.view,
+            None => self.no_shore.get_or_insert_with(|| shore_texture(device, queue, [1, 1], &[255])),
+        };
+
         let bands: [[f32; 2]; 4] = std::array::from_fn(|c| if c < detail.cascades as usize { spectrum.band(c) } else { [0.0; 2] });
         let mut calm = [[0.0; 4]; MAX_CALM_AREAS];
         for (slot, area) in calm.iter_mut().zip(&sea.calm) {
@@ -363,6 +417,8 @@ impl Pass for OceanSimPass {
             cascades: detail.cascades,
             calm_count: sea.calm.len().min(MAX_CALM_AREAS) as u32,
             foam: [foam_x, foam_z, ocean::foam_left(elapsed), spectrum.foam_from()],
+            shore: shore_uv,
+            carried: spectrum.carried(),
             calm,
         };
         params_buffer.write(queue, bytemuck::bytes_of(&params));
@@ -400,7 +456,7 @@ impl Pass for OceanSimPass {
             // The two orders of the displacement textures, and a first frame's lone one, apart.
             generation: self.generation * 4 + self.current as u64 + 2 * u64::from(!continuous),
             tiles: tiles.len() as u32,
-            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone()],
+            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone(), shore_view.clone()],
         });
         self.continuous = true;
     }

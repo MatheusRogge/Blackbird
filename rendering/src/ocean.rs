@@ -4,7 +4,7 @@
 use engine_core::{entity::Entity, world::World};
 use ultraviolet::{DVec3, Vec3};
 
-use crate::{bounds::Aabb, bounds::Frustum, origin::RenderOrigin};
+use crate::{bounds::Aabb, bounds::Frustum, origin::RenderOrigin, terrain::Terrain};
 
 /// Most `Ocean::calm` areas that apply. Mirrors `MAX_CALM_AREAS` in `wgsl/ocean.wgsl`.
 pub const MAX_CALM_AREAS: usize = 8;
@@ -30,6 +30,14 @@ const FOAM_CELL: [f64; 2] = [1.0, 0.5];
 const FOAM_PERIOD: f64 = 32.0;
 /// Share of the foam that goes every second.
 const FOAM_DECAY: f32 = 0.4;
+
+/// Metres of water past which the shore map tells no difference. Mirrored in the WGSL.
+const SHORE_DEPTH: f64 = 25.0;
+/// Most texels along each side of the shore map.
+const SHORE_SIZE: u32 = 1024;
+/// How high (significant height) a sea a metre of water carries: waves break at about 0.78 of the
+/// depth, and the highest are nearly twice the significant height.
+const CARRIED_HEIGHT: f32 = 0.45;
 
 const GRAVITY: f32 = 9.81;
 
@@ -157,6 +165,16 @@ impl Spectrum {
         4.0 * (1.5 * self.alpha * GRAVITY * GRAVITY / (5.0 * self.peak.powi(4))).sqrt()
     }
 
+    /// Per cascade, the share of its waves each metre of water carries: small ones reach the shore.
+    pub fn carried(&self) -> [f32; 4] {
+        let height = self.significant_height().max(0.01);
+        std::array::from_fn(|c| {
+            // Waves this long, the cascade's longest, are hardly ever higher than a tenth of it.
+            let highest = if c == 0 { height } else { height.min(0.1 * CASCADE_LENGTHS[c] / HANDOVER_WAVES) };
+            CARRIED_HEIGHT / highest
+        })
+    }
+
     /// Mean squared slope of the ripples finer than the finest cascade, down to those the water's
     /// own surface tension smooths out.
     pub fn unresolved_slope(&self) -> f32 {
@@ -249,6 +267,34 @@ impl View<'_> {
         let (x, y, z) = (away(self.eye.x, corner[0]), self.eye.y - f64::from(self.sea_level), away(self.eye.z, corner[1]));
         (x * x + y * y + z * z).sqrt()
     }
+}
+
+/// How deep the water over `terrain` is: the map's width and height, and its texels, the square root of
+/// the share of `SHORE_DEPTH` (0 on land), the first and last ones on the terrain's edges.
+pub(crate) fn shore_map(terrain: &Terrain, sea_level: f32) -> ([u32; 2], Vec<u8>) {
+    let field = &terrain.heightfield;
+    let size = [field.columns, field.rows].map(|n| n.clamp(2, SHORE_SIZE));
+    let along = |i: u32, size: u32, samples: u32| f64::from(i) / f64::from(size - 1) * f64::from(samples - 1);
+    let texels = (0..size[1])
+        .flat_map(|z| (0..size[0]).map(move |x| (x, z)))
+        .map(|(x, z)| {
+            let ground = terrain.origin.y + field.sample(along(x, size[0], field.columns), along(z, size[1], field.rows));
+            ((f64::from(sea_level) - ground).clamp(0.0, SHORE_DEPTH) / SHORE_DEPTH).sqrt() * 255.0
+        })
+        .map(|root| root.round() as u8)
+        .collect();
+    (size, texels)
+}
+
+/// `OceanParams::shore` for a map of `size` texels over `terrain`.
+pub(crate) fn shore_uv(terrain: &Terrain, size: [u32; 2], origin: &RenderOrigin) -> [f32; 4] {
+    let axis = |size: u32, start: f64, length: f64| {
+        let scale = f64::from(size - 1) / f64::from(size) / length;
+        [scale as f32, (-start * scale + 0.5 / f64::from(size)) as f32]
+    };
+    let x = axis(size[0], terrain.origin.x - origin.offset.x, terrain.size[0]);
+    let z = axis(size[1], terrain.origin.z - origin.offset.z, terrain.size[1]);
+    [x[0], z[0], x[1], z[1]]
 }
 
 /// Where a cascade's patch starts under the render origin, in patches: added to an origin-relative
@@ -425,6 +471,25 @@ mod tests {
         for (a, b) in at(4_096.0).into_iter().zip(at(4_608.0)) {
             let moved = (a - b).abs();
             assert!(moved.min(FOAM_PERIOD as f32 - moved) < 1e-2, "moved by {moved}");
+        }
+    }
+
+    #[test]
+    fn the_shore_map_holds_the_depth_where_the_terrain_is() {
+        use crate::terrain::Heightfield;
+        // A beach from 8 m under the terrain's origin to 4 m over it, along x.
+        let heightfield = Heightfield { columns: 4, rows: 2, heights: vec![-8.0, -4.0, 0.0, 4.0, -8.0, -4.0, 0.0, 4.0] };
+        let terrain = Terrain { heightfield: std::sync::Arc::new(heightfield), origin: DVec3::new(1000.0, 1.0, -50.0), size: [300.0, 100.0] };
+        let (size, texels) = shore_map(&terrain, 2.0);
+        assert_eq!(size, [4, 2]);
+        let origin = RenderOrigin { offset: DVec3::new(512.0, 0.0, 0.0), generation: 0 };
+        let uv = shore_uv(&terrain, size, &origin);
+        for (x, depth) in [(1000.0, 9.0), (1100.0, 5.0), (1200.0, 1.0), (1300.0, 0.0)] {
+            let p = origin.point(DVec3::new(x, 0.0, 50.0));
+            let (column, row) = ((p.x * uv[0] + uv[2]) * 4.0 - 0.5, (p.z * uv[1] + uv[3]) * 2.0 - 0.5);
+            assert!((column - column.round()).abs() < 1e-3 && (row - 1.0).abs() < 1e-3, "{column} {row}");
+            let root = f64::from(texels[4 + column.round() as usize]) / 255.0;
+            assert!((root * root * SHORE_DEPTH - depth).abs() < 0.1, "{} m at {x}", root * root * SHORE_DEPTH);
         }
     }
 

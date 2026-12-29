@@ -3436,6 +3436,7 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 @group(0) @binding(54) var t_foam_pattern: texture_2d_array<f32>;
 @group(0) @binding(55) var rain_cover: texture_depth_2d;
 @group(0) @binding(56) var<uniform> rain_view_proj: mat4x4<f32>;
+@group(0) @binding(57) var t_ocean_shore: texture_2d<f32>;
 
 // What deep water sends back of the light that enters it: little, and hardly any red.
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
@@ -3473,13 +3474,14 @@ struct WaterVertex {
 }
 
 fn ocean_displacement(t: texture_2d_array<f32>, still: vec2<f32>, log_cell: f32) -> vec3<f32> {
+    let shelter = ocean_shelter(ocean, t_ocean_shore, s_ocean, still);
     var sum = vec3f(0.0);
     for (var c = 0u; c < ocean.cascades; c++) {
         // The mip whose texels are as wide as the vertices are apart: finer waves would alias.
         let lod = max(log_cell - log2(ocean.lengths[c] / f32(ocean.size)), 0.0);
-        sum += textureSampleLevel(t, s_ocean, still / ocean.lengths[c] + ocean.origin_uv[c].xy, c, lod).xyz;
+        sum += textureSampleLevel(t, s_ocean, still / ocean.lengths[c] + ocean.origin_uv[c].xy, c, lod).xyz * shelter[c];
     }
-    return sum * ocean_shelter(ocean, still);
+    return sum;
 }
 
 @vertex
@@ -3569,15 +3571,17 @@ fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, view_dir: vec3<f32>) -> Wa
     // The slopes, and the spread of those a pixel averages over, which roughens it instead.
     let dx = dpdx(still);
     let dy = dpdy(still);
-    var waves = vec4f(0.0);
+    let shelter = ocean_shelter(ocean, t_ocean_shore, s_ocean, still);
+    var slope = vec2f(0.0);
+    let finest = shelter[ocean.cascades - 1u];
+    var spread = ocean.unresolved * finest * finest;
     for (var c = 0u; c < ocean.cascades; c++) {
         let scale = 1.0 / ocean.lengths[c];
         let s = textureSampleGrad(t_ocean_slope, s_ocean, still * scale + ocean.origin_uv[c].xy, c, dx * scale, dy * scale);
-        waves += vec4f(s.xy, max(s.zw - s.xy * s.xy, vec2f(0.0)));
+        slope += s.xy * shelter[c];
+        let variance = max(s.zw - s.xy * s.xy, vec2f(0.0));
+        spread += (variance.x + variance.y) * shelter[c] * shelter[c];
     }
-    let shelter = ocean_shelter(ocean, still);
-    var slope = waves.xy * shelter;
-    var spread = (waves.z + waves.w + ocean.unresolved) * shelter * shelter;
     let rain = camera.fog_color.w;
     if rain > 0.0 {
         let open = rain_exposure(rain_cover, s_shadow, rain_view_proj, pos_ws, vec3f(0.0, 1.0, 0.0));
@@ -3608,18 +3612,19 @@ const FOAM_SHARES: vec3<f32> = vec3f(1.0, 0.7, 0.35);
 fn water_foam(still: vec2<f32>) -> f32 {
     let dx = dpdx(still);
     let dy = dpdy(still);
+    let shelter = ocean_shelter(ocean, t_ocean_shore, s_ocean, still);
     var fold = 0.0;
     var variance = 0.0;
     for (var c = 0u; c < min(ocean.cascades, 3u); c++) {
         let scale = 1.0 / ocean.lengths[c];
         let s = textureSampleGrad(t_ocean_foam, s_ocean, still * scale + ocean.origin_uv[c].xy, c, dx * scale, dy * scale).xy;
-        fold += s.x * FOAM_SHARES[c];
-        variance += max(s.y - s.x * s.x, 0.0) * FOAM_SHARES[c] * FOAM_SHARES[c];
+        let share = FOAM_SHARES[c] * shelter[c];
+        fold += s.x * share;
+        variance += max(s.y - s.x * s.x, 0.0) * share * share;
     }
-    let shelter = ocean_shelter(ocean, still);
     // The mean of a ramp from `foam.w` over what the pixel averages, taken as normally distributed.
-    let spread = max(0.55 * shelter * sqrt(variance), 0.02);
-    let over = (fold * shelter - ocean.foam.w) / spread;
+    let spread = max(0.55 * sqrt(variance), 0.02);
+    let over = (fold - ocean.foam.w) / spread;
     let thickness = min(spread * log(1.0 + exp(min(over, 60.0))) / FOAM_RANGE, 1.0) - 0.01;
     if thickness <= 0.0 { return 0.0; }
 

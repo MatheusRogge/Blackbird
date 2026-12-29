@@ -16,6 +16,8 @@ const OCEAN_EARTH_RADIUS: f32 = 6.36e6;
 // and across the wind, and cells after which it repeats.
 const OCEAN_FOAM_CELL: vec2<f32> = vec2f(1.0, 0.5);
 const OCEAN_FOAM_PERIOD: i32 = 32;
+// Mirrors rendering::ocean::SHORE_DEPTH: metres of water at the shore map's 1, its square root.
+const OCEAN_SHORE_DEPTH: f32 = 25.0;
 
 // Mirrors rendering::pass::ocean_sim::OceanParams.
 struct OceanParams {
@@ -42,16 +44,29 @@ struct OceanParams {
     // wind; z: the share of the foam a frame leaves; w: how far squeezed the surface
     // starts to foam.
     foam:       vec4<f32>,
+    // From origin-relative x, z to the shore map's uv: scale, then offset; no scale without a terrain.
+    shore:      vec4<f32>,
+    // Per cascade: the share of its waves each metre of water carries.
+    carried:    vec4<f32>,
     // xy: centre (origin-relative x, z), z: radius, w: share of the waves left.
     calm:       array<vec4<f32>, MAX_CALM_AREAS>,
 }
 
-// The share of the open sea's waves at `x` (origin-relative x, z).
-fn ocean_shelter(ocean: OceanParams, x: vec2<f32>) -> f32 {
+// The share of the open sea's waves at `x` (origin-relative x, z), per cascade: fewer in calm areas,
+// and none higher than the water under them carries, so that they end where `shore`'s land starts.
+fn ocean_shelter(ocean: OceanParams, shore: texture_2d<f32>, s: sampler, x: vec2<f32>) -> vec4<f32> {
     var share = 1.0;
     for (var i = 0u; i < ocean.calm_count; i++) {
         let area = ocean.calm[i];
         share = min(share, mix(area.w, 1.0, smoothstep(0.67, 1.0, distance(x, area.xy) / area.z)));
     }
-    return share;
+    let uv = x * ocean.shore.xy + ocean.shore.zw;
+    if all(ocean.shore.xy == vec2f(0.0)) || any(uv <= vec2f(0.0)) || any(uv >= vec2f(1.0)) {
+        return vec4f(share);
+    }
+    let root = textureSampleLevel(shore, s, uv, 0.0).x;
+    // The terrain's last stretch gives way to the open sea around it.
+    let inside = smoothstep(vec2f(0.0), vec2f(0.03), min(uv, 1.0 - uv));
+    let carried = saturate(root * root * OCEAN_SHORE_DEPTH * ocean.carried);
+    return share * mix(vec4f(1.0), carried, inside.x * inside.y);
 }
