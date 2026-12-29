@@ -19,6 +19,9 @@ const OCEAN_FOAM_PERIOD: i32 = 32;
 // Mirrors rendering::ocean::SHORE_DEPTH: metres of water at the shore map's 1, its square root.
 const OCEAN_SHORE_DEPTH: f32 = 25.0;
 
+// Share of the terrain's size over which the open sea's swell gives way to surf.wgsl's.
+const OCEAN_SURF_EDGE: f32 = 0.045;
+
 // Mirrors rendering::pass::ocean_sim::OceanParams.
 struct OceanParams {
     // Metres each cascade's patch spans.
@@ -50,6 +53,14 @@ struct OceanParams {
     carried:    vec4<f32>,
     // Per metre of water: xyz: the share of the light it absorbs, w: scatters.
     extinction: vec4<f32>,
+    // The swell from afar: xy: toward which it runs (world x, z), z: its height (m), w: its angular
+    // frequency.
+    far:        vec4<f32>,
+    // The waves off a terrain's shores (surf.wgsl): xy: as `far`, z: their height, 0 without any,
+    // w: seconds between them.
+    surf:       vec4<f32>,
+    // x: `time` a frame ago.
+    before:     vec4<f32>,
     // xy: centre (origin-relative x, z), z: radius, w: share of the waves left.
     calm:       array<vec4<f32>, MAX_CALM_AREAS>,
 }
@@ -60,20 +71,28 @@ fn ocean_inland(uv: vec2<f32>, width: f32) -> f32 {
     return inside.x * inside.y;
 }
 
-// The share of the open sea's waves at `x` (origin-relative x, z), per cascade: fewer in calm areas,
-// and none higher than the water under them carries, so that they end where `shore`'s land starts.
-fn ocean_shelter(ocean: OceanParams, shore: texture_2d<f32>, s: sampler, x: vec2<f32>) -> vec4<f32> {
+// The share of the waves that calm areas leave at `x` (origin-relative x, z).
+fn ocean_calm(ocean: OceanParams, x: vec2<f32>) -> f32 {
     var share = 1.0;
     for (var i = 0u; i < ocean.calm_count; i++) {
         let area = ocean.calm[i];
         share = min(share, mix(area.w, 1.0, smoothstep(0.67, 1.0, distance(x, area.xy) / area.z)));
     }
+    return share;
+}
+
+// The share of the open sea's waves at `x` (origin-relative x, z), per cascade: fewer in calm areas,
+// and none higher than the water under them carries, so that they end where `shore`'s land starts.
+fn ocean_shelter(ocean: OceanParams, shore: texture_2d<f32>, s: sampler, x: vec2<f32>) -> vec4<f32> {
+    let share = ocean_calm(ocean, x);
     let uv = x * ocean.shore.xy + ocean.shore.zw;
     if all(ocean.shore.xy == vec2f(0.0)) || any(uv <= vec2f(0.0)) || any(uv >= vec2f(1.0)) {
         return vec4f(share);
     }
     let root = textureSampleLevel(shore, s, uv, 0.0).x;
     // The terrain's last stretch gives way to the open sea around it.
-    let carried = saturate(root * root * OCEAN_SHORE_DEPTH * ocean.carried);
+    var carried = saturate(root * root * OCEAN_SHORE_DEPTH * ocean.carried);
+    // The longest waves are surf_shape's here.
+    if ocean.surf.z > 0.0 { carried.x *= 1.0 - 0.85 * ocean_inland(uv, OCEAN_SURF_EDGE); }
     return share * mix(vec4f(1.0), carried, ocean_inland(uv, 0.03));
 }

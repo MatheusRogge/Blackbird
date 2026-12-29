@@ -432,11 +432,11 @@ fn draw_ocean(ui: &mut egui::Ui, ocean: &mut Ocean) {
         ui.end_row();
 
         ui.label("Wind speed").on_hover_text("Unticked, the waves follow the weather's wind: they take about a minute to rise with a storm and three to calm after it.");
-        own_wind(ui, &mut ocean.wind_speed, 8.0, |v| egui::DragValue::new(v).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
+        own_or(ui, &mut ocean.wind_speed, 8.0, "from the weather", |v| egui::DragValue::new(v).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
         ui.end_row();
 
         ui.label("Wind direction").on_hover_text("Degrees from world +X toward +Z the wind blows toward. Unticked, the weather's.");
-        own_wind(ui, &mut ocean.wind_direction, 0.0, |v| egui::DragValue::new(v).speed(1.0).range(-180.0..=180.0).suffix("°"));
+        own_or(ui, &mut ocean.wind_direction, 0.0, "from the weather", |v| egui::DragValue::new(v).speed(1.0).range(-180.0..=180.0).suffix("°"));
         ui.end_row();
 
         ui.label("Fetch").on_hover_text("Open water the wind has blown over: more makes higher, longer waves.");
@@ -444,6 +444,14 @@ fn draw_ocean(ui: &mut egui::Ui, ocean: &mut Ocean) {
         if ui.add(egui::DragValue::new(&mut km).speed(0.5).range(0.1..=2000.0).suffix(" km")).changed() {
             ocean.fetch = km * 1000.0;
         }
+        ui.end_row();
+
+        ui.label("Swell height").on_hover_text("Waves that arrive from storms far off, whatever the wind here. They make the surf on a terrain's shores.");
+        ui.add(egui::Slider::new(&mut ocean.swell_height, 0.0..=6.0).suffix(" m"));
+        ui.end_row();
+
+        ui.label("Swell direction").on_hover_text("Degrees from world +X toward +Z the swell runs toward. Unticked, from the open sea to the terrain's coast.");
+        own_or(ui, &mut ocean.swell_direction, 0.0, "toward the coast", |v| egui::DragValue::new(v).speed(1.0).range(-180.0..=180.0).suffix("°"));
         ui.end_row();
 
         ui.label("Swell").on_hover_text("How far the long waves line up into parallel crests, as swell from afar does.");
@@ -498,8 +506,8 @@ fn draw_ocean(ui: &mut egui::Ui, ocean: &mut Ocean) {
     }
 }
 
-/// A checkbox giving the sea a wind value of its own instead of the weather's, and that value.
-fn own_wind<'a>(ui: &mut egui::Ui, value: &'a mut Option<f32>, start: f32, drag: impl FnOnce(&'a mut f32) -> egui::DragValue<'a>) {
+/// A checkbox giving the sea a value of its own, and that value or what it follows `otherwise`.
+fn own_or<'a>(ui: &mut egui::Ui, value: &'a mut Option<f32>, start: f32, otherwise: &str, drag: impl FnOnce(&'a mut f32) -> egui::DragValue<'a>) {
     ui.horizontal(|ui| {
         let mut own = value.is_some();
         if ui.checkbox(&mut own, "").changed() {
@@ -507,7 +515,7 @@ fn own_wind<'a>(ui: &mut egui::Ui, value: &'a mut Option<f32>, start: f32, drag:
         }
         match value {
             Some(v) => ui.add(drag(v)),
-            None => ui.weak("from the weather"),
+            None => ui.weak(otherwise),
         }
     });
 }

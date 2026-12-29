@@ -34,7 +34,7 @@ const FOAM_DECAY: f32 = 0.4;
 /// Metres of water past which the shore map tells no difference. Mirrored in the WGSL.
 const SHORE_DEPTH: f64 = 25.0;
 /// Most texels along each side of the shore map.
-const SHORE_SIZE: u32 = 1024;
+const SHORE_SIZE: u32 = 512;
 /// How high (significant height) a sea a metre of water carries: waves break at about 0.78 of the
 /// depth, and the highest are nearly twice the significant height.
 const CARRIED_HEIGHT: f32 = 0.45;
@@ -54,6 +54,11 @@ pub struct Ocean {
     pub fetch: f32,
     /// 0..1: how far the long waves line up into parallel crests, as swell from afar does.
     pub swell: f32,
+    /// Metres (significant height) of the swell that arrives from storms far off, whatever the wind
+    /// here; with the wind's own waves it makes the surf where a terrain meets the sea.
+    pub swell_height: f32,
+    /// Degrees from world +X toward +Z it runs toward; `None`: in from the terrain's open side.
+    pub swell_direction: Option<f32>,
     /// How much crests sharpen: 0 = round, 1 = natural; much more folds the surface through itself.
     pub choppiness: f32,
     /// Metres one sees through the water: about 5 in a murky harbour, 20 off a temperate coast, 60
@@ -76,7 +81,7 @@ pub struct CalmArea {
 
 impl Default for Ocean {
     fn default() -> Self {
-        Self { sea_level: 0.0, wind_speed: None, wind_direction: None, fetch: 100_000.0, swell: 0.2, choppiness: 1.0, visibility: 40.0, calm: Vec::new() }
+        Self { sea_level: 0.0, wind_speed: None, wind_direction: None, fetch: 100_000.0, swell: 0.2, swell_height: 1.2, swell_direction: None, choppiness: 1.0, visibility: 40.0, calm: Vec::new() }
     }
 }
 
@@ -145,14 +150,17 @@ pub(crate) struct Spectrum {
     pub peak: f32,
     pub alpha: f32,
     pub swell: f32,
+    /// The swell from afar: toward which it runs, its height (m) and angular frequency.
+    pub far: [f32; 4],
     /// Texels along each side of a cascade, and how many cascades.
     pub size: u32,
     pub cascades: u32,
 }
 
 impl Spectrum {
-    /// `weather`: the wind of `SeaWind::follow`, which the ocean's own replaces.
-    pub fn new(ocean: &Ocean, weather: Option<(f32, f32)>, detail: WaterDetail) -> Self {
+    /// `weather`: the wind of `SeaWind::follow`, which the ocean's own replaces. `coast`: toward which
+    /// the swell runs in to the shore, if there is one.
+    pub fn new(ocean: &Ocean, weather: Option<(f32, f32)>, coast: Option<[f32; 2]>, detail: WaterDetail) -> Self {
         let speed = ocean.wind_speed.or(weather.map(|w| w.0)).unwrap_or(DEFAULT_WIND).max(0.1);
         let direction = ocean.wind_direction.or(weather.map(|w| w.1)).unwrap_or(0.0).to_radians();
         let fetch = ocean.fetch.max(1.0);
@@ -160,7 +168,11 @@ impl Spectrum {
         // (Pierson-Moskowitz), which light winds reach in any fetch.
         let peak = (22.0 * (GRAVITY * GRAVITY / (speed * fetch)).cbrt()).max(0.855 * GRAVITY / speed);
         let alpha = (0.076 * (speed * speed / (fetch * GRAVITY)).powf(0.22)).max(0.0081);
-        Self { direction: [direction.cos(), direction.sin()], peak, alpha, swell: ocean.swell.clamp(0.0, 1.0), size: detail.size, cascades: detail.cascades }
+        let wind = [direction.cos(), direction.sin()];
+        let own = ocean.swell_direction.map(|d| [d.to_radians().cos(), d.to_radians().sin()]);
+        let toward = own.or(coast).unwrap_or(wind);
+        let far = [toward[0], toward[1], ocean.swell_height.max(0.0), std::f32::consts::TAU / crate::surf::period(ocean.swell_height)];
+        Self { direction: wind, far, peak, alpha, swell: ocean.swell.clamp(0.0, 1.0), size: detail.size, cascades: detail.cascades }
     }
 
     /// The wavenumbers (rad/m) cascade `c` holds.
@@ -174,6 +186,10 @@ impl Spectrum {
 
     /// Mean height (m) of the highest third of the waves: 4 × the spectrum's standard deviation.
     pub fn significant_height(&self) -> f32 {
+        self.wind_height().hypot(self.far[2])
+    }
+
+    fn wind_height(&self) -> f32 {
         // ∫ α g² ω⁻⁵ exp(−1.25 (ωp/ω)⁴) = α g² / (5 ωp⁴), and JONSWAP's peak adds about half.
         4.0 * (1.5 * self.alpha * GRAVITY * GRAVITY / (5.0 * self.peak.powi(4))).sqrt()
     }
@@ -509,8 +525,8 @@ mod tests {
     #[test]
     fn a_stronger_wind_makes_a_higher_sea() {
         let height = |speed| {
-            let ocean = Ocean { wind_speed: Some(speed), ..Ocean::default() };
-            Spectrum::new(&ocean, None, WaterDetail::new(3)).significant_height()
+            let ocean = Ocean { wind_speed: Some(speed), swell_height: 0.0, ..Ocean::default() };
+            Spectrum::new(&ocean, None, None, WaterDetail::new(3)).significant_height()
         };
         assert!(height(1.0) < 0.05, "{}", height(1.0));
         // About 1.6 m by Hasselmann's fetch law: 0.0016 √(gF/U²) U²/g.
@@ -522,7 +538,7 @@ mod tests {
     fn cascades_share_out_the_waves_without_gaps() {
         for level in 0..4 {
             let detail = WaterDetail::new(level);
-            let spectrum = Spectrum::new(&Ocean::default(), None, detail);
+            let spectrum = Spectrum::new(&Ocean::default(), None, None, detail);
             for c in 1..detail.cascades as usize {
                 assert_eq!(spectrum.band(c - 1)[1], spectrum.band(c)[0], "detail {level}, cascade {c}");
             }

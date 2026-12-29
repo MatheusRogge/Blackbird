@@ -12,6 +12,7 @@
 #import math
 #import sky
 #import ssr
+#import surf
 
 // GBuffer inputs
 @group(0) @binding(0) var t_albedo:   texture_2d<f32>;
@@ -3437,6 +3438,7 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 @group(0) @binding(55) var rain_cover: texture_depth_2d;
 @group(0) @binding(56) var<uniform> rain_view_proj: mat4x4<f32>;
 @group(0) @binding(57) var t_ocean_shore: texture_2d<f32>;
+@group(0) @binding(58) var t_ocean_surf: texture_2d<f32>;
 
 // What deep water sends back of the light that enters it: little, and hardly any red.
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
@@ -3470,6 +3472,10 @@ struct WaterVertex {
     // The point's place (origin-relative x, z) in still water, where the waves are looked up.
     @location(1) still: vec2<f32>,
     @location(2) previous_clip: vec4<f32>,
+    // The surf alone: its surface's normal, how thick its foam lies, and metres down to the
+    // terrain, 0 where that isn't known.
+    @location(3) surf_N: vec3<f32>,
+    @location(4) surf: vec2<f32>,
 }
 
 fn ocean_displacement(t: texture_2d_array<f32>, still: vec2<f32>, log_cell: f32) -> vec3<f32> {
@@ -3481,6 +3487,10 @@ fn ocean_displacement(t: texture_2d_array<f32>, still: vec2<f32>, log_cell: f32)
         sum += textureSampleLevel(t, s_ocean, still / ocean.lengths[c] + ocean.origin_uv[c].xy, c, lod).xyz * shelter[c];
     }
     return sum;
+}
+
+fn surf_offset(place: SurfPlace, shape: SurfShape) -> vec3<f32> {
+    return vec3f(place.toward.x * shape.ahead, shape.up, place.toward.y * shape.ahead);
 }
 
 @vertex
@@ -3498,13 +3508,30 @@ fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u
     let log_cell = log2(tile.z) + morph;
     let from_eye = still - camera.inv_view[3].xz;
     let rest = vec3f(still.x, ocean.sea_level - dot(from_eye, from_eye) / (2.0 * OCEAN_EARTH_RADIUS), still.y);
-    let world = rest + ocean_displacement(t_ocean_displacement, still, log_cell);
+    let surf = surf_place(ocean, t_ocean_surf, still);
+    let cell = exp2(log_cell);
     var out: WaterVertex;
+    out.surf_N = vec3f(0.0, 1.0, 0.0);
+    var world = rest + ocean_displacement(t_ocean_displacement, still, log_cell);
+    var before = rest + ocean_displacement(t_ocean_displacement_before, still, log_cell);
+    if surf.share > 0.0 {
+        // Here rather than per pixel, which cost 9 ms at 1080p.
+        let x = still + camera.origin.xz;
+        let here = surf_shape(ocean, surf, x, ocean.time, cell);
+        world += surf_offset(surf, here);
+        before += surf_offset(surf, surf_shape(ocean, surf, x, ocean.before.x, cell));
+        // Its slope along its way, from the surface a little further on.
+        let further = max(0.12, 0.5 * cell);
+        let there = surf_shape(ocean, surf, x + surf.toward * further, ocean.time - further / surf.speed, cell);
+        let rise = (there.up - here.up) / further;
+        out.surf_N = normalize(vec3f(-surf.toward.x * rise, 1.0 + (there.ahead - here.ahead) / further, -surf.toward.y * rise));
+        out.surf = vec2f(here.foam, max(surf.depth + here.up, 0.0));
+    }
     out.pos = camera.view_proj * vec4f(world, 1.0);
     out.pos.z = max(out.pos.z, WATER_MIN_DEPTH * out.pos.w);
     out.world_pos = world;
     out.still = still;
-    out.previous_clip = camera.prev_view_proj * vec4f(rest + ocean_displacement(t_ocean_displacement_before, still, log_cell), 1.0);
+    out.previous_clip = camera.prev_view_proj * vec4f(before, 1.0);
     return out;
 }
 
@@ -3548,7 +3575,7 @@ fn see_through(frag: vec4<f32>, pos_ws: vec3<f32>, ray: vec3<f32>) -> Underwater
     if exit.w <= 0.0 { return seen; }
     let bent = exit.xy / exit.w * vec2f(0.5, -0.5) + 0.5;
     let edge = min(min(bent.x, bent.y), min(1.0 - bent.x, 1.0 - bent.y));
-    let uv = mix(straight, bent, smoothstep(0.0, 0.05, edge));
+    let uv = mix(straight, bent, smoothstep(0.0, 0.02, edge));
     let bent_d = textureLoad(t_depth, clamp(vec2<i32>(uv * screen), vec2<i32>(0), vec2<i32>(screen) - 1), 0);
     if bent_d <= 0.0 { return Underwater(uv, WATER_BOTTOMLESS, WATER_BOTTOMLESS, vec3f(0.0)); }
     let there = water_to(pos_ws, uv, bent_d);
@@ -3629,7 +3656,7 @@ struct WaterSurface {
     below: bool,
 }
 
-fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, view_dir: vec3<f32>) -> WaterSurface {
+fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, surf_N: vec3<f32>, view_dir: vec3<f32>) -> WaterSurface {
     // The slopes, and the spread of those a pixel averages over, which roughens it instead.
     let dx = dpdx(still);
     let dy = dpdy(still);
@@ -3654,14 +3681,18 @@ fn water_surface(pos_ws: vec3<f32>, still: vec2<f32>, view_dir: vec3<f32>) -> Wa
         }
         spread += WATER_RING_SPREAD * rain * open * blurred;
     }
-    let below = view_dir.y < 0.0 && camera.inv_view[3].y < pos_ws.y;
-    var N = normalize(vec3f(-slope.x, 1.0, -slope.y));
+    var N = normalize(surf_N);
+    // Not where a wave stands higher than the eye.
+    let below = view_dir.y < 0.0 && camera.inv_view[3].y < pos_ws.y && dot(N, view_dir) < 0.0;
+    N = normalize(N + vec3f(-slope.x, 0.0, -slope.y));
     N = select(N, -N, below);
     // A slope that faces away is hidden behind the one in front of it, which looks along the view.
     N = normalize(N + view_dir * max(0.02 - dot(N, view_dir), 0.0));
     return WaterSurface(N, clamp(sqrt(spread), WATER_MIN_ALPHA, 1.0), below);
 }
 
+// Diffuse reflectance of the seabed where the screen doesn't show it.
+const WATER_BED_ALBEDO: vec3<f32> = vec3f(0.36, 0.32, 0.25);
 // Diffuse reflectance of a sheet of bubbles.
 const FOAM_ALBEDO: f32 = 0.7;
 // Squeezed by this much more than where it starts to foam, the surface is covered.
@@ -3671,7 +3702,7 @@ const FOAM_SHARES: vec3<f32> = vec3f(1.0, 0.7, 0.35);
 
 // The share of the water at `still` that foam covers: a sheet where the surface just folded, lace
 // as that wears off, and past what a pixel resolves the average of it all.
-fn water_foam(still: vec2<f32>) -> f32 {
+fn water_foam(still: vec2<f32>, surf: f32) -> f32 {
     let dx = dpdx(still);
     let dy = dpdy(still);
     let shelter = ocean_shelter(ocean, t_ocean_shore, s_ocean, still);
@@ -3687,12 +3718,17 @@ fn water_foam(still: vec2<f32>) -> f32 {
     // The mean of a ramp from `foam.w` over what the pixel averages, taken as normally distributed.
     let spread = max(0.55 * sqrt(variance), 0.02);
     let over = (fold - ocean.foam.w) / spread;
-    let thickness = min(spread * log(1.0 + exp(min(over, 60.0))) / FOAM_RANGE, 1.0) - 0.01;
+    var thickness = min(spread * log(1.0 + exp(min(over, 60.0))) / FOAM_RANGE + surf, 1.0) - 0.01;
     if thickness <= 0.0 { return 0.0; }
 
     let wind = ocean.wind.xy;
     let to_cells = mat2x2<f32>(vec2f(wind.x, -wind.y) / OCEAN_FOAM_CELL, wind.yx / OCEAN_FOAM_CELL);
     let p = to_cells * still + ocean.foam.xy;
+    if surf > 0.0 {
+        // What a breaker leaves lies in patches.
+        let patches = textureSampleLevel(t_foam_pattern, s_ocean, p * (0.125 / f32(OCEAN_FOAM_PERIOD)), 0, 3.0).x;
+        thickness = max(thickness - patches * mix(0.9, 0.55, saturate(surf)), 0.0);
+    }
     let pixel = max(length(dx), length(dy)) / OCEAN_FOAM_CELL.y;
     let blurred = smoothstep(0.25, 1.0, pixel);
     if blurred >= 1.0 { return thickness; }
@@ -3731,7 +3767,7 @@ fn water_hit(pos_ws: vec3<f32>, R: vec3<f32>, frag: vec2<f32>, depth_vs: f32, ro
 fn fs_water_reflections(in: WaterVertex) -> @location(0) vec4<f32> {
     let to_eye = camera.inv_view[3].xyz - in.world_pos;
     let view_dir = normalize(to_eye);
-    let surface = water_surface(in.world_pos, in.still, view_dir);
+    let surface = water_surface(in.world_pos, in.still, in.surf_N, view_dir);
     let size = vec2<i32>(textureDimensions(t_depth));
     let corner = vec2<i32>(in.pos.xy) * 2;
     var farthest = 1.0;
@@ -3769,10 +3805,10 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     let cam_pos = camera.inv_view[3].xyz;
     let pos_ws = in.world_pos;
     let view_dir = normalize(cam_pos - pos_ws);
-    let wave = water_surface(pos_ws, in.still, view_dir);
+    let wave = water_surface(pos_ws, in.still, in.surf_N, view_dir);
     let N = wave.N;
     let below = wave.below;
-    let foam = select(water_foam(in.still), 0.0, below);
+    let foam = select(water_foam(in.still, in.surf.x), 0.0, below);
     let pixel = max(length(dpdx(in.still)), length(dpdy(in.still)));
     let alpha = mix(wave.alpha, 1.0, foam);
     let roughness = sqrt(alpha);
@@ -3787,6 +3823,7 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     // water too deep to see through.
     var passed = vec3f(0.0);
     var body = vec3f(1.0);
+    var unseen = false;
     var reflectance = env_brdf_approx(f0, roughness, n_dot_v);
     let ray = refract(-view_dir, N, select(1.0 / WATER_IOR, WATER_IOR, below));
     if below {
@@ -3800,9 +3837,16 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         }
     } else {
         behind = see_through(in.pos, pos_ws, ray);
+        if in.surf.y > 0.0 {
+            // Through a wave's face the screen shows what lies far behind it, not the bed the ray meets.
+            let reach = in.surf.y / max(-ray.y, 0.25);
+            let past = smoothstep(1.2, 1.6, behind.path / (reach + 0.3));
+            unseen = past > 0.0 && behind.path >= WATER_BOTTOMLESS;
+            behind = Underwater(behind.uv, mix(behind.path, reach, past), mix(behind.depth, in.surf.y, past), mix(behind.to, ray * reach, past));
+        }
         let edge = (pos_ws.xz + behind.to.xz) * ocean.shore.xy + ocean.shore.zw;
         let on_terrain = any(ocean.shore.xy != vec2f(0.0)) && all(edge >= vec2f(0.0)) && all(edge <= vec2f(1.0));
-        let clear = exp(-(ocean.extinction.xyz + ocean.extinction.w) * behind.path) * select(1.0, ocean_inland(edge, WATER_EDGE), on_terrain);
+        let clear = exp(-(ocean.extinction.xyz + ocean.extinction.w) * behind.path) * select(1.0, ocean_inland(edge, WATER_EDGE), on_terrain || in.surf.y > 0.0);
         body = 1.0 - clear;
         // The seabed was lit as if in air: its light came down through the water as well.
         passed = clear * exp(-ocean.extinction.xyz * behind.depth) * (1.0 - reflectance);
@@ -3814,15 +3858,27 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
     // Before the lights and the reflections, so that they needn't keep what it takes in registers.
     var seen = vec3f(0.0);
     if any(passed > vec3f(0.002)) {
-        seen = textureSampleLevel(t_scene_lit, s_linear, behind.uv, 0.0).rgb * passed;
+        seen = textureSampleLevel(t_scene_lit, s_linear, behind.uv, 0.0).rgb;
+        if unseen {
+            let up = vec3f(0.0, 1.0, 0.0);
+            var light = open_sky(up) * probe_params.indirect_intensity;
+            if cp.num_sky_lights > 0u {
+                let sun = sky_lights[0];
+                light += sun.color * (sun.intensity * saturate(sun_direction().y) * cloud_transmittance(pos_ws) / PI);
+            }
+            seen = WATER_BED_ALBEDO * light * cp.exposure;
+        }
+        seen *= passed;
         if !below && behind.path < WATER_BOTTOMLESS && any(passed > vec3f(0.02)) {
             seen *= caustics(pos_ws + behind.to, behind.depth, pixel);
         }
     }
 
     let albedo = WATER_ALBEDO * body + FOAM_ALBEDO * foam;
-    let surf_vs = standard_surface(normalize(N * rot), normalize(-pos_vs), albedo, f0, alpha, vec3f(0.0));
-    let surf_ws = standard_surface(N, view_dir, albedo, f0, alpha, vec3f(0.0));
+    // Light goes around in white water and comes out of its far side too, so it is lit from above.
+    let lit_N = normalize(mix(N, vec3f(0.0, 1.0, 0.0), 0.55 * foam * min(in.surf.x, 1.0)));
+    let surf_vs = standard_surface(normalize(lit_N * rot), normalize(-pos_vs), albedo, f0, alpha, vec3f(0.0));
+    let surf_ws = standard_surface(lit_N, view_dir, albedo, f0, alpha, vec3f(0.0));
 
     var color = vec3f(0.0);
     if debug.disable_direct == 0u {
@@ -3847,7 +3903,7 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         let deep = WATER_ALBEDO * sky_color(vec3f(0.0, 1.0, 0.0)) * probe_params.indirect_intensity;
         color += deep * body;
         if foam > 0.0 {
-            color += FOAM_ALBEDO * foam * open_sky(N) * probe_params.indirect_intensity;
+            color += FOAM_ALBEDO * foam * open_sky(lit_N) * probe_params.indirect_intensity;
         }
         if below {
             reflected = deep * cp.exposure;

@@ -22,6 +22,7 @@ pub mod profiler;
 pub mod renderer;
 pub mod resource;
 pub mod shader;
+mod surf;
 pub mod terrain;
 pub mod texture;
 

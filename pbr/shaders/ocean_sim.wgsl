@@ -66,6 +66,14 @@ fn jonswap(w: f32) -> f32 {
     return energy * pow(PEAK_ENHANCEMENT, exp(-0.5 * d * d));
 }
 
+// The energy of the swell from afar: near one frequency, `angle` off its way.
+fn far_swell(w: f32, angle: f32) -> f32 {
+    let width = 0.12 * ocean.far.w;
+    let d = (w - ocean.far.w) / width;
+    let a = angle / 0.22;
+    return ocean.far.z * ocean.far.z / 16.0 * exp(-0.5 * (d * d + a * a)) / (2.0 * PI * width * 0.22);
+}
+
 // The share of the energy at `w` going `angle` off the wind (Donelan-Banner 1985): waves near the
 // peak keep to the wind, shorter ones spread. Swell narrows the long ones further.
 fn spread(w: f32, angle: f32) -> f32 {
@@ -89,9 +97,12 @@ fn amplitude(n: vec2<i32>, cascade: u32) -> vec2<f32> {
     }
     let w = angular_frequency(len);
     let dw_dk = (GRAVITY + 3.0 * TENSION * len * len) / (2.0 * w);
-    let angle = acos(clamp(dot(k / len, ocean.wind.xy), -1.0, 1.0));
+    // On a coast the longer waves of the wind's own sea have turned toward it with the swell.
+    let turned = ocean.far.xy + (ocean.wind.xy - ocean.far.xy) * smoothstep(1.3, 2.8, w / ocean.wind.z);
+    let angle = acos(clamp(dot(k / len, turned / max(length(turned), 1e-3)), -1.0, 1.0));
+    let off = acos(clamp(dot(k / len, ocean.far.xy), -1.0, 1.0));
     let step = 2.0 * PI / ocean.lengths[cascade];
-    return gaussian(n, cascade) * (0.5 * step * sqrt(jonswap(w) * spread(w, angle) * dw_dk / len));
+    return gaussian(n, cascade) * (0.5 * step * sqrt((jonswap(w) * spread(w, angle) + far_swell(w, off)) * dw_dk / len));
 }
 
 @compute @workgroup_size(8, 8, 1)
