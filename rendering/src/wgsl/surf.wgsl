@@ -120,7 +120,9 @@ fn surf_shape(ocean: OceanParams, place: SurfPlace, x: vec2<f32>, time: f32, cel
         let since = (turns - f32(n) - 0.5 + early) * period;
         let ahead = -since * place.speed;
 
-        let strain = high / max(SURF_BREAKS * depth, 0.05);
+        // Ragged along the crest, or every wave would start to foam along the same smooth line.
+        let ragged = 0.8 + 0.4 * mix(surf_along(wave + 311, across / 11.0), surf_along(wave + 523, across / 3.5), 0.4);
+        let strain = high * ragged / max(SURF_BREAKS * depth, 0.05);
         let broken = smoothstep(0.95, 1.6, strain);
         let height = mix(min(high, SURF_BREAKS * depth), SURF_BORE * depth, broken);
         let steep = smoothstep(0.35, 1.0, strain);
@@ -130,7 +132,7 @@ fn surf_shape(ocean: OceanParams, place: SurfPlace, x: vec2<f32>, time: f32, cel
         let e = sech2(ahead / max(side, 1.5 * cell));
         // The crest outruns its foot: it leans, throws its lip over, and tumbles on as a bore.
         let plunge = smoothstep(0.8, 1.05, strain) * (1.0 - smoothstep(1.5, 2.4, strain));
-        let white = smoothstep(0.92, 1.25, strain) * smoothstep(0.0, 0.25, depth);
+        let white = smoothstep(0.85, 1.5, strain) * smoothstep(0.0, 0.25, depth);
         var y = height * e;
         if white * e > 0.02 && cell < 0.6 {
             // White water tumbles.
@@ -141,13 +143,17 @@ fn surf_shape(ocean: OceanParams, place: SurfPlace, x: vec2<f32>, time: f32, cel
         crests += y * y * y;
         level += 1.4 * width * height / length;
 
-        let trail = select(0.0, exp(-since / (0.3 * period)), since > 0.0);
-        shape.foam = max(shape.foam, white * max(1.3 * smoothstep(0.15, 0.7, e), 0.8 * trail));
+        let trail = select(0.0, exp(-since / (0.2 * period)), since > 0.0) * mix(0.6, 1.1, surf_along(wave + 97, across / 13.0));
+        // Whole along the front's few metres, whatever the wave's width; torn behind it.
+        let front = smoothstep(0.1, 0.5, e) * smoothstep(-3.5, -0.5, ahead);
+        // Stretches of a crest run on without foaming much.
+        let whole = mix(0.3, 1.0, smoothstep(0.3, 0.6, surf_along(wave + 211, across / 21.0)));
+        shape.foam = max(shape.foam, white * whole * max(1.4 * front, 0.9 * trail));
         // Each wave's last water rushes up the beach and drains back.
         if since > 0.0 {
             let run = (1.0 - exp(-since / 0.7)) * exp(-since / (0.28 * period));
             swash = max(swash, 0.55 * min(high, 1.6) * run);
-            shape.foam = max(shape.foam, beach * 0.6 * exp(-since / (0.3 * period)));
+            shape.foam = max(shape.foam, (1.0 - smoothstep(0.05, 0.4, depth)) * 0.75 * exp(-since / (0.3 * period)));
         }
     }
     // Higher waves swallow lower ones rather than stand on top of them.

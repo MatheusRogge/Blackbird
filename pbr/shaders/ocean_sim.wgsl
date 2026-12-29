@@ -68,7 +68,7 @@ fn jonswap(w: f32) -> f32 {
 
 // The energy of the swell from afar: near one frequency, `angle` off its way.
 fn far_swell(w: f32, angle: f32) -> f32 {
-    let width = 0.12 * ocean.far.w;
+    let width = 0.17 * ocean.far.w;
     let d = (w - ocean.far.w) / width;
     let a = angle / 0.22;
     return ocean.far.z * ocean.far.z / 16.0 * exp(-0.5 * (d * d + a * a)) / (2.0 * PI * width * 0.22);

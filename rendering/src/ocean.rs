@@ -9,7 +9,7 @@ use crate::{bounds::Aabb, bounds::Frustum, origin::RenderOrigin, terrain::Terrai
 /// Most `Ocean::calm` areas that apply. Mirrors `MAX_CALM_AREAS` in `wgsl/ocean.wgsl`.
 pub const MAX_CALM_AREAS: usize = 8;
 /// Metres each cascade's patch of waves spans before it repeats, unrelated so the repeats don't line up.
-pub(crate) const CASCADE_LENGTHS: [f32; 4] = [250.0, 37.0, 7.0, 1.7];
+pub(crate) const CASCADE_LENGTHS: [f32; 4] = [512.0, 61.0, 9.0, 1.9];
 /// Each cascade hands over to the next at the wave that fits this many times in the next's patch.
 const HANDOVER_WAVES: f32 = 6.0;
 /// Quads along each side of a tile. Mirrors `OCEAN_TILE_QUADS` in `wgsl/ocean.wgsl`.
@@ -326,6 +326,15 @@ pub(crate) fn shore_uv(terrain: &Terrain, size: [u32; 2], origin: &RenderOrigin)
     [x[0], z[0], x[1], z[1]]
 }
 
+/// Mirrors `OCEAN_TURN`: the angle (cosine, sine) of the long waves' second patch to the first.
+const TURN: [f64; 2] = [0.968912, 0.247404];
+
+/// `origin_uv` for the second patch.
+pub(crate) fn turned_origin_uv(origin: &RenderOrigin, length: f32) -> [f32; 2] {
+    let (x, z) = (origin.offset.x, origin.offset.z);
+    [x * TURN[0] - z * TURN[1], x * TURN[1] + z * TURN[0]].map(|v| (v / f64::from(length)).rem_euclid(1.0) as f32)
+}
+
 /// Where a cascade's patch starts under the render origin, in patches: added to an origin-relative
 /// position over the patch's length, it leaves the waves in place when the origin moves.
 pub(crate) fn origin_uv(origin: &RenderOrigin, length: f32) -> [f32; 2] {
@@ -448,6 +457,13 @@ mod tests {
             };
             let moved = (at(98_304.0) - at(98_816.0)).abs();
             assert!(moved.min(1.0 - moved) < 1e-3, "patch of {length} m moved by {moved}");
+            let turned = |offset: f64| {
+                let origin = RenderOrigin { offset: DVec3::new(offset, 0.0, 0.0), generation: 0 };
+                let x = origin.point(DVec3::new(98_765.4, 0.0, 0.0)).x;
+                (x * TURN[1] as f32 / length + turned_origin_uv(&origin, length)[1]).rem_euclid(1.0)
+            };
+            let moved = (turned(98_304.0) - turned(98_816.0)).abs();
+            assert!(moved.min(1.0 - moved) < 1e-3, "turned patch of {length} m moved by {moved}");
         }
     }
 

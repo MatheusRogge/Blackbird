@@ -40,7 +40,7 @@ const MODULES: [(&str, &str); 16] = [
     ("bvh", include_str!("wgsl/bvh.wgsl")),
     ("camera", include_str!("wgsl/camera.wgsl")),
     ("debug_flags", include_str!("wgsl/debug_flags.wgsl")),
-        ("gbuffer", include_str!("wgsl/gbuffer.wgsl")),
+    ("gbuffer", include_str!("wgsl/gbuffer.wgsl")),
     ("lights", include_str!("wgsl/lights.wgsl")),
     ("local_shadows", include_str!("wgsl/local_shadows.wgsl")),
     ("math", include_str!("wgsl/math.wgsl")),

@@ -29,7 +29,7 @@ struct OceanParams {
     // The wavenumbers (rad/m) each cascade holds: from band_low up to band_high.
     band_low:   vec4<f32>,
     band_high:  vec4<f32>,
-    // xy: where each patch starts under the render origin, in patches.
+    // Where each patch starts under the render origin, in patches: xy, and zw for the turned one.
     origin_uv:  array<vec4<f32>, 4>,
     // xy: toward which the wind blows (world x, z); z: the peak's angular frequency; w: Phillips' constant.
     wind:       vec4<f32>,
@@ -59,10 +59,27 @@ struct OceanParams {
     // The waves off a terrain's shores (surf.wgsl): xy: as `far`, z: their height, 0 without any,
     // w: seconds between them.
     surf:       vec4<f32>,
-    // x: `time` a frame ago.
+    // x: `time` a frame ago, y: the open sea's significant height (m).
     before:     vec4<f32>,
+    // From origin-relative x, z to the uv of the map of what stands in the water (waterline.wgsl):
+    // x: scale, 0 without one, yz: offset.
+    objects:    vec4<f32>,
     // xy: centre (origin-relative x, z), z: radius, w: share of the waves left.
     calm:       array<vec4<f32>, MAX_CALM_AREAS>,
+}
+
+// The first cascades' patches lie on the sea twice, the second turned by this (cosine, sine) and
+// lower, their energy adding up to one's: alone, each showed as even stripes to the horizon.
+const OCEAN_TURNED: u32 = 2u;
+const OCEAN_TURN: vec2<f32> = vec2f(0.968912, 0.247404);
+const OCEAN_TURN_SHARE: vec2<f32> = vec2f(0.8, 0.6);
+
+fn ocean_turned(v: vec2<f32>) -> vec2<f32> {
+    return vec2f(v.x * OCEAN_TURN.x - v.y * OCEAN_TURN.y, v.x * OCEAN_TURN.y + v.y * OCEAN_TURN.x);
+}
+
+fn ocean_turned_back(v: vec2<f32>) -> vec2<f32> {
+    return vec2f(v.x * OCEAN_TURN.x + v.y * OCEAN_TURN.y, v.y * OCEAN_TURN.x - v.x * OCEAN_TURN.y);
 }
 
 // 0 at the terrain's edge, 1 from `width` of its size inside it, for a shore map's `uv`.

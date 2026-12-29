@@ -17,6 +17,7 @@ use crate::{
     shader::ShaderAsset,
     surf,
     terrain::{Heightfield, Terrain},
+    waterline::{self, Waterlines},
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -28,6 +29,12 @@ const LINE: u32 = 256;
 const FOAM_PATTERN_SIZE: u32 = 512;
 /// Far plane (m) for picking tiles: the sea is drawn past the camera's own.
 const TILE_FAR: f32 = 1.0e6;
+/// Texels along each side of the map of what stands in the water, and the metres it spans.
+const OBJECTS_SIZE: u32 = 2048;
+const OBJECTS_SPAN: f32 = 1536.0;
+const OBJECTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+/// Waves lower than this (m) neither break against things nor show their lee.
+const OBJECTS_FROM: f32 = 0.05;
 /// How far waves reach from the still surface, in significant heights: crests rarely pass 1, but
 /// breaking ones throw their lip further.
 const REACH: f32 = 3.0;
@@ -56,6 +63,7 @@ struct OceanParams {
     far: [f32; 4],
     surf: [f32; 4],
     before: [f32; 4],
+    objects: [f32; 4],
     calm: [[f32; 4]; MAX_CALM_AREAS],
 }
 
@@ -66,8 +74,8 @@ pub(crate) struct OceanFrame {
     pub generation: u64,
     pub tiles: u32,
     /// The displacement this frame and the last, the slopes and the foam, a layer per cascade;
-    /// then the foam's pattern, the shore map and the surf's.
-    pub views: [wgpu::TextureView; 7],
+    /// then the foam's pattern, the shore map, the surf's and that of what stands in the water.
+    pub views: [wgpu::TextureView; 8],
 }
 
 pub struct OceanOutputs {
@@ -107,6 +115,64 @@ struct Targets {
     fft_groups: [wgpu::BindGroup; 2],
     /// Per `displacement` slot: the assembly's, then each further mip's.
     texture_groups: [Vec<wgpu::BindGroup>; 2],
+}
+
+/// Draws the map of what stands in the water (`waterline.wgsl`).
+struct Objects {
+    pipeline: wgpu::RenderPipeline,
+    points: wgpu::Buffer,
+    view: wgpu::TextureView,
+    /// For the surf map of this `OceanSimPass::generation`.
+    group: Option<(u64, wgpu::BindGroup)>,
+}
+
+impl Objects {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = ShaderAsset::from_raw(include_str!("waterline.wgsl")).compile(device).expect("waterline shader compilation failed");
+        let most = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("waterline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<[f32; 4]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState { format: OBJECTS_FORMAT, blend: Some(wgpu::BlendState { color: most, alpha: most }), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_objects"),
+            size: wgpu::Extent3d { width: OBJECTS_SIZE, height: OBJECTS_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OBJECTS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let points = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("waterline_points"),
+            size: (waterline::MAX_POINTS * size_of::<[f32; 4]>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { pipeline, points, view: texture.create_view(&wgpu::TextureViewDescriptor::default()), group: None }
+    }
 }
 
 /// How deep the water is over the world's first terrain (`ocean::shore_map`) and how the swell
@@ -165,6 +231,8 @@ pub struct OceanSimPass {
     shore: Option<Shore>,
     /// Stand in for the shore map and the surf's without a terrain.
     no_shore: Option<[wgpu::TextureView; 2]>,
+    waterlines: Waterlines,
+    objects: Option<Objects>,
 }
 
 impl OceanSimPass {
@@ -197,6 +265,8 @@ impl OceanSimPass {
             foam: FoamPattern::default(),
             shore: None,
             no_shore: None,
+            waterlines: Waterlines::default(),
+            objects: None,
         };
         (pass, OceanOutputs { params_id, tiles_id, frame })
     }
@@ -428,13 +498,23 @@ impl Pass for OceanSimPass {
         let elapsed = (self.time - self.simulated).rem_euclid(crate::pass::camera::TIME_PERIOD);
         self.simulated = self.time;
         let [foam_x, foam_z] = self.foam.origin(&ctx.origin, camera.eye, spectrum.direction);
+        let height = spectrum.significant_height();
+        // On whole texels, or what stands still would flicker as the camera moves.
+        let texel = OBJECTS_SPAN / OBJECTS_SIZE as f32;
+        let [center_x, center_z] = [camera.eye.x - ctx.origin.offset.x, camera.eye.z - ctx.origin.offset.z].map(|v| (v as f32 / texel).round() * texel);
+        let points = if height > OBJECTS_FROM {
+            self.waterlines.points(world, sea.sea_level, camera.eye, f64::from(OBJECTS_SPAN * 0.5), ctx.origin.offset, [spectrum.far[0], spectrum.far[1]])
+        } else {
+            Vec::new()
+        };
         let params = OceanParams {
             lengths: CASCADE_LENGTHS,
             band_low: bands.map(|b| b[0]),
             band_high: bands.map(|b| b[1]),
             origin_uv: CASCADE_LENGTHS.map(|length| {
                 let [x, z] = ocean::origin_uv(&ctx.origin, length);
-                [x, z, 0.0, 0.0]
+                let [turned_x, turned_z] = ocean::turned_origin_uv(&ctx.origin, length);
+                [x, z, turned_x, turned_z]
             }),
             wind: [spectrum.direction[0], spectrum.direction[1], spectrum.peak, spectrum.alpha],
             swell: spectrum.swell,
@@ -450,11 +530,42 @@ impl Pass for OceanSimPass {
             carried: spectrum.carried(),
             extinction: ocean::extinction(sea.visibility),
             far: spectrum.far,
-            surf: toward.map_or([0.0; 4], |[x, z]| [x, z, spectrum.significant_height(), swell.0]),
-            before: [if continuous { self.time - elapsed } else { self.time }, 0.0, 0.0, 0.0],
+            surf: toward.map_or([0.0; 4], |[x, z]| [x, z, height, swell.0]),
+            before: [if continuous { self.time - elapsed } else { self.time }, height, 0.0, 0.0],
+            objects: if points.is_empty() { [0.0; 4] } else { [1.0 / OBJECTS_SPAN, 0.5 - center_x / OBJECTS_SPAN, 0.5 - center_z / OBJECTS_SPAN, 0.0] },
             calm,
         };
         params_buffer.write(queue, bytemuck::bytes_of(&params));
+
+        let objects = self.objects.get_or_insert_with(|| Objects::new(device));
+        if !points.is_empty() {
+            queue.write_buffer(&objects.points, 0, bytemuck::cast_slice(&points));
+            if objects.group.as_ref().is_none_or(|(generation, _)| *generation != self.generation) {
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("waterline"),
+                    layout: &objects.pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: params_buffer.binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(surf_view) },
+                    ],
+                });
+                objects.group = Some((self.generation, group));
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("waterline"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &objects.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&objects.pipeline);
+            pass.set_bind_group(0, objects.group.as_ref().map(|(_, group)| group), &[]);
+            pass.set_vertex_buffer(0, objects.points.slice(..));
+            pass.draw(0..12, 0..points.len() as u32);
+        }
 
         self.current = 1 - self.current;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ocean_sim"), timestamp_writes: None });
@@ -489,7 +600,7 @@ impl Pass for OceanSimPass {
             // The two orders of the displacement textures, and a first frame's lone one, apart.
             generation: self.generation * 4 + self.current as u64 + 2 * u64::from(!continuous),
             tiles: tiles.len() as u32,
-            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone(), shore_view.clone(), surf_view.clone()],
+            views: [now.clone(), before.clone(), targets.slope.view.clone(), targets.foam.view.clone(), targets.foam_pattern.view.clone(), shore_view.clone(), surf_view.clone(), objects.view.clone()],
         });
         self.continuous = true;
     }

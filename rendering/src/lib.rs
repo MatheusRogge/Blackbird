@@ -25,6 +25,7 @@ pub mod shader;
 mod surf;
 pub mod terrain;
 pub mod texture;
+mod waterline;
 
 pub use debug_flags::RenderDebugFlags;
 pub use profiler::{DrawCounts, FrameStats, Hitch, PassStats, ScopeStats};
