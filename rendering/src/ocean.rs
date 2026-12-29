@@ -56,6 +56,9 @@ pub struct Ocean {
     pub swell: f32,
     /// How much crests sharpen: 0 = round, 1 = natural; much more folds the surface through itself.
     pub choppiness: f32,
+    /// Metres one sees through the water: about 5 in a murky harbour, 20 off a temperate coast, 60
+    /// in the tropics.
+    pub visibility: f32,
     /// Sheltered water. Where areas overlap the calmest wins; the first `MAX_CALM_AREAS` apply.
     pub calm: Vec<CalmArea>,
 }
@@ -73,7 +76,7 @@ pub struct CalmArea {
 
 impl Default for Ocean {
     fn default() -> Self {
-        Self { sea_level: 0.0, wind_speed: None, wind_direction: None, fetch: 100_000.0, swell: 0.2, choppiness: 1.0, calm: Vec::new() }
+        Self { sea_level: 0.0, wind_speed: None, wind_direction: None, fetch: 100_000.0, swell: 0.2, choppiness: 1.0, visibility: 40.0, calm: Vec::new() }
     }
 }
 
@@ -83,6 +86,16 @@ impl Entity for Ocean {
 
 pub(crate) fn active(world: &World) -> Option<&Ocean> {
     world.get_entities::<Ocean>().first().copied()
+}
+
+/// Per metre: what water seen through for `CLEAR_SIGHT` metres takes out of the light (red first), and
+/// in w what it scatters away.
+const EXTINCTION: [f32; 4] = [0.35, 0.07, 0.03, 0.12];
+const CLEAR_SIGHT: f32 = 20.0;
+
+/// `EXTINCTION` of water one sees `visibility` metres through.
+pub(crate) fn extinction(visibility: f32) -> [f32; 4] {
+    EXTINCTION.map(|e| e * CLEAR_SIGHT / visibility.max(0.1))
 }
 
 /// Wind (m/s) without a `Weather` or a value of the ocean's own.

@@ -1,5 +1,5 @@
 //! The scene's sea in root `extras.blackbird_ocean` (`EXTRAS_KEY`): `{ sea_level, wind_speed,
-//! wind_direction, fetch, swell, choppiness, calm: [{ center: [x, z], radius, waves }] }`, each
+//! wind_direction, fetch, swell, choppiness, visibility, calm: [{ center: [x, z], radius, waves }] }`, each
 //! optional (`{}` is a sea at height 0 under the weather's wind), read into a
 //! `rendering::ocean::Ocean`.
 
@@ -18,13 +18,14 @@ struct OceanData {
     fetch: f32,
     swell: f32,
     choppiness: f32,
+    visibility: f32,
     calm: Vec<CalmData>,
 }
 
 impl Default for OceanData {
     fn default() -> Self {
-        let Ocean { sea_level, wind_speed, wind_direction, fetch, swell, choppiness, .. } = Ocean::default();
-        Self { sea_level, wind_speed, wind_direction, fetch, swell, choppiness, calm: Vec::new() }
+        let Ocean { sea_level, wind_speed, wind_direction, fetch, swell, choppiness, visibility, .. } = Ocean::default();
+        Self { sea_level, wind_speed, wind_direction, fetch, swell, choppiness, visibility, calm: Vec::new() }
     }
 }
 
@@ -48,6 +49,7 @@ pub fn read_ocean(doc: &gltf::Document) -> Option<Ocean> {
         fetch: data.fetch,
         swell: data.swell,
         choppiness: data.choppiness,
+        visibility: data.visibility,
         calm: data.calm.into_iter().map(|c| CalmArea { center: c.center, radius: c.radius, waves: c.waves }).collect(),
     })
 }
@@ -61,6 +63,7 @@ pub fn ocean_json(sea: &Ocean) -> Value {
         "fetch": sea.fetch,
         "swell": sea.swell,
         "choppiness": sea.choppiness,
+        "visibility": sea.visibility,
         "calm": sea.calm.iter().map(|c| json!({ "center": c.center, "radius": c.radius, "waves": c.waves })).collect::<Vec<_>>(),
     })
 }
@@ -86,7 +89,7 @@ mod tests {
     #[test]
     fn ocean_json_reads_back() {
         let calm = vec![CalmArea { center: [5.5, -6.0], radius: 100.0, waves: 0.3 }];
-        for sea in [Ocean::default(), Ocean { sea_level: -1.3, wind_speed: Some(12.0), wind_direction: Some(-40.0), calm, ..Ocean::default() }] {
+        for sea in [Ocean::default(), Ocean { sea_level: -1.3, wind_speed: Some(12.0), wind_direction: Some(-40.0), visibility: 12.5, calm, ..Ocean::default() }] {
             assert_eq!(read_ocean(&doc(&json!({ EXTRAS_KEY: ocean_json(&sea) }).to_string())), Some(sea));
         }
     }

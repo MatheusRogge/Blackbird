@@ -48,8 +48,16 @@ struct OceanParams {
     shore:      vec4<f32>,
     // Per cascade: the share of its waves each metre of water carries.
     carried:    vec4<f32>,
+    // Per metre of water: xyz: the share of the light it absorbs, w: scatters.
+    extinction: vec4<f32>,
     // xy: centre (origin-relative x, z), z: radius, w: share of the waves left.
     calm:       array<vec4<f32>, MAX_CALM_AREAS>,
+}
+
+// 0 at the terrain's edge, 1 from `width` of its size inside it, for a shore map's `uv`.
+fn ocean_inland(uv: vec2<f32>, width: f32) -> f32 {
+    let inside = smoothstep(vec2f(0.0), vec2f(width), min(uv, 1.0 - uv));
+    return inside.x * inside.y;
 }
 
 // The share of the open sea's waves at `x` (origin-relative x, z), per cascade: fewer in calm areas,
@@ -66,7 +74,6 @@ fn ocean_shelter(ocean: OceanParams, shore: texture_2d<f32>, s: sampler, x: vec2
     }
     let root = textureSampleLevel(shore, s, uv, 0.0).x;
     // The terrain's last stretch gives way to the open sea around it.
-    let inside = smoothstep(vec2f(0.0), vec2f(0.03), min(uv, 1.0 - uv));
     let carried = saturate(root * root * OCEAN_SHORE_DEPTH * ocean.carried);
-    return share * mix(vec4f(1.0), carried, inside.x * inside.y);
+    return share * mix(vec4f(1.0), carried, ocean_inland(uv, 0.03));
 }

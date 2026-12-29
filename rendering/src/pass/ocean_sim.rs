@@ -48,6 +48,7 @@ struct OceanParams {
     foam: [f32; 4],
     shore: [f32; 4],
     carried: [f32; 4],
+    extinction: [f32; 4],
     calm: [[f32; 4]; MAX_CALM_AREAS],
 }
 
@@ -419,6 +420,7 @@ impl Pass for OceanSimPass {
             foam: [foam_x, foam_z, ocean::foam_left(elapsed), spectrum.foam_from()],
             shore: shore_uv,
             carried: spectrum.carried(),
+            extinction: ocean::extinction(sea.visibility),
             calm,
         };
         params_buffer.write(queue, bytemuck::bytes_of(&params));

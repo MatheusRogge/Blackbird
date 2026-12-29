@@ -453,6 +453,10 @@ fn draw_ocean(ui: &mut egui::Ui, ocean: &mut Ocean) {
         ui.label("Choppiness").on_hover_text("How much crests sharpen: 0 is round, 1 natural.");
         ui.add(egui::Slider::new(&mut ocean.choppiness, 0.0..=1.5));
         ui.end_row();
+
+        ui.label("Visibility").on_hover_text("How far one sees through the water: about 5 m in a murky harbour, 20 off a temperate coast, 60 in the tropics.");
+        ui.add(egui::Slider::new(&mut ocean.visibility, 1.0..=100.0).logarithmic(true).suffix(" m"));
+        ui.end_row();
     });
 
     let mut remove = None;

@@ -3442,10 +3442,9 @@ fn fs_reflection_resolve(in: VertexOutput) -> ReflectionResolveOutput {
 const WATER_ALBEDO: vec3<f32> = vec3f(0.004, 0.018, 0.024);
 const WATER_F0: f32 = 0.02;
 const WATER_IOR: f32 = 1.333;
-// Per metre: what the water itself takes out of the light, red first, and what the matter floating
-// in it scatters away, which also hides the seabed.
-const WATER_ABSORPTION: vec3<f32> = vec3f(0.35, 0.07, 0.03);
-const WATER_SCATTERING: f32 = 0.12;
+// The share of the terrain's size over which its seabed sinks out of sight toward its edge, past
+// which there is none.
+const WATER_EDGE: f32 = 0.09;
 // The share of the sun's light a thin crest passes on toward the eye.
 const WATER_CREST: vec3<f32> = vec3f(0.01, 0.11, 0.09);
 // The reflectance over which reflections of the scene, not only the sky, fade in: looking down into
@@ -3571,7 +3570,7 @@ fn caustics(bed: vec3<f32>, depth: f32, pixel: f32) -> f32 {
     let sun = sky_lights[0];
     let L = sun_direction();
     let bent = refract(-L, vec3f(0.0, 1.0, 0.0), 1.0 / WATER_IOR);
-    let contrast = exp(-WATER_SCATTERING * depth) * smoothstep(0.05, 0.2, L.y);
+    let contrast = exp(-ocean.extinction.w * depth) * smoothstep(0.05, 0.2, L.y);
     if contrast < 0.05 { return 1.0; }
 
     let above = bed.xz - bent.xz / bent.y * depth;
@@ -3801,10 +3800,12 @@ fn fs_water(in: WaterVertex) -> WaterOutput {
         }
     } else {
         behind = see_through(in.pos, pos_ws, ray);
-        let clear = exp(-(WATER_ABSORPTION + WATER_SCATTERING) * behind.path);
+        let edge = (pos_ws.xz + behind.to.xz) * ocean.shore.xy + ocean.shore.zw;
+        let on_terrain = any(ocean.shore.xy != vec2f(0.0)) && all(edge >= vec2f(0.0)) && all(edge <= vec2f(1.0));
+        let clear = exp(-(ocean.extinction.xyz + ocean.extinction.w) * behind.path) * select(1.0, ocean_inland(edge, WATER_EDGE), on_terrain);
         body = 1.0 - clear;
         // The seabed was lit as if in air: its light came down through the water as well.
-        passed = clear * exp(-WATER_ABSORPTION * behind.depth) * (1.0 - reflectance);
+        passed = clear * exp(-ocean.extinction.xyz * behind.depth) * (1.0 - reflectance);
     }
     if debug.disable_specular != 0u { reflectance = vec3f(0.0); }
     body *= 1.0 - foam;
