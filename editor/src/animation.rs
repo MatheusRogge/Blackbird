@@ -577,7 +577,7 @@ pub fn animatable(state: &EditorState) -> Vec<EditorTarget> {
                 targets.extend(properties.map(|p| EditorTarget::Scene(Target::Weather(p))));
             }
         }
-        Some(Selection::Object(_) | Selection::Terrain) | None => {}
+        Some(Selection::Object(_) | Selection::Terrain | Selection::Ocean) | None => {}
     }
     targets
 }

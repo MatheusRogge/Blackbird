@@ -41,7 +41,7 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) -> Option<AddKind> {
                 .on_hover_text("Placed at the centre of the view; right-click the viewport to place under the cursor.");
             });
 
-            if state.document.is_none() && state.lights.is_empty() && state.objects.is_empty() && state.weather.is_none() && state.terrain.is_none() {
+            if state.document.is_none() && state.lights.is_empty() && state.objects.is_empty() && state.weather.is_none() && state.terrain.is_none() && state.ocean.is_none() {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Open a GLTF file to begin.").weak());
                 return;
@@ -83,6 +83,11 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) -> Option<AddKind> {
                     && ui.selectable_label(new_selection == Some(Selection::Terrain), "⛰ Terrain").clicked()
                 {
                     new_selection = Some(Selection::Terrain);
+                }
+                if state.ocean.is_some()
+                    && ui.selectable_label(new_selection == Some(Selection::Ocean), "🌊 Ocean").clicked()
+                {
+                    new_selection = Some(Selection::Ocean);
                 }
                 for object in &state.objects {
                     let target = Selection::Object(object.id);

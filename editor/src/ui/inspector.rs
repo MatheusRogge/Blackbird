@@ -16,6 +16,7 @@ use crate::state::{
     CameraEdit, EditorObject, EditorState, LightData, LightDataExt, NodeEdit, NodeKind, ObjectKind, FocusSettings, PhysicalCamera,
     SceneNode, Selection, Shape, ShapeMaterial, TerrainData, TerrainFile, LayerData, VegetationData,
 };
+use engine::rendering::ocean::{CalmArea, MAX_CALM_AREAS, Ocean};
 use engine::rendering::terrain::MAX_TERRAIN_LAYERS;
 
 const UNNAMED: &str = "(unnamed)";
@@ -49,6 +50,11 @@ pub fn draw(root: &mut Ui, state: &mut EditorState) {
                 Some(Selection::Terrain) => {
                     if let Some(terrain) = &mut state.terrain {
                         draw_terrain(ui, terrain, &mut state.terrain_pick);
+                    }
+                }
+                Some(Selection::Ocean) => {
+                    if let Some(ocean) = &mut state.ocean {
+                        draw_ocean(ui, ocean);
                     }
                 }
                 Some(Selection::Object(id)) => {
@@ -415,6 +421,91 @@ fn draw_terrain(ui: &mut egui::Ui, terrain: &mut TerrainData, pick: &mut Option<
     if terrain.heightmap.is_empty() {
         ui.label(egui::RichText::new("Pick a heightmap to build the terrain.").weak());
     }
+}
+
+fn draw_ocean(ui: &mut egui::Ui, ocean: &mut Ocean) {
+    ui.label(egui::RichText::new("🌊 Ocean").strong());
+    ui.separator();
+    egui::Grid::new("ocean_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        ui.label("Sea level").on_hover_text("Height of the still water.");
+        ui.add(egui::DragValue::new(&mut ocean.sea_level).speed(0.05).suffix(" m"));
+        ui.end_row();
+
+        ui.label("Wind speed").on_hover_text("Unticked, the waves follow the weather's wind and rise with a storm.");
+        own_wind(ui, &mut ocean.wind_speed, 8.0, |v| egui::DragValue::new(v).speed(0.2).range(0.0..=100.0).suffix(" m/s"));
+        ui.end_row();
+
+        ui.label("Wind direction").on_hover_text("Degrees from world +X toward +Z the wind blows toward. Unticked, the weather's.");
+        own_wind(ui, &mut ocean.wind_direction, 0.0, |v| egui::DragValue::new(v).speed(1.0).range(-180.0..=180.0).suffix("°"));
+        ui.end_row();
+
+        ui.label("Fetch").on_hover_text("Open water the wind has blown over: more makes higher, longer waves.");
+        let mut km = ocean.fetch / 1000.0;
+        if ui.add(egui::DragValue::new(&mut km).speed(0.5).range(0.1..=2000.0).suffix(" km")).changed() {
+            ocean.fetch = km * 1000.0;
+        }
+        ui.end_row();
+
+        ui.label("Swell").on_hover_text("How far the long waves line up into parallel crests, as swell from afar does.");
+        ui.add(egui::Slider::new(&mut ocean.swell, 0.0..=1.0));
+        ui.end_row();
+
+        ui.label("Choppiness").on_hover_text("How much crests sharpen: 0 is round, 1 natural.");
+        ui.add(egui::Slider::new(&mut ocean.choppiness, 0.0..=1.5));
+        ui.end_row();
+    });
+
+    let mut remove = None;
+    for (i, area) in ocean.calm.iter_mut().enumerate() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(format!("Calm area {}", i + 1));
+            if ui.small_button("✕").on_hover_text("Remove this area").clicked() {
+                remove = Some(i);
+            }
+        });
+        egui::Grid::new(("ocean_calm", i)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            ui.label("Centre").on_hover_text("World X and Z.");
+            ui.horizontal(|ui| {
+                for v in &mut area.center {
+                    ui.add(egui::DragValue::new(v).speed(0.5).suffix(" m"));
+                }
+            });
+            ui.end_row();
+
+            ui.label("Radius").on_hover_text("The waves grow back to full over its outer third.");
+            ui.add(egui::DragValue::new(&mut area.radius).speed(1.0).range(1.0..=100_000.0).suffix(" m"));
+            ui.end_row();
+
+            ui.label("Waves").on_hover_text("Share of the open sea's wave height left inside: 0 is a mirror.");
+            ui.add(egui::Slider::new(&mut area.waves, 0.0..=1.0));
+            ui.end_row();
+        });
+    }
+    if let Some(i) = remove {
+        ocean.calm.remove(i);
+    }
+    ui.separator();
+    if ui.add_enabled(ocean.calm.len() < MAX_CALM_AREAS, egui::Button::new("+ Calm area"))
+        .on_hover_text("Sheltered water, such as a harbour. Where areas overlap the calmest wins.")
+        .clicked()
+    {
+        ocean.calm.push(CalmArea { center: [0.0; 2], radius: 100.0, waves: 0.3 });
+    }
+}
+
+/// A checkbox giving the sea a wind value of its own instead of the weather's, and that value.
+fn own_wind<'a>(ui: &mut egui::Ui, value: &'a mut Option<f32>, start: f32, drag: impl FnOnce(&'a mut f32) -> egui::DragValue<'a>) {
+    ui.horizontal(|ui| {
+        let mut own = value.is_some();
+        if ui.checkbox(&mut own, "").changed() {
+            *value = own.then_some(start);
+        }
+        match value {
+            Some(v) => ui.add(drag(v)),
+            None => ui.weak("from the weather"),
+        }
+    });
 }
 
 fn draw_light(ui: &mut egui::Ui, data: &mut LightData, keys: &mut KeyButtons, id: u64) {

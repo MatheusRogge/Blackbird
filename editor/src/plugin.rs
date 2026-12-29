@@ -10,9 +10,11 @@ use engine::assets::AssetLoadHandle;
 use engine::gltf::camera::INFINITE_FAR;
 use engine::gltf::{GLTFAsset, GltfScene};
 use engine::plugin::{EnginePluginError, Plugin};
+use engine_core::world::World;
 use engine::rendering::camera::Camera;
 use engine::rendering::environment::Weather;
 use engine::rendering::mesh::Mesh;
+use engine::rendering::ocean::Ocean;
 use engine::gltf::animation::ClipData;
 use engine::gltf::particles::ParticleData;
 use engine::rendering::particles::ParticleEmitter;
@@ -248,6 +250,8 @@ impl Plugin for EditorPlugin {
         let weather = self.state.lock().expect("editor state mutex poisoned").weather;
         sync_weather(engine, weather, &mut self.pushed_weather);
         self.sync_terrain(engine);
+        let ocean = self.state.lock().expect("editor state mutex poisoned").ocean.clone();
+        sync_ocean(&mut engine.world(), ocean);
         self.apply_edits(engine);
         self.sync_project(false);
         self.handle_build();
@@ -649,6 +653,7 @@ impl EditorPlugin {
         s.weather = None;
         s.terrain = None;
         s.terrain_pick = None;
+        s.ocean = None;
         s.entity_objects.clear();
         s.deleted_nodes.clear();
         s.history.reset();
@@ -722,6 +727,7 @@ impl EditorPlugin {
                         .map(|(node, data)| SceneLight { id: s.new_id(), data, node })
                         .collect();
                     s.weather = engine::gltf::weather::read_weather(&doc);
+                    s.ocean = engine::gltf::ocean::read_ocean(&doc);
                     // The scene loader spawns the file's terrain itself.
                     let scene_file = s.file_path.clone().unwrap_or_default();
                     s.terrain = terrain::read_terrain(&doc).map(|mut data| {
@@ -1509,6 +1515,20 @@ fn remove_recovery(scene: &Path) {
     let _ = std::fs::remove_file(recovery_path(scene));
 }
 
+/// Keeps the world's one `Ocean` in line with `value`. The scene loader adds the file's own too.
+fn sync_ocean(world: &mut World, value: Option<Ocean>) {
+    if world.get_entities::<Ocean>().into_iter().eq(value.as_ref()) {
+        return;
+    }
+    let keys: Vec<_> = world.get_entity_handles::<Ocean>().iter().map(|h| h.id).collect();
+    for key in keys {
+        world.remove_entity(key);
+    }
+    if let Some(ocean) = value {
+        world.add_entity(ocean);
+    }
+}
+
 /// Keeps the world's one `Weather` in line with `value`. It changes itself every tick (the clock
 /// runs, `current` blends, surfaces soak, dry and snow over), so an edit is written into it: the
 /// clock keeps its hour and the wetness and snow cover their values unless that itself was edited,
@@ -1536,4 +1556,22 @@ fn sync_weather(engine: &mut Engine, value: Option<Weather>, pushed: &mut Option
         }
     }
     *pushed = value;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_world_keeps_one_ocean_as_edited() {
+        let mut world = World::default();
+        let edited = Ocean { sea_level: 2.0, ..Ocean::default() };
+        sync_ocean(&mut world, Some(edited.clone()));
+        // The scene loader's own, arriving later.
+        world.add_entity(Ocean::default());
+        sync_ocean(&mut world, Some(edited.clone()));
+        assert_eq!(world.get_entities::<Ocean>(), [&edited]);
+        sync_ocean(&mut world, None);
+        assert!(world.get_entities::<Ocean>().is_empty());
+    }
 }

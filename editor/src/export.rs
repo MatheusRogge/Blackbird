@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use engine::gltf::camera::{MAIN_CAMERA_KEY, PHYSICAL_KEY};
+use engine::gltf::ocean;
 use engine::gltf::particles::{self, ParticleData};
 use engine::gltf::weather;
 use gltf_api::json::camera::Perspective;
@@ -79,6 +80,7 @@ pub fn write_gltf(state: &EditorState, path: &Path) -> Result<()> {
     }
     write_weather(&mut root.extras, "weather", state.weather.as_ref().map(weather::weather_json))?;
     write_terrain(&mut root.extras, state.terrain.as_ref(), path)?;
+    set_extra(&mut root.extras, ocean::EXTRAS_KEY, state.ocean.as_ref().map(ocean::ocean_json))?;
 
     let json = serde_json::to_string_pretty(&root).context("JSON serialization failed")?;
     // Write then rename, so a failed write never leaves a truncated scene.
@@ -388,6 +390,35 @@ mod tests {
         write_gltf(&state, &scene_path).unwrap();
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
         assert!(raw["extras"].get("blackbird_terrain").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_added_ocean_is_saved_until_deleted() {
+        use crate::state::{AddKind, Placement};
+        use ultraviolet::Vec3;
+        let doc = gltf_api::Gltf::from_slice(br#"{ "asset": { "version": "2.0" }, "extras": { "other": 1 } }"#).unwrap().document;
+        let dir = std::env::temp_dir().join(format!("blackbird_ocean_test_{}", std::process::id()));
+        let scene_path = dir.join("level.gltf");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shared = EditorState::new();
+        let mut state = shared.lock().unwrap();
+        state.document = Some(doc);
+        state.mark_saved();
+        let point = Vec3::new(5.0, 2.5, 0.0);
+        state.add(AddKind::Ocean, Placement { point, normal: Vec3::unit_y(), view_dir: -Vec3::unit_z(), eye: Vec3::zero(), forward: -Vec3::unit_z() });
+        assert!(state.is_dirty());
+        write_gltf(&state, &scene_path).unwrap();
+        let saved = ocean::read_ocean(&gltf_api::Gltf::open(&scene_path).unwrap().document);
+        assert_eq!(saved.as_ref().map(|sea| sea.sea_level), Some(2.5));
+        assert_eq!(saved, state.ocean);
+
+        state.delete_selected();
+        assert!(!state.is_dirty());
+        write_gltf(&state, &scene_path).unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+        assert_eq!(raw["extras"], serde_json::json!({ "other": 1 }));
         std::fs::remove_dir_all(&dir).ok();
     }
 

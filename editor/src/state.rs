@@ -9,6 +9,7 @@ use ultraviolet::{Mat4, Vec3};
 pub use engine::gltf::camera::{FocusSettings, PhysicalCamera};
 pub use engine::gltf::lights::LightData;
 use engine::rendering::environment::Weather;
+use engine::rendering::ocean::Ocean;
 pub use engine::gltf::terrain::{LayerData, TerrainData, VegetationData};
 pub use engine::gltf::objects::{ObjectKind, SceneObject as ObjectData, Shape, ShapeMaterial};
 pub use project::{CameraSettings, GiSettings, ImageSettings, QualitySettings, ViewSettings};
@@ -108,6 +109,8 @@ pub enum Selection {
     Weather,
     /// The scene's terrain (`EditorState::terrain`).
     Terrain,
+    /// The scene's sea (`EditorState::ocean`).
+    Ocean,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,6 +252,8 @@ pub enum AddKind {
     Weather,
     /// The scene's terrain (one per scene), centred on the placement.
     Terrain,
+    /// The scene's sea (one per scene), at the placement's height.
+    Ocean,
 }
 
 /// A terrain file the inspector's "…" button asks the plugin to pick with a file dialog.
@@ -319,6 +324,7 @@ pub struct Snapshot {
     clips: Vec<EditorClip>,
     weather: Option<Weather>,
     terrain: Option<TerrainData>,
+    ocean: Option<Ocean>,
 }
 
 #[derive(Default)]
@@ -392,6 +398,8 @@ pub struct EditorState {
     pub terrain: Option<TerrainData>,
     /// The terrain file the inspector asked to pick, for the plugin's file dialog.
     pub terrain_pick: Option<TerrainFile>,
+    /// The scene's sea, saved in the root `extras.blackbird_ocean`.
+    pub ocean: Option<Ocean>,
     /// Mesh entity → object it belongs to. Filled by the plugin, used for picking.
     pub entity_objects: HashMap<EntityKey, u64>,
     next_id: u64,
@@ -475,6 +483,7 @@ impl EditorState {
             weather: None,
             terrain: None,
             terrain_pick: None,
+            ocean: None,
             entity_objects: HashMap::new(),
             next_id: 1,
             history: History::default(),
@@ -583,6 +592,7 @@ impl EditorState {
             clips: self.clips.clone(),
             weather: self.weather,
             terrain: self.terrain.clone(),
+            ocean: self.ocean.clone(),
         }
     }
 
@@ -603,6 +613,7 @@ impl EditorState {
         self.clips = snapshot.clips;
         self.weather = snapshot.weather;
         self.terrain = snapshot.terrain;
+        self.ocean = snapshot.ocean;
         self.timeline.clamp(&self.clips);
 
         let names: HashMap<usize, String> = self.node_edits.iter().map(|(&idx, e)| (idx, e.name.clone())).collect();
@@ -613,6 +624,7 @@ impl EditorState {
             Some(Selection::Object(id)) => self.objects.iter().any(|o| o.id == *id),
             Some(Selection::Weather) => self.weather.is_some(),
             Some(Selection::Terrain) => self.terrain.is_some(),
+            Some(Selection::Ocean) => self.ocean.is_some(),
             None => true,
         };
         if !valid {
@@ -682,6 +694,7 @@ impl EditorState {
             Some(Selection::Object(id)) => self.objects.retain(|o| o.id != id),
             Some(Selection::Weather) => self.weather = None,
             Some(Selection::Terrain) => self.terrain = None,
+            Some(Selection::Ocean) => self.ocean = None,
             _ => {}
         }
     }
@@ -756,6 +769,11 @@ impl EditorState {
                     ..TerrainData::new(String::new())
                 });
                 self.selected = Some(Selection::Terrain);
+                return;
+            }
+            AddKind::Ocean => {
+                self.ocean.get_or_insert_with(|| Ocean { sea_level: point.y, ..Ocean::default() });
+                self.selected = Some(Selection::Ocean);
                 return;
             }
             AddKind::Camera => {
